@@ -50,7 +50,7 @@ pub use keymap::{
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use pen::{PenDynamics, PenInput, PenPhase, PenSample};
 pub use pointer::FocusOnPointer;
-pub use submenu::SafeCorridor;
+pub use submenu::{FloatingHoverRest, SafeCorridor};
 pub use trace::{
     RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry,
     RoutingTraceSubscription, ScrollCandidate, ScrollDecision, SkippedHit,
@@ -1112,7 +1112,10 @@ devices! {
 
 impl ActiveInputDevice {
     /// Alias for the stylus modality used by existing Rust integrations.
-    #[allow(non_upper_case_globals)]
+    #[expect(
+        non_upper_case_globals,
+        reason = "The public alias retains its existing name"
+    )]
     pub const Pen: Self = Self::Stylus;
 }
 
@@ -1541,7 +1544,8 @@ pub type GestureCollection<'a> = dyn FnMut(&mut GestureCollector<'_>) + 'a;
 /// Pointer adapter credentials and an optional collection hook for this dispatch.
 #[derive(Default)]
 pub struct PointerDispatchOptions<'a> {
-    /// `None` uses the adapter's default pointer device.
+    /// Identifies the input device. For keyboard and IME input, an explicit
+    /// non-default device routes to the seat registered for that device.
     pub device: Option<InputDeviceId>,
     /// Invoked on a UI-owned primary press after built-in registrations and before the arena seals.
     pub collect_gestures: Option<&'a mut GestureCollection<'a>>,
@@ -1605,9 +1609,9 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, device: InputDeviceId, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
+    struct Capture { spec: PointerCapture, device: InputDeviceId, seat: SeatStamp, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum CaptureMode { Pointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
+    enum CaptureMode { Pointer, ControllerPointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
@@ -1643,14 +1647,16 @@ records! {
         cue_origin: Option<(ChangeSource, SeatId)>,
         keyboard_platform: Option<ShortcutPlatform>,
         gamepads: gamepad::Gamepads,
-        dismiss_keys: SmallVec<[(NodeId, Option<PhysicalKey>); 1]>,
+        dismiss_keys: SmallVec<[(NodeId, SeatId, Option<PhysicalKey>); 1]>,
         ime: keyboard::ImeOwnership,
         last_real_touch: Option<f64>, emulated_buttons: SmallVec<[pointer::EmulatedPress; 2]>,
-        context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
+        context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>, context_menu_revision: u64,
+        context_menu_sources: [Option<NodeId>; 32],
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>,
         pointer_drift: FxHashMap<SeatId, pointer::PointerDrift>,
         pointer_seats: FxHashMap<InputDeviceId, SeatId>,
         safe_corridor_stall: Option<std::time::Duration>,
+        floating_hover_elapsed: u64,
         spring_load_targets: FxHashMap<NodeId, drag::SpringLoad>,
         device_projections: SparseSecondaryMap<NodeId, SmallVec<[(SeatId, ActiveInputDevice); 2]>>,
         seat_generations: FxHashMap<SeatId, u64>,
@@ -1670,6 +1676,7 @@ struct PointerInput<'a> {
 struct ContextMenuOpening {
     surface: NodeId,
     occupant: OccupantId,
+    revision: u64,
     point: [f32; 2],
     context: Option<Arc<CommandContext>>,
 }
@@ -1839,6 +1846,9 @@ impl UiTree {
             self.input.cue_capacity = capacity.min(MAX_PENDING_CUES);
             if capacity == 0 { self.input.cues = Vec::new(); }
             else { self.input.cues.truncate(self.input.cue_capacity); }
+            if self.input.cue_capacity == 0 || self.input.cues.len() < self.input.cue_capacity {
+                self.resume_motion_cues();
+            }
         };
         /// Attempts to queue the node's cue and reports whether one was configured.
         #[must_use]
@@ -1859,7 +1869,10 @@ impl UiTree {
             self.input.cue_capacity == 0
         };
         /// Drains the sensory feedback queue in emission order.
-        pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = self.input.cues.drain(..);
+        pub fn drain_cues(&mut self) -> std::vec::Drain<'_, UiCue> = {
+            self.resume_motion_cues();
+            self.input.cues.drain(..)
+        };
         /// Checks whether a queued action meets the source node's output constraints.
         pub fn accepts_action(&self, action: &UiAction) -> bool = {
             // Check on admission so a queued write stays bounded after its source is removed.
@@ -2030,6 +2043,11 @@ impl UiTree {
         /// Returns the captured command route for that menu opening, when available.
         pub fn context_menu_command_context(&self, surface: NodeId, source: NodeId) -> Option<Arc<CommandContext>> =
             self.context_menu_opening(surface, source)?.context.clone();
+        /// Returns the publication serial of the latest live context-menu invocation at this source.
+        pub fn context_menu_revision(&self, surface: NodeId, source: NodeId) -> Option<u64> =
+            Some(self.context_menu_opening(surface, source)?.revision);
+        /// Returns the latest context-menu publication serial on this tree.
+        pub fn context_menu_publication_revision(&self) -> u64 = self.input.context_menu_revision;
         fn context_menu_opening(&self, surface: NodeId, source: NodeId) -> Option<&ContextMenuOpening> = {
             self.input.context_points.get(source).filter(|opening| {
                 opening.surface == surface && opening.occupant.is_live_in(self)
@@ -2039,6 +2057,23 @@ impl UiTree {
             .rfind(|position| position.root == root && position.id == id).map(|position| position.point);
         fn pointer_point_for(&self, key: HoverKey) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
             .find(|position| position.key() == key).map(|position| position.point);
+    }
+
+    /// Visits sources published after `revision`, or returns `None` if history expired.
+    pub fn context_menu_sources_since(
+        &self,
+        revision: u64,
+    ) -> Option<impl Iterator<Item = NodeId> + '_> {
+        let sources = &self.input.context_menu_sources;
+        let count = self
+            .context_menu_publication_revision()
+            .wrapping_sub(revision);
+        (count <= sources.len() as u64).then(|| {
+            (1..=count).filter_map(move |offset| {
+                let slot = revision.wrapping_add(offset) % sources.len() as u64;
+                sources[slot as usize]
+            })
+        })
     }
 
     fn trigger_routed(
@@ -2101,7 +2136,7 @@ impl UiTree {
         }
     }
 
-    fn trigger_origin(&mut self, source: NodeId) -> (SurfaceOrigin, TransactionId) {
+    pub(crate) fn trigger_origin(&mut self, source: NodeId) -> (SurfaceOrigin, TransactionId) {
         let new_tx = TransactionId::allocate;
         let (root, tx) = if let Some((_, surface, tx)) = &mut self.input.action_origin {
             (*surface, *tx.get_or_insert_with(new_tx))
@@ -2191,11 +2226,15 @@ impl UiTree {
         let command_context = self
             .capture_command_context(surface.root, seat, Some(target))
             .map(Arc::new);
+        self.input.context_menu_revision = self.input.context_menu_revision.wrapping_add(1);
+        let slot = self.input.context_menu_revision % self.input.context_menu_sources.len() as u64;
+        self.input.context_menu_sources[slot as usize] = Some(source);
         self.input.context_points.insert(
             source,
             ContextMenuOpening {
                 surface: surface.root,
                 occupant,
+                revision: self.input.context_menu_revision,
                 point,
                 context: command_context.clone(),
             },
@@ -2309,6 +2348,8 @@ impl UiTree {
     /// Retires a disconnected seat's input, focus, and owned layer state.
     /// Advances the seat generation so deferred deliveries can detect the retired session.
     pub fn retire_input_seat(&mut self, seat: SeatId) {
+        self.cancel_text_sessions_for_seat(seat);
+        self.retire_ime_seat(seat);
         let generation = self.input.seat_generations.entry(seat).or_default();
         *generation = generation.wrapping_add(1);
         self.clear_seat_pointer_hovers(seat);
@@ -2438,11 +2479,9 @@ impl UiTree {
     ) -> bool {
         let owner = self.activation_owner(path);
         self.input.activation = owner.or(path.first().copied());
-        let editing = seat == SeatId::PRIMARY
-            && self
-                .input
-                .activation
-                .is_some_and(|id| self.focused() == Some(id) && self.focus_text(root, id));
+        let editing = self.input.activation.is_some_and(|id| {
+            self.focused_for_seat(seat) == Some(id) && self.focus_text_for_seat(root, seat, id)
+        });
         let cue = path
             .iter()
             .any(|&id| self.emit_cue(id, CueTrigger::Click, source, seat, point));
@@ -2521,11 +2560,22 @@ impl UiTree {
     /// Resolves an event's seat with the same physical-device mapping as dispatch.
     /// Callers capturing pre-dispatch state should supply the device they will dispatch with.
     pub fn seat_for_input(&self, event: &InputEvent, device: InputDeviceId) -> SeatId {
-        if event.pointer_id().is_some() {
-            self.pointer_device_seat(device)
-        } else {
-            event.explicit_seat().unwrap_or(SeatId::PRIMARY)
+        if let Some(seat) = event.explicit_seat() {
+            return seat;
         }
+        if event.pointer_id().is_some()
+            || device != InputDeviceId::DEFAULT
+                && matches!(
+                    event,
+                    InputEvent::KeyDown { .. }
+                        | InputEvent::KeyUp { .. }
+                        | InputEvent::ImePreedit { .. }
+                        | InputEvent::TextCommit(_)
+                )
+        {
+            return self.pointer_device_seat(device);
+        }
+        SeatId::PRIMARY
     }
 
     pub(crate) fn end_input_frame(&mut self) {
@@ -2664,8 +2714,8 @@ impl UiTree {
                     | InputEvent::GamepadButton { pressed: true, .. }
                     | InputEvent::Cancel { .. }
             );
-        if pressed_pointer.is_some() && primary {
-            self.finish_ime_key_sequence(root);
+        if pressed_pointer.is_some() {
+            self.finish_ime_key_sequence_for_seat(root, seat);
         }
         let mut response = if let Some(pointer) = pointer {
             self.pointer::<TRACE>(root, pointer, &mut path, filters)
@@ -2770,7 +2820,12 @@ impl UiTree {
             if !pressed_pointer.is_some_and(|pointer| {
                 self.interactive_tooltip_contains_press(root, pointer, response.target)
             }) {
-                self.cancel_tooltip_for_target(root, response.target.or(previous_focus), new_focus);
+                self.cancel_tooltip_for_target(
+                    root,
+                    response.target.or(previous_focus),
+                    new_focus,
+                    seat,
+                );
             }
             if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);

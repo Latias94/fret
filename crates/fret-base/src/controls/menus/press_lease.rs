@@ -4,12 +4,7 @@ use crate::controls::pointer_lease::PointerLease;
 
 impl PointerLease {
     pub(in crate::runtime) fn claim_popup_press(&mut self, tree: &mut UiTree) -> bool {
-        if self.is_live(tree) {
-            self.claim(tree, None)
-        } else {
-            // Read-only targets can still open a popup.
-            self.is_pointer_live(tree) && self.claim_pointer(tree, true)
-        }
+        self.claim_pointer(tree, true)
     }
 
     pub(in crate::runtime) fn transfer_popup_press(
@@ -30,11 +25,6 @@ impl PointerLease {
             if tree.transfer_pointer_capture_for_device(self.device(), self.pointer(), target) {
                 next.capture_token =
                     tree.controller_capture_token_for_device(self.device(), self.pointer());
-            } else if self.capture_token.is_some() && !next.is_live(tree) {
-                self.release(tree);
-                if !next.claim_pointer(tree, true) {
-                    return false;
-                }
             } else {
                 return false;
             }

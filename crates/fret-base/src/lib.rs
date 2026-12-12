@@ -37,7 +37,7 @@ pub use fret_data::WriterAuthority;
 pub use fret_data::schema::{ControlAttachError, ControlAttachErrorKind};
 pub use fuzzy::{FuzzyMatch, fuzzy_match};
 pub use mounted_parts::MountedParts;
-pub use overlay::{DismissAttempt, DismissReason, OverlayOpenState};
+pub use overlay::{AnchorSource, DismissAttempt, DismissReason, OverlayOpenState};
 pub use port::{LocalSlotId, PortDelta, PortMode, ReadPort, ValuePort};
 pub use projector::{ControlProjector, Projection};
 pub use registry::{

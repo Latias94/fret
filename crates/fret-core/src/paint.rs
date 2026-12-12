@@ -4,15 +4,18 @@ use std::{cmp::Reverse, ops::Range};
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, Corners, DamageRegion,
-    DrawCmd, DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
+    Affine2d, BlendMode, BorderColors, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, Corners,
+    DamageRegion, DrawCmd, DrawList, Icon, Isolation, QuadDecoration, QuadDecorationView,
+    QuadPaint, Rect, SnapMode, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::behaviors::{Layer, LayerKind};
 use crate::semantics::SemanticsFlags;
-use crate::spatial::TransformSpace;
+use crate::spatial::{
+    PixelGrid, ProjectedBox, ProjectionDomain, ProjectionSpace, TransformSpace, snap_world,
+};
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
@@ -21,12 +24,24 @@ mod damage;
 mod focus_ring;
 mod isolation;
 mod sprites;
+mod stats;
+mod subtree_cache;
 mod text_runs;
+mod verify;
 use damage::{PaintDamage, PaintKey};
 use focus_ring::FocusClip;
 use isolation::Footprints;
 pub(crate) use sprites::AtlasSpritePaint;
+pub use stats::{
+    FullDamageReason, PaintDamagePath, PaintExtractionStats, ScrollPaintFallback, ScrollPaintPath,
+    SubtreeMissReason,
+};
+use subtree_cache::{
+    Capture, FrameInputs, InheritedPaint, Outcome, ProbeContext, RichCache, Stamp, SubtreeCache,
+    supports_rich,
+};
 pub use text_runs::{TextGlyphRun, inspect_text_runs};
+use verify::Verifier;
 
 type TextPaintSpans = Vec<(NodeId, Range<usize>)>;
 
@@ -34,6 +49,8 @@ type TextPaintSpans = Vec<(NodeId, Range<usize>)>;
 struct ExtractionHooks<'a> {
     overlay: Option<&'a mut dyn PaintOverlay>,
     text_spans: Option<&'a mut TextPaintSpans>,
+    scroll_paint: Option<&'a mut ScrollPaint>,
+    scroll_anchors: &'a [ScrollGroup],
 }
 
 impl ExtractionHooks<'_> {
@@ -74,12 +91,30 @@ pub struct PaintCache {
     footprints: Footprints,
     damage: Option<Box<PaintDamage>>,
     scroll: Option<Box<ScrollPaint>>,
+    last_stats: PaintExtractionStats,
+    verifier: Option<Box<Verifier>>,
+    bypass_subtrees: bool,
 }
 
 impl PaintCache {
     /// Creates an empty reusable paint cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns attribution for the last extraction (including offset-only scroll frames).
+    pub fn last_stats(&self) -> PaintExtractionStats {
+        self.last_stats
+    }
+
+    /// Checks the emitted stream and damage against an independent, uncached extraction.
+    /// This diagnostic deliberately allocates and does not invoke caller overlays twice.
+    pub fn set_verify_cache(&mut self, enabled: bool) {
+        if enabled {
+            self.verifier.get_or_insert_with(Box::default);
+        } else {
+            self.verifier = None;
+        }
     }
 
     fn prune_removed(&mut self, tree: &UiTree, requested: NodeId) {
@@ -117,6 +152,20 @@ impl PaintCache {
         self.orders.retain(|&key, _| keep(key));
         if let Some(damage) = &mut self.damage {
             damage.retain_surfaces(keep);
+        }
+    }
+
+    fn verify_scroll(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        text: &mut TextLayoutCache,
+        surface: fret_render::UiSurface,
+        list: &DrawList,
+        scroll: &ScrollPaint,
+    ) {
+        if let Some(verify) = &mut self.verifier {
+            verify.check_scroll(tree, root, text, surface, list, scroll);
         }
     }
 
@@ -171,7 +220,7 @@ struct ScrollPaint {
     groups: Vec<ScrollGroup>,
     offsets: Vec<(usize, [f32; 2])>,
     signature: Option<ScrollPaintSignature>,
-    unsupported: bool,
+    unsupported: Option<ScrollPaintFallback>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,7 +234,7 @@ struct ScrollPaintSignature {
     layout: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ScrollGroup {
     node: NodeId,
     anchor: [f32; 2],
@@ -215,12 +264,51 @@ impl ScrollPaint {
             offsets: &self.offsets,
         }
     }
+
+    fn rebuild_reason(
+        &self,
+        update: ScrollPaintUpdate,
+        signature: ScrollPaintSignature,
+        fonts: fret_render::FontScope,
+    ) -> Option<ScrollPaintFallback> {
+        use ScrollPaintFallback as Reason;
+        if update == ScrollPaintUpdate::Rebuild {
+            return Some(Reason::RebuildRequested);
+        }
+        let Some(previous) = self.signature else {
+            return Some(Reason::FirstExtraction);
+        };
+        if (
+            previous.tree,
+            previous.root,
+            previous.surface,
+            previous.mapping,
+        ) != (
+            signature.tree,
+            signature.root,
+            signature.surface,
+            signature.mapping,
+        ) {
+            Some(Reason::ScaleOrSurfaceChanged)
+        } else if previous.order != signature.order {
+            Some(Reason::DirtyOrder)
+        } else if previous.layout != signature.layout {
+            Some(Reason::DirtyLayout)
+        } else if signature.list.font_scope != fonts {
+            Some(Reason::FontScopeChanged)
+        } else if previous.list != signature.list {
+            Some(Reason::DrawListChanged)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct PaintOrder {
     revision: Option<u64>,
     nodes: Vec<PaintNode>,
+    subtrees: SubtreeCache,
 }
 
 #[derive(Debug, Default)]
@@ -233,14 +321,15 @@ struct PreviewCache {
 struct ActivePreview {
     order: usize,
     anchor: NodeId,
-    world: TransformSpace,
+    space: ProjectionSpace,
+    includes_root: bool,
 }
 
 impl PreviewCache {
     fn refresh(&mut self, tree: &UiTree, root: NodeId, stack: &mut Vec<Visit>) {
         self.active.clear();
         let mut used = 0;
-        for (subtree, anchor, world) in tree.drag_subtree_previews(root) {
+        for (subtree, anchor, space, includes_root) in tree.drag_subtree_previews(root) {
             let key = (tree.id(), subtree);
             let index = self.orders[..used]
                 .iter()
@@ -266,7 +355,8 @@ impl PreviewCache {
                 self.active.push(ActivePreview {
                     order: index,
                     anchor,
-                    world,
+                    space,
+                    includes_root,
                 });
             }
         }
@@ -286,7 +376,8 @@ struct PaintContext {
     opacity: f32,
     clip: Option<Rect>,
     focus_clip_count: usize,
-    world: TransformSpace,
+    space: ProjectionSpace,
+    subpixel: bool,
     layout_origin: Option<[f32; 2]>,
     scroll_group: bool,
 }
@@ -296,6 +387,7 @@ struct PaintNode {
     id: NodeId,
     end: usize,
     has_children: bool,
+    cache_candidate: bool,
 }
 
 impl PaintNode {
@@ -346,6 +438,7 @@ impl PaintOrder {
                 id,
                 end: start + 1,
                 has_children,
+                cache_candidate: false,
             });
             if !has_children {
                 continue;
@@ -366,6 +459,9 @@ impl PaintOrder {
                     Visit::Exit(_) => unreachable!("sorting only siblings"),
                 });
             }
+        }
+        if layers {
+            SubtreeCache::select(&mut self.nodes);
         }
     }
 }
@@ -465,6 +561,8 @@ pub fn extract_scroll_draw_list<'a>(
     out: &'a mut DrawList,
     update: ScrollPaintUpdate,
 ) -> ScrollDrawList<'a> {
+    use ScrollPaintFallback as Reason;
+    paint_cache.last_stats = PaintExtractionStats::default();
     let mut scroll = paint_cache.scroll.take().unwrap_or_default();
     let mapping = tree.surface_mapping(root);
     let scale = mapping.map_or(surface.scale_factor(), SurfaceMapping::scale);
@@ -477,27 +575,33 @@ pub fn extract_scroll_draw_list<'a>(
         order: tree.paint_order_revision(),
         layout: tree.settled_layout_revision(),
     };
-    if update == ScrollPaintUpdate::OffsetsOnly
-        && paint_cache.damage.is_none()
-        && scroll.signature == Some(signature(out))
-        && out.font_scope() == text_cache.font_scope()
-        && scroll.update_offsets(tree, scale)
-    {
+    let rebuild = scroll.rebuild_reason(update, signature(out), text_cache.font_scope());
+    if rebuild.is_none() && paint_cache.damage.is_none() && scroll.update_offsets(tree, scale) {
+        paint_cache.last_stats.scroll = ScrollPaintPath::Hit;
+        paint_cache.verify_scroll(tree, root, text_cache, surface, out, &scroll);
         return paint_cache.scroll.insert(scroll).draw_list(out);
     }
     scroll.signature = None;
     scroll.groups.clear();
     scroll.offsets.clear();
     let (width, height) = surface.logical_size();
-    scroll.unsupported = paint_cache.damage.is_some()
-        || matches!(surface, fret_render::UiSurface::WorldSpace3D { .. })
+    scroll.unsupported = if paint_cache.damage.is_some() {
+        Some(Reason::DamageTracking)
+    } else if matches!(surface, fret_render::UiSurface::WorldSpace3D { .. })
         || scale != surface.scale_factor()
         || ![scale, width * scale, height * scale]
             .into_iter()
             .all(|value| value > 0.0 && value.is_finite())
-        || tree.has_sticky_nodes()
-        || tree.surface_layers(root).any(|layer| layer.root != root);
-    if !scroll.unsupported {
+    {
+        Some(Reason::UnsupportedSurface)
+    } else if tree.has_sticky_nodes() {
+        Some(Reason::StickyNodes)
+    } else if tree.surface_layers(root).any(|layer| layer.root != root) {
+        Some(Reason::SurfaceLayers)
+    } else {
+        None
+    };
+    if scroll.unsupported.is_none() {
         // Discover support from the same traversal as paint extraction.
         extract_impl::<false>(
             tree,
@@ -506,19 +610,31 @@ pub fn extract_scroll_draw_list<'a>(
             paint_cache,
             scale,
             out,
-            ExtractionHooks::default(),
-            Some(&mut scroll),
+            ExtractionHooks {
+                scroll_paint: Some(&mut scroll),
+                ..ExtractionHooks::default()
+            },
         );
-        if !scroll.unsupported && scroll.groups.is_empty() {
+        if scroll.unsupported.is_none() && scroll.groups.is_empty() {
+            if let Some(verify) = &mut paint_cache.verifier {
+                verify.begin(tree, root, None, out);
+                verify.check::<false>(tree, root, text_cache, scale, out, DamageRegion::FULL);
+            }
+            paint_cache.last_stats.scroll = ScrollPaintPath::Visible(Reason::NoScrollGroups);
             paint_cache.scroll = Some(scroll);
             return ScrollDrawList::Visible(out);
         }
-        if !scroll.unsupported && scroll.update_offsets(tree, scale) {
+        if scroll.unsupported.is_none() && scroll.update_offsets(tree, scale) {
+            paint_cache.last_stats.scroll =
+                ScrollPaintPath::Rebuilt(rebuild.unwrap_or(Reason::OffsetOutsideOverscan));
+            paint_cache.verify_scroll(tree, root, text_cache, surface, out, &scroll);
             scroll.signature = Some(signature(out));
             return paint_cache.scroll.insert(scroll).draw_list(out);
         }
     }
     extract_draw_list_unobserved(tree, root, text_cache, paint_cache, scale, out);
+    paint_cache.last_stats.scroll =
+        ScrollPaintPath::Visible(scroll.unsupported.unwrap_or(Reason::OffsetOutsideOverscan));
     paint_cache.scroll = Some(scroll);
     ScrollDrawList::Visible(out)
 }
@@ -583,6 +699,14 @@ fn extract<const PUBLIC: bool>(
     if let Some(scroll) = &mut paint_cache.scroll {
         scroll.signature = None;
     }
+    let mut verifier = hooks
+        .overlay
+        .is_none()
+        .then(|| paint_cache.verifier.take())
+        .flatten();
+    if let Some(verify) = &mut verifier {
+        verify.begin(tree, root, paint_cache.damage.as_deref(), out);
+    }
     extract_impl::<PUBLIC>(
         tree,
         root,
@@ -591,11 +715,20 @@ fn extract<const PUBLIC: bool>(
         scale_factor,
         out,
         hooks,
-        None,
     );
+    if let Some(mut verify) = verifier {
+        verify.check::<PUBLIC>(
+            tree,
+            root,
+            text_cache,
+            scale_factor,
+            out,
+            paint_cache.damage_region(),
+        );
+        paint_cache.verifier = Some(verify);
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn extract_impl<const PUBLIC: bool>(
     tree: &UiTree,
     root: NodeId,
@@ -604,8 +737,9 @@ fn extract_impl<const PUBLIC: bool>(
     scale_factor: f32,
     out: &mut DrawList,
     mut hooks: ExtractionHooks<'_>,
-    mut scroll_paint: Option<&mut ScrollPaint>,
 ) {
+    paint_cache.last_stats = PaintExtractionStats::default();
+    let mut scroll_paint = hooks.scroll_paint.take();
     out.recycle_frame();
     let mapping = tree.surface_mapping(root);
     let scale_factor = mapping.map_or(scale_factor, SurfaceMapping::scale);
@@ -620,24 +754,26 @@ fn extract_impl<const PUBLIC: bool>(
         focus_clips,
         footprints,
         damage,
+        last_stats,
+        bypass_subtrees,
         ..
     } = paint_cache;
     let key = (tree.id(), root);
     if tree.kind(root).is_none() {
         orders.remove(&key);
         if let Some(damage) = damage.as_mut() {
-            damage.remove_surface(key);
+            last_stats.damage = damage.remove_surface(key);
         }
         return;
     }
     let order = orders.entry(key).or_default();
     order.refresh(tree, root, stack, true);
-    let mut order = order.nodes.as_slice();
+    let (mut order, subtrees) = (order.nodes.as_slice(), &mut order.subtrees);
     previews.refresh(tree, root, stack);
     if let Some(scroll) = &mut scroll_paint
         && !previews.active.is_empty()
     {
-        scroll.unsupported = true;
+        scroll.unsupported = Some(ScrollPaintFallback::OverlayOrPreviewActive);
         return;
     }
     let mut remaining_previews = previews.active.iter();
@@ -645,7 +781,13 @@ fn extract_impl<const PUBLIC: bool>(
     focus_clips.clear();
     footprints.clear();
     let root_font_size = tree.layout_font_size(root);
-    let plain_snap = tree.clip_snap(root, Affine2d::IDENTITY);
+    let grid = tree.screen_snap(root);
+    if mapping.is_none()
+        && let Some((_, origin)) = grid
+    {
+        out.set_pixel_origin(origin);
+    }
+    let plain_snap = grid.and_then(|grid| snap_world(grid, Affine2d::IDENTITY));
     let styles = &tree.styles;
     let track_focus_clips = !styles.decorations.is_empty() && tree.focused_seats().next().is_some();
     let mapped_clip = mapping.and_then(|map| {
@@ -665,7 +807,9 @@ fn extract_impl<const PUBLIC: bool>(
         }
         Some(contour.coarse_bounds(Affine2d::IDENTITY))
     });
-    let has_transforms = tree.has_visual_transforms() || tree.has_paint_transforms();
+    let has_transforms = tree.has_visual_transforms()
+        || tree.has_paint_transforms()
+        || tree.has_translation_motion();
     let plain_geometry = scroll_paint.is_none()
         && !has_transforms
         && hooks.overlay.is_none()
@@ -674,23 +818,66 @@ fn extract_impl<const PUBLIC: bool>(
     let has_color_matrices = !tree.color_matrices.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
         && styles.border_inline_widths.is_empty()
+        && styles.border_colors.is_empty()
+        && styles.border_inline_colors.is_empty()
         && styles.logical_corners.is_empty()
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
         && styles.backdrop_blurs.is_empty());
     let scrims = modal_scrims(tree, root);
+    let hooks_active =
+        hooks.overlay.is_some() || hooks.text_spans.is_some() || !previews.active.is_empty();
+    let subtree_block = if hooks_active {
+        Some(SubtreeMissReason::OverlayOrPreviewActive)
+    } else if PUBLIC
+        || scroll_paint.is_some()
+        || track_focus_clips
+        || !scrims.is_empty()
+        || tree.layers().len() != 0
+        || tree.layers().contains(root)
+        || tree.portal_host(root).is_some()
+        || tree.exit_snapshot_portal_space(root).is_some()
+    {
+        Some(SubtreeMissReason::UnsupportedFeature)
+    } else {
+        None
+    };
+    if !*bypass_subtrees && subtree_block.is_none() {
+        subtrees.begin(FrameInputs::new(
+            tree,
+            root,
+            mapping,
+            grid,
+            scale_factor,
+            out.font_scope(),
+            [plain_geometry, has_quad_details],
+        ));
+    }
+    let plain_subtrees =
+        plain_geometry && !has_quad_details && !has_clip_paths && !has_color_matrices;
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
         focus_clip_count: focus_clips.len(),
-        world: TransformSpace::IDENTITY,
+        space: ProjectionSpace::new(TransformSpace::IDENTITY),
+        subpixel: false,
         layout_origin: None,
         scroll_group: false,
     };
     let mut index = 0;
     let mut preview = None;
+    let mut preview_includes_root = false;
+    let mut capture: Option<Capture> = None;
     loop {
-        while let Some(scope) = scopes.pop_if(|scope| scope.end == index) {
+        loop {
+            if let Some(capture) = capture
+                .take_if(|capture| capture.end == index && capture.scope_depth == scopes.len())
+            {
+                last_stats.miss(subtrees.rich.finish(capture, out, damage.as_deref()));
+            }
+            let Some(scope) = scopes.pop_if(|scope| scope.end == index) else {
+                break;
+            };
             ctx = scope.parent;
             focus_clips.truncate(ctx.focus_clip_count);
             if scope.pops == [false; 6] && scope.overlay.is_none() {
@@ -724,17 +911,18 @@ fn extract_impl<const PUBLIC: bool>(
         let Some(&node) = order.get(index) else {
             if let Some(next) = remaining_previews.next() {
                 let nodes = previews.orders[next.order].1.nodes.as_slice();
-                out.push_transform(next.world.matrix());
+                out.push_transform(next.space.world.matrix());
                 scopes.push(PaintScope {
                     end: nodes.len(),
                     pops: [true, false, false, false, false, false],
                     parent: ctx,
                     overlay: None,
                 });
-                ctx.world = next.world;
+                ctx.space = next.space;
                 order = nodes;
                 index = 0;
                 preview = nodes.first().map(|node| (node.id, next.anchor));
+                preview_includes_root = next.includes_root;
                 footprints.clear();
                 hooks = ExtractionHooks::default();
                 continue;
@@ -742,6 +930,78 @@ fn extract_impl<const PUBLIC: bool>(
             break;
         };
         let PaintNode { id, end, .. } = node;
+        if node.cache_candidate && !*bypass_subtrees && preview.is_none() && capture.is_none() {
+            if let Some(reason) = subtree_block {
+                last_stats.miss(reason);
+            } else {
+                let initial = subtrees.initial_reason();
+                let reason = match subtrees.rich.try_replay(
+                    tree,
+                    node,
+                    ctx,
+                    initial,
+                    out,
+                    damage.as_deref_mut(),
+                ) {
+                    Ok(()) => {
+                        last_stats.subtree_hits += 1;
+                        index = end;
+                        continue;
+                    }
+                    Err(reason) => reason,
+                };
+                if plain_subtrees
+                    && !ctx.subpixel
+                    && ctx.clip.is_none()
+                    && ctx.opacity == 1.0
+                    && ctx.space.world == TransformSpace::IDENTITY
+                {
+                    match subtrees.emit(
+                        tree,
+                        &order[index..end],
+                        ctx.layout_origin,
+                        out,
+                        damage.as_deref_mut(),
+                        last_stats,
+                    ) {
+                        Outcome::Hit => {
+                            last_stats.subtree_hits += 1;
+                            index = end;
+                            continue;
+                        }
+                        Outcome::Rebuilt(reason) => {
+                            last_stats.miss(reason);
+                            index = end;
+                            continue;
+                        }
+                        Outcome::Unsupported => {}
+                    }
+                }
+                let context = ProbeContext {
+                    parent_origin: ctx.layout_origin,
+                    transforms: has_transforms,
+                    root_font_size,
+                };
+                if let Some(inherited) = InheritedPaint::new(tree, node, ctx)
+                    && supports_rich(tree, &order[index..end], context, last_stats).is_some()
+                {
+                    capture = Some(subtrees.rich.capture(
+                        node,
+                        scopes.len(),
+                        out,
+                        damage.as_deref(),
+                        reason,
+                        Stamp {
+                            revision: tree.subtree_paint_revision(id),
+                            inherited,
+                        },
+                    ));
+                } else {
+                    subtrees.rich.discard(id);
+                    last_stats.miss(SubtreeMissReason::UnsupportedFeature);
+                }
+            }
+        }
         index += 1;
         if preview.is_none()
             && ctx.layout_origin.is_none()
@@ -761,7 +1021,7 @@ fn extract_impl<const PUBLIC: bool>(
         }
         if preview.is_none()
             && tree.layers().contains(id)
-            && tree.layers().is_unprojectable_non_modal(id)
+            && tree.layers().is_placement_hidden(id)
             && !tree.is_exiting_snapshot(id)
         {
             index = end;
@@ -777,7 +1037,7 @@ fn extract_impl<const PUBLIC: bool>(
         let frozen_portal = tree.exit_snapshot_portal_space(id);
         if preview.is_none() && (frozen_portal.is_some() || tree.portal_host(id).is_some()) {
             if let Some(scroll) = &mut scroll_paint {
-                scroll.unsupported = true;
+                scroll.unsupported = Some(ScrollPaintFallback::SurfaceLayers);
                 return;
             }
             let Some(((world, panel_clip), viewport)) = frozen_portal.or_else(|| {
@@ -820,7 +1080,8 @@ fn extract_impl<const PUBLIC: bool>(
                 });
                 ctx.focus_clip_count = focus_clips.len();
             }
-            ctx.world = world;
+            ctx.space = ProjectionSpace::new(world);
+            ctx.subpixel = false;
             ctx.clip = Some(ctx.clip.map_or(viewport, |clip| {
                 clip.intersection(viewport).unwrap_or_default()
             }));
@@ -851,7 +1112,9 @@ fn extract_impl<const PUBLIC: bool>(
             [false; 2]
         };
         if plain_geometry
-            && ctx.world == TransformSpace::IDENTITY
+            && !ctx.subpixel
+            && !styles.preserves_pixel_edges(id)
+            && ctx.space.world == TransformSpace::IDENTITY
             && !clips
             && path.is_none()
             && ctx.clip.is_none()
@@ -880,6 +1143,7 @@ fn extract_impl<const PUBLIC: bool>(
                     && (!has_quad_details
                         || !(styles.border_width_overrides(id).is_some()
                             || styles.border_inline_widths(id).is_some()
+                            || styles.has_border_color_overrides(id)
                             || styles.logical_corners(id).is_some()
                             || styles.paint_border(id).is_some()
                             || styles.decoration(id).is_some()
@@ -898,7 +1162,7 @@ fn extract_impl<const PUBLIC: bool>(
                         text_cache.paint(
                             tree,
                             root,
-                            (id, bounds),
+                            (id, bounds, None),
                             (content, scale_factor, root_font_size, plain_snap),
                             opacity,
                             out,
@@ -910,10 +1174,10 @@ fn extract_impl<const PUBLIC: bool>(
                         tree,
                         root,
                         id,
-                        (&style, bounds, opacity, true, text_allowed),
+                        (&style, bounds, bounds, opacity, true, text_allowed),
                         (&mut *text_cache, scale_factor, root_font_size),
-                        || plain_snap,
-                        out,
+                        None,
+                        (out, capture.as_ref().map(|_| &mut subtrees.rich)),
                     );
                 }
             }
@@ -923,32 +1187,38 @@ fn extract_impl<const PUBLIC: bool>(
             }
             continue;
         }
-        let mut polygon = path.and_then(|path| path.resolve(bounds));
+        let transforms = has_transforms
+            && !(preview_includes_root && preview.is_some_and(|(root, _)| root == id));
+        let mut sample = project_paint_box(tree, id, bounds, ctx.space, grid, transforms);
+        let local = sample.local;
+        let world = sample.space.world;
+        let draw_bounds = sample.draw_bounds();
+        let enters_subpixel =
+            (sample.glide.is_some() || sample.space.preserve_pixel_edges) && !ctx.subpixel;
+        let subpixel = ctx.subpixel || enters_subpixel;
+        if subpixel {
+            sample.snap = None;
+        }
+        let mut polygon = path.and_then(|path| path.resolve(draw_bounds));
         let invalid_path = path.is_some() && polygon.is_none();
         if invalid_path && flags.blend_mode != BlendMode::DstIn {
             index = end;
             continue;
         }
         let mut style = PaintStyle::new(tree, id);
-        let mut child_clip = clips.then(|| tree.padding_clip(id, bounds, clip_axes));
-        // The preview's outer transform already includes the source root's local transform.
-        let local = (has_transforms && Some(id) != preview.map(|(subtree, _)| subtree))
-            .then(|| tree.paint_space_for_bounds(id, bounds))
-            .flatten();
-        let world = local.map_or(ctx.world, |local| ctx.world.compose(local));
+        let mut child_clip =
+            clips.then(|| sample.clip(tree.padding_clip(id, sample.outer, clip_axes)));
+        if let Some(glide) = sample.glide {
+            style.border = glide.current.border(style.border);
+        }
         if !focus_clips.is_empty()
             && let Some(decoration) = style.decoration
             && tree
                 .pseudo_state(id)
                 .intersects(PseudoState::FOCUSED | PseudoState::FOCUS_VISIBLE_WITHIN)
         {
-            style.ring_offset = focus_ring::inset_offset(
-                decoration,
-                bounds,
-                world,
-                tree.space_snap(root, world),
-                focus_clips,
-            );
+            style.ring_offset =
+                focus_ring::inset_offset(decoration, draw_bounds, world, sample.snap, focus_clips);
         }
         let translation = match world.affine().map(Affine2d::to_cols_array) {
             Some([1.0, 0.0, 0.0, 1.0, x, y]) => Some([x, y]),
@@ -958,7 +1228,7 @@ fn extract_impl<const PUBLIC: bool>(
         let mut descendant_clip = active_clip;
         let child_contour = child_clip
             .filter(|_| translation.is_some() || track_focus_clips)
-            .map(|shape| shape.resolve(tree.space_snap(root, world)));
+            .map(|shape| shape.resolve(sample.snap));
         if let Some(contour) = child_contour.filter(|_| translation.is_some()) {
             descendant_clip = world.contour_bounds(contour).and_then(|scissor| {
                 active_clip.map_or(Some(scissor), |clip| clip.intersection(scissor))
@@ -974,9 +1244,9 @@ fn extract_impl<const PUBLIC: bool>(
             .filter(|v| *v != [0.0; 2])
             .map(|v| TransformSpace::Affine(Affine2d::translation(v.map(|v| -v))));
         let offset = translation.unwrap_or_default();
-        let mut child_world = scroll.map_or(world, |scroll| world.compose(scroll));
+        let mut child_space = scroll.map_or(sample.space, |scroll| sample.space.compose(scroll));
         let paints_overlay =
-            overlay_bounds(hooks.overlay.as_deref(), id, bounds).is_some_and(|rect| {
+            overlay_bounds(hooks.overlay.as_deref(), id, draw_bounds).is_some_and(|rect| {
                 active_clip.is_none_or(|clip| clip.intersection(rect.translated(offset)).is_some())
             });
         if let Some(state) = scroll_paint.as_deref_mut()
@@ -984,7 +1254,7 @@ fn extract_impl<const PUBLIC: bool>(
             && opacity < 1.0
         {
             // As new descendants enter the clip, overlap can create an isolation layer.
-            state.unsupported = true;
+            state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
             return;
         }
         let isolated = flags.isolation == Isolation::Isolate
@@ -995,10 +1265,10 @@ fn extract_impl<const PUBLIC: bool>(
                     || footprints.overlap(
                         tree,
                         order,
-                        (id, bounds),
+                        (id, bounds, sample),
                         index..end,
-                        (has_transforms, hooks.overlay.as_deref()),
-                        [(active_clip, world), (descendant_clip, child_world)],
+                        (has_transforms, grid, hooks.overlay.as_deref()),
+                        (active_clip, descendant_clip, child_space),
                     ));
 
         if let Some(state) = scroll_paint.as_deref_mut()
@@ -1006,12 +1276,14 @@ fn extract_impl<const PUBLIC: bool>(
                 || paints_backdrop(tree, id, style.backdrop_blur)
                 || tree.themed_background(id) != Default::default()
                 || style.decoration.is_some()
+                || style.border_colors.is_some()
                 || path.is_some()
+                || subpixel
                 || translation.is_none()
                 || !matches!(tree.kinds[id], NodeKind::Box)
                 || (ctx.scroll_group && (local.is_some() || clips || scroll.is_some())))
         {
-            state.unsupported = true;
+            state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
             return;
         }
         let mut group = None;
@@ -1020,22 +1292,29 @@ fn extract_impl<const PUBLIC: bool>(
             && scroll_axes != [false; 2]
         {
             let (Some(shift), Some(real_clip)) = (translation, descendant_clip) else {
-                state.unsupported = true;
+                state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
                 return;
             };
             if ctx.scroll_group || child_clip.is_none() {
-                state.unsupported = true;
+                state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
                 return;
             }
             let visual = tree.visual_scroll_offset(id);
-            let anchor = std::array::from_fn(|axis| {
-                if scroll_axes[axis] {
-                    (visual[axis] * scale_factor / SCROLL_OVERSCAN).round() * SCROLL_OVERSCAN
-                        / scale_factor
-                } else {
-                    0.0
-                }
-            });
+            let quantized = || {
+                std::array::from_fn(|axis| {
+                    if scroll_axes[axis] {
+                        (visual[axis] * scale_factor / SCROLL_OVERSCAN).round() * SCROLL_OVERSCAN
+                            / scale_factor
+                    } else {
+                        0.0
+                    }
+                })
+            };
+            let anchor = hooks
+                .scroll_anchors
+                .get(state.groups.len())
+                .filter(|group| group.node == id)
+                .map_or_else(quantized, |group| group.anchor);
             let pad = (SCROLL_OVERSCAN + 2.0) / scale_factor;
             let insets = BorderWidths([
                 if scroll_axes[0] { pad } else { 0.0 },
@@ -1045,10 +1324,12 @@ fn extract_impl<const PUBLIC: bool>(
             ]);
             let anchor_transform = Affine2d::translation(anchor.map(|value| -value));
             scroll = Some(TransformSpace::Affine(anchor_transform));
-            child_world = world.compose(TransformSpace::Affine(anchor_transform));
+            child_space = sample
+                .space
+                .compose(TransformSpace::Affine(anchor_transform));
             descendant_clip = Some(real_clip.outset(insets, 0.0));
             if !shift.into_iter().chain(anchor).all(f32::is_finite) || !pad.is_finite() {
-                state.unsupported = true;
+                state.unsupported = Some(ScrollPaintFallback::UnsupportedFeature);
                 return;
             }
             group = Some(ScrollGroup {
@@ -1058,8 +1339,14 @@ fn extract_impl<const PUBLIC: bool>(
             });
         }
 
-        if let Some(local) = local {
-            out.push_transform(local.matrix());
+        let draw_space = local.or_else(|| enters_subpixel.then_some(TransformSpace::IDENTITY));
+        if let Some(local) = draw_space {
+            let snap = if enters_subpixel {
+                SnapMode::Preserve
+            } else {
+                SnapMode::Pixel
+            };
+            out.push_transform_with_snap(local.matrix(), snap);
         }
         let outer_path = polygon.is_some() && flags.blend_mode != BlendMode::DstIn;
         let inner_path = polygon.is_some() && flags.blend_mode == BlendMode::DstIn;
@@ -1071,7 +1358,7 @@ fn extract_impl<const PUBLIC: bool>(
             out.push(PushLayer {
                 opacity,
                 blend_mode: flags.blend_mode,
-                bounds,
+                bounds: draw_bounds,
                 color_matrix,
             });
             if opacity == 0.0 || invalid_path {
@@ -1079,7 +1366,7 @@ fn extract_impl<const PUBLIC: bool>(
                 if outer_path {
                     out.push(PopClip);
                 }
-                if local.is_some() {
+                if draw_space.is_some() {
                     out.push(PopTransform);
                 }
                 if let Some(damage) = damage.as_mut() {
@@ -1095,7 +1382,7 @@ fn extract_impl<const PUBLIC: bool>(
         if inner_path && let Some(polygon) = polygon {
             out.push_clip_polygon(polygon);
         }
-        let drawable = bounds.width > 0.0 && bounds.height > 0.0;
+        let drawable = draw_bounds.width > 0.0 && draw_bounds.height > 0.0;
         let visible = drawable
             && active_clip.is_none_or(|clip| {
                 let visible = |rect: Rect| {
@@ -1107,18 +1394,22 @@ fn extract_impl<const PUBLIC: bool>(
                             )
                             .is_some()
                 };
-                visible(bounds)
-                    || tree
-                        .clip_snap(root, Affine2d::translation(offset))
-                        .is_some_and(|snap| visible(snap.rect(bounds)))
+                visible(draw_bounds)
+                    || !subpixel
+                        && sample
+                            .snap
+                            .is_some_and(|snap| visible(snap.rect(draw_bounds)))
             });
         let hidden_text = text_allowed && !visible && drawable && tree.text_content(id).is_some();
+        if hidden_text && let Some(capture) = &mut capture {
+            capture.disable();
+        }
         let visible_stroke = if !visible
             && drawable
             && let NodeKind::Icon(icon) = &tree.kinds[id]
             && icon.stroke_outset() > 0.0
         {
-            icon_paint_bounds(tree, id, icon, world).is_some_and(|paint| {
+            icon_paint_bounds(tree, id, icon, sample.space).is_some_and(|paint| {
                 active_clip.is_none_or(|clip| {
                     let fringe = 1.5 / scale_factor.max(f32::MIN_POSITIVE);
                     clip.intersection(paint.outset(BorderWidths::default(), fringe))
@@ -1128,7 +1419,6 @@ fn extract_impl<const PUBLIC: bool>(
         } else {
             false
         };
-        let text_snap = || tree.space_snap(root, world);
         if visible
             || visible_stroke
             || hidden_text
@@ -1138,7 +1428,7 @@ fn extract_impl<const PUBLIC: bool>(
                         (id, bounds),
                         offset,
                         clip,
-                        (scale_factor, root_font_size, text_snap()),
+                        (scale_factor, root_font_size, sample.snap),
                     )
                 })
         {
@@ -1147,10 +1437,10 @@ fn extract_impl<const PUBLIC: bool>(
                 tree,
                 root,
                 id,
-                (&style, bounds, opacity, visible, text_allowed),
+                (&style, draw_bounds, bounds, opacity, visible, text_allowed),
                 text,
-                text_snap,
-                out,
+                Some(sample),
+                (out, capture.as_ref().map(|_| &mut subtrees.rich)),
             );
         }
         hooks.record_text(id, text_start, out);
@@ -1183,7 +1473,7 @@ fn extract_impl<const PUBLIC: bool>(
             inner_path,
             isolated,
             outer_path,
-            local.is_some(),
+            draw_space.is_some(),
         ];
         if paints_overlay
             || pops != [false; 6]
@@ -1195,7 +1485,7 @@ fn extract_impl<const PUBLIC: bool>(
                 parent: ctx,
                 overlay: paints_overlay.then_some(PaintOverlayContext {
                     node: id,
-                    bounds,
+                    bounds: draw_bounds,
                     opacity,
                 }),
             });
@@ -1203,7 +1493,8 @@ fn extract_impl<const PUBLIC: bool>(
                 opacity,
                 clip: descendant_clip,
                 focus_clip_count: focus_clips.len(),
-                world: child_world,
+                space: child_space,
+                subpixel,
                 layout_origin,
                 scroll_group: ctx.scroll_group || group.is_some(),
             };
@@ -1212,8 +1503,11 @@ fn extract_impl<const PUBLIC: bool>(
     if mapped_clip.is_some() {
         out.extend_commands([PopClip, PopTransform]);
     }
+    if !*bypass_subtrees && subtree_block.is_none() {
+        subtrees.end_frame();
+    }
     if let Some(damage) = damage {
-        damage.finish(key, out, text_cache, scale_factor);
+        last_stats.damage = damage.finish(key, out, text_cache, scale_factor);
     }
 }
 
@@ -1424,10 +1718,31 @@ fn paint_opacity(opacity: f32) -> f32 {
     0.0_f32.max(opacity).min(1.0)
 }
 
+fn project_paint_box(
+    tree: &UiTree,
+    id: NodeId,
+    bounds: Rect,
+    mut parent: ProjectionSpace,
+    grid: Option<PixelGrid>,
+    transforms: bool,
+) -> ProjectedBox {
+    parent.preserve_pixel_edges |= tree.styles.preserves_pixel_edges(id);
+    // A disabled grid also bypasses the snapped endpoints of an animated box.
+    let grid = grid.filter(|_| !parent.preserve_pixel_edges);
+    tree.project_box(
+        id,
+        bounds,
+        parent,
+        grid,
+        transforms.then_some(ProjectionDomain::Paint),
+    )
+}
+
 struct PaintStyle<'a> {
     visual: &'a VisualStyle,
     corners: Corners,
     border: BorderWidths,
+    border_colors: Option<BorderColors>,
     decoration: Option<&'a QuadDecoration>,
     ring_offset: Option<f32>,
     backdrop_blur: f32,
@@ -1441,10 +1756,30 @@ impl<'a> PaintStyle<'a> {
             visual: &styles.visual[id],
             corners: styles.resolved_corners(id, direction),
             border: styles.painted_border(id, direction),
+            border_colors: styles.resolved_border_colors(id, direction),
             decoration: styles.decoration(id),
             ring_offset: None,
             backdrop_blur: styles.backdrop_blur(id).copied().unwrap_or_default(),
         }
+    }
+
+    fn decoration_view(&self) -> Option<QuadDecorationView<'a>> {
+        if self.decoration.is_none() && self.border_colors.is_none() {
+            return None;
+        }
+        let mut view = self
+            .decoration
+            .map_or_else(QuadDecorationView::default, QuadDecoration::as_view);
+        view.border_colors = self.border_colors;
+        if let Some(offset) = self.ring_offset {
+            view.ring_offset = offset;
+        }
+        Some(view)
+    }
+
+    fn paints_border(&self) -> bool {
+        self.border_colors
+            .map_or(self.visual.border_color.a > 0.0, BorderColors::any_visible)
     }
 
     fn quad_outsets(&self) -> (f32, Option<f32>) {
@@ -1463,7 +1798,7 @@ impl<'a> PaintStyle<'a> {
 
 fn paints_quad(style: &PaintStyle<'_>) -> bool {
     style.visual.background.a > 0.0
-        || style.visual.border_color.a > 0.0
+        || style.paints_border()
         || style
             .decoration
             .is_some_and(|decoration| *decoration != Default::default())
@@ -1519,15 +1854,18 @@ fn icon_paint_bounds(
     tree: &UiTree,
     id: NodeId,
     icon: &Icon,
-    world: TransformSpace,
+    space: ProjectionSpace,
 ) -> Option<Rect> {
     let content = tree
         .content_bounds(id)
         .filter(|&rect| isolation::has_area(rect))?;
-    let world = icon_reflection(tree, id, content).map_or(world, |mirror| {
-        world.compose(TransformSpace::Affine(mirror))
+    let world = icon_reflection(tree, id, content).map_or(space.world, |mirror| {
+        space.world.compose(TransformSpace::Affine(mirror))
     });
-    world.bounds(icon.paint_bounds(content, tree.space_snap(id, world)))
+    let snap = (!space.preserve_pixel_edges)
+        .then(|| tree.space_snap(id, world))
+        .flatten();
+    world.bounds(icon.paint_bounds(content, snap))
 }
 
 fn paint_node_background(
@@ -1537,18 +1875,19 @@ fn paint_node_background(
     bounds: Rect,
     opacity: f32,
     out: &mut DrawList,
+    cache: Option<&mut RichCache>,
 ) {
     let background = tree.themed_background(id);
     let (gradient, image) = if background == Default::default() {
         (None, None)
     } else {
-        tree.resolve_themed_background(id, background, out)
-    };
-    let view = style.decoration.map(|data| {
-        let mut view = data.as_view();
-        if let Some(offset) = style.ring_offset {
-            view.ring_offset = offset;
+        let slots = tree.resolve_themed_background(id, background, out);
+        if let Some(cache) = cache {
+            cache.bind_theme(id, out.commands().len(), slots);
         }
+        slots
+    };
+    let view = style.decoration_view().map(|mut view| {
         if gradient.is_some() {
             view.gradient = None;
         }
@@ -1599,6 +1938,7 @@ fn paint_node_background(
             out.push_decoration_view(fret_render::QuadDecorationView {
                 ring_width: 0.0,
                 shadows: &outer,
+                border_colors: None,
                 ..view
             })
         });
@@ -1618,7 +1958,7 @@ fn paint_node_background(
         opacity,
         tree.layout.direction(id).is_rtl(),
     );
-    if style.visual.border_color.a > 0.0
+    if style.paints_border()
         || !inset.is_empty()
         || view.is_some_and(|view| view.ring_width > 0.0 && view.ring_color.a > 0.0)
     {
@@ -1648,10 +1988,17 @@ fn paint_node(
     tree: &UiTree,
     root: NodeId,
     id: NodeId,
-    (style, bounds, opacity, visible, text_allowed): (&PaintStyle<'_>, Rect, f32, bool, bool),
+    (style, bounds, text_bounds, opacity, visible, text_allowed): (
+        &PaintStyle<'_>,
+        Rect,
+        Rect,
+        f32,
+        bool,
+        bool,
+    ),
     (text_cache, scale, root_font_size): (&mut TextLayoutCache, f32, f32),
-    text_snap: impl FnOnce() -> Option<PixelSnap>,
-    out: &mut DrawList,
+    sample: Option<ProjectedBox>,
+    (out, cache): (&mut DrawList, Option<&mut RichCache>),
 ) {
     if visible && paints_backdrop(tree, id, style.backdrop_blur) {
         out.push(DrawCmd::BackdropBlur {
@@ -1663,7 +2010,7 @@ fn paint_node(
         });
     }
     if visible {
-        paint_node_background(tree, id, style, bounds, opacity, out);
+        paint_node_background(tree, id, style, bounds, opacity, out, cache);
     }
     let tint = || style.visual.tint.modulate_alpha(opacity);
     let paint_fallback = |out: &mut DrawList| {
@@ -1690,8 +2037,16 @@ fn paint_node(
         text_cache.paint(
             tree,
             root,
-            (id, bounds),
-            (content, scale, root_font_size, text_snap()),
+            (id, text_bounds, sample),
+            (
+                content,
+                scale,
+                root_font_size,
+                sample.map_or_else(
+                    || tree.clip_snap(root, Affine2d::IDENTITY),
+                    |sample| sample.snap,
+                ),
+            ),
             opacity,
             out,
         );
@@ -1707,13 +2062,52 @@ fn paint_node(
                 && content.width > 0.0
                 && content.height > 0.0
             {
-                let reflection = icon_reflection(tree, id, content);
-                if let Some(reflection) = reflection {
-                    out.push_transform(reflection.matrix());
-                }
-                out.push_icon(icon, content, color);
-                if reflection.is_some() {
-                    out.push(PopTransform);
+                let moving = sample.and_then(|sample| {
+                    sample.glide.map(|glide| {
+                        let fitted = |bounds| {
+                            let content = tree.content_in_box(id, bounds);
+                            let fit = icon.fit_rect(content);
+                            let reflection = icon_reflection(tree, id, content);
+                            (fit, reflection)
+                        };
+                        let reflect = |(fit, reflection): (Rect, Option<Affine2d>)| {
+                            reflection.map_or(fit, |reflection| reflection.bounds(fit))
+                        };
+                        let local = fitted(sample.outer);
+                        let edges = glide.rect(
+                            reflect(local),
+                            sample.endpoints.map(|bounds| reflect(fitted(bounds))),
+                        );
+                        (local, edges)
+                    })
+                });
+                if let Some(((local, reflection), edges)) = moving {
+                    if edges.width > 0.0
+                        && edges.height > 0.0
+                        && local.width > 0.0
+                        && local.height > 0.0
+                    {
+                        let fit = reflection.map_or(local, |reflection| reflection.bounds(local));
+                        let [sx, sy] = [edges.width / local.width, edges.height / local.height];
+                        let map = Affine2d::from_cols(
+                            [sx, 0.0],
+                            [0.0, sy],
+                            [edges.x - fit.x * sx, edges.y - fit.y * sy],
+                        );
+                        let map = reflection.map_or(map, |reflection| map.compose(reflection));
+                        out.push_transform(map.matrix());
+                        out.push_icon(icon, local, color);
+                        out.push(PopTransform);
+                    }
+                } else {
+                    let reflection = icon_reflection(tree, id, content);
+                    if let Some(reflection) = reflection {
+                        out.push_transform(reflection.matrix());
+                    }
+                    out.push_icon(icon, content, color);
+                    if reflection.is_some() {
+                        out.push(PopTransform);
+                    }
                 }
             }
         }
@@ -1733,6 +2127,7 @@ fn paint_node(
                 nine_slice,
                 nine_slice_style: tree.nine_slice_style(id),
                 radial_fill: tree.sprite_radial_fill(id),
+                sampling: tree.texture_sampling(id),
             };
             if let Some(region) = tree.resolved_atlas_region(id) {
                 if let Some(atlas) = AtlasSpritePaint::new(region, bounds, fit, mirrored, paint) {
@@ -1754,7 +2149,17 @@ fn paint_node(
         NodeKind::Viewport { texture, uv, .. } => {
             if let Some(texture) = tree.texture_for_paint(id, texture) {
                 if let Some((visible, uv)) = tree.viewport_paint_geometry(id, bounds, uv) {
-                    out.push_external_texture(visible, texture, uv, tint(), style.corners);
+                    out.push_external_texture_paint(
+                        visible,
+                        texture,
+                        uv,
+                        tint(),
+                        TexturePaint {
+                            corners: style.corners,
+                            sampling: tree.texture_sampling(id),
+                            ..TexturePaint::default()
+                        },
+                    );
                 }
             } else {
                 paint_fallback(out);

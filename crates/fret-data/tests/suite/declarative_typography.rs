@@ -55,7 +55,7 @@ export component Main() {
                 assert_eq!(style.font_weight, FontWeight::new(600.0));
                 assert_eq!(style.font_style, slant);
                 assert_eq!(style.tabular_nums, has_inline_refinement || tabular);
-                assert_eq!(style.line_height, LineHeight::MetricsRelative(line_height));
+                assert_eq!(style.line_height, LineHeight::FontSizeRelative(line_height));
                 assert_eq!(style.letter_spacing, spacing);
                 assert_eq!(
                     style.alignment,

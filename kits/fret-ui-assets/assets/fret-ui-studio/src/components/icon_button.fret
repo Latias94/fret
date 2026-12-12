@@ -1,0 +1,108 @@
+@fret(1)
+import { Icon } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+export(package) skin StudioButtonSkin {
+    h: clamp($StudioDensityTokens.density.row, .fit, 56dp)
+    pad_start: $StudioTokens.space.lg
+    pad_end: $StudioTokens.space.lg
+    gap: $StudioTokens.space.sm
+    radius: $StudioTokens.radius.sm
+    border: { width: 1px, color: $StudioTokens.border.control }
+    bg: $StudioTokens.surface.control
+    color: $StudioTokens.text.primary
+    text_style: $StudioTokens.font.body
+
+    @transition(prop: .bg, duration: 90ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $StudioTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .active && !.disabled { border: { width: 1px, color: $StudioTokens.border.strong } }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+export(package) skin StudioIconButtonSkin {
+    ...StudioButtonSkin
+    w: $StudioDensityTokens.density.row
+    h: $StudioDensityTokens.density.row
+    pad_start: 0px
+    pad_end: 0px
+}
+
+export component IconButton(
+    label: String,
+    icon: AssetRef<Icon>,
+    disabled: Bool = false,
+    icon_color: Color = $StudioTokens.text.secondary,
+    key: String? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    row &trigger(
+        key: key,
+        skin: StudioIconButtonSkin,
+        align_x: .center,
+        align_y: .center,
+        ...root,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part trigger: Skin<Paint> {
+        on press => emit self::activate()
+        slot {
+            Icon(
+                glyph: icon,
+                size: 16px,
+                color: disabled ? $StudioTokens.text.disabled : icon_color,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+export(package) component StudioAction(
+    label: String,
+    icon: AssetRef<Icon>? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    row(skin: StudioButtonSkin, align_y: .center, ...root, disabled: disabled, a11y_label: label)
+        as export part action: Skin<Paint> {
+        on press => emit self::activate()
+        if let glyph = icon {
+            Icon(glyph: glyph, size: 14px, a11y: .decorative)
+        }
+        text(label, truncate: true, selectable: false)
+    }
+}
+
+export(package) skin StudioSelectionSkin(selected: Bool = false) {
+    h: clamp($StudioDensityTokens.density.row, .fit, 64dp)
+    pad_x: $StudioTokens.space.sm
+    gap: $StudioTokens.space.sm
+    radius: $StudioTokens.radius.xs
+    color: $StudioTokens.text.primary
+    border: { width: 1px, color: #0000 }
+
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .pressed && !.disabled { bg: $StudioTokens.surface.pressed }
+    when selected || .selected || .checked {
+        bg: $StudioTokens.accent.subtle
+        color: $StudioTokens.accent.text
+    }
+    when .active && !.disabled { border: { width: 1px, color: $StudioTokens.border.strong } }
+    when .drop_target && !.disabled {
+        bg: $StudioTokens.status.success_tint
+        border_color: $StudioTokens.status.success
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .disabled { color: $StudioTokens.text.disabled }
+}

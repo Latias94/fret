@@ -1,0 +1,18 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export component Fieldset(
+    label: String = "",
+    disabled: Bool = false,
+    appearance: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Fieldset {
+    col(w: 100%, gap: $AppTokens.space.sm, ...root, a11y_label: label, disabled: disabled)
+        as export part root: Skin<Layout, Paint, Typography> {
+        if label != "" {
+            text(label, font_weight: 600, selectable: false)
+                as export part label: Skin<Paint, Typography>
+        }
+        slot
+    }
+}

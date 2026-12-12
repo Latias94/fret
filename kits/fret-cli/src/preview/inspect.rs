@@ -7,8 +7,9 @@ use std::{
 
 use fret_base::BaseRuntime;
 use fret_core::{NodeId, NodeKind, UiTree, text::TextLayoutCache};
-use fret_data::{DataStore, UiBlueprint, UiValue, patch::MountedBlueprint, runtime::FretBundle};
+use fret_data::{DataStore, UiBlueprint, patch::MountedBlueprint, runtime::FretBundle};
 use fret_render::{Color, DrawList, Rect};
+use fret_tooling::catalog::ProjectCatalog;
 use fret_tooling::oracle::{
     LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutPosition, LayoutSource, OracleVerdict,
     TextContrastInput, TextContrastPaint, inspect_layout_with_file_uris, inspect_text_contrast,
@@ -60,6 +61,7 @@ pub(super) struct LayoutNode {
 
 pub(super) struct LayoutFixture<'a> {
     pub blueprint: &'a UiBlueprint,
+    pub catalog: &'a ProjectCatalog,
     pub file_uris: &'a BTreeMap<u32, &'a str>,
     pub draw: &'a DrawList,
     pub bundle: Option<&'a FretBundle>,
@@ -89,8 +91,6 @@ pub(super) fn collect_layout(
         root: mounted.root(),
         source: Some(source),
         text,
-        root_font_size: fixture.root_font_size,
-        scale_factor: report.fixture.scale,
         text_scale: fixture.text_scale,
         policy: LayoutPolicy::Preview,
     };
@@ -161,7 +161,15 @@ pub(super) fn collect_layout(
             rect: inspected.bounds,
         };
         host_limits(
-            report, tree, store, mounted, base, &resources, node, &location,
+            report,
+            tree,
+            store,
+            mounted,
+            base,
+            fixture.catalog,
+            &resources,
+            node,
+            &location,
         );
         report.layout.insert(
             location.path.clone(),
@@ -250,6 +258,7 @@ fn host_limits(
     store: &DataStore,
     mounted: &MountedBlueprint,
     base: &BaseRuntime,
+    catalog: &ProjectCatalog,
     resources: &Resources<'_>,
     node: NodeId,
     location: &NodeLocation,
@@ -263,15 +272,33 @@ fn host_limits(
                 .unwrap_or(tag);
             report.limit(RUNTIME_PHASES, "host_slot", name, Some(location.clone()));
         }
-        if base.control(node).is_none()
-            && mounted
+        if base.control(node).is_none() {
+            let controller = if mounted
                 .module()
                 .custom_tags()
                 .iter()
                 .any(|spec| spec.tag == tag)
-        {
-            report.limit(RUNTIME_PHASES, "controller", tag, Some(location.clone()));
+            {
+                Some(tag)
+            } else {
+                mounted
+                    .wrapped_controller(node)
+                    .and_then(|name| catalog.controller_key_for(name))
+                    .or_else(|| catalog.tag_controller_key(tag))
+            };
+            if let Some(controller) = controller {
+                report.limit(
+                    RUNTIME_PHASES,
+                    "controller",
+                    controller,
+                    Some(location.clone()),
+                );
+            }
         }
+    }
+    let asset_path = authored_texture_path(resources, mounted, store, node);
+    if let Some(path) = asset_path {
+        report.limit(PIXEL_PHASE, "texture", path, Some(location.clone()));
     }
     let kind = tree.kind(node);
     match kind {
@@ -287,7 +314,7 @@ fn host_limits(
             material.0.to_string(),
             Some(location.clone()),
         ),
-        Some(NodeKind::Sprite { texture, .. }) => {
+        Some(NodeKind::Sprite { texture, .. }) if asset_path.is_none() => {
             texture_limit(report, tree, node, location, Some(*texture));
         }
         Some(NodeKind::Viewport { texture, .. }) => {
@@ -299,22 +326,27 @@ fn host_limits(
             {
                 report.limit(PIXEL_PHASE, "material", material, Some(location.clone()));
             }
-            if let Some(bundle) = resources.bundle {
-                let property = match mounted.tag(node) {
-                    Some("image") => "src",
-                    Some("icon") => "icon",
-                    _ => return,
-                };
-                if let Some(UiValue::U64(id)) = mounted.active_prop(store, node, property)
-                    && let Some(asset) = u32::try_from(id).ok().and_then(|id| bundle.asset(id))
-                    && let Some(path) = bundle.string(asset.path_id)
-                {
-                    report.limit(PIXEL_PHASE, "texture", path, Some(location.clone()));
-                }
-            }
         }
         _ => {}
     }
+}
+
+fn authored_texture_path<'a>(
+    resources: &Resources<'a>,
+    mounted: &MountedBlueprint,
+    store: &DataStore,
+    node: NodeId,
+) -> Option<&'a str> {
+    let bundle = resources.bundle?;
+    let properties: &[&str] = match mounted.tag(node)? {
+        "image" => &["src", "image"],
+        "icon" => &["icon"],
+        _ => return None,
+    };
+    let id = properties
+        .iter()
+        .find_map(|name| mounted.active_prop(store, node, name)?.as_u64())?;
+    bundle.string(bundle.asset(u32::try_from(id).ok()?)?.path_id)
 }
 
 fn texture_limit(

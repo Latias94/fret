@@ -11,8 +11,8 @@ export component Avatar(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     stack(
-        w: size,
-        h: size,
+        w: max(size, 2rem),
+        h: max(size, 2rem),
         bg: $AppTokens.surface.elevated,
         radius: $AppTokens.radius.pill,
         overflow: .clip,
@@ -24,6 +24,7 @@ export component Avatar(
             initials,
             anchor: .center,
             color: $AppTokens.text.secondary,
+            font_size: $AppTokens.font.size_sm,
             font_weight: 600,
             selectable: false,
             a11y: .decorative,

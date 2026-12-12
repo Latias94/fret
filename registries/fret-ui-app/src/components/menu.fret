@@ -93,6 +93,7 @@ component MenuOption(item: MenuItem, selected: RowKey?, close_on_select: Bool?) 
         disabled: item.disabled,
         selected: item.id == selected,
         close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
     ) as export part entry: Skin<Paint, Typography> {
         on select => emit self::select(item.id)
         when item.variant == "destructive" && .hover && !.disabled {
@@ -131,6 +132,7 @@ component MenuCheckbox(
         aria_keyshortcuts: item.shortcut,
         disabled: item.disabled,
         close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
     ) as export part entry: Skin<Paint, Typography> {
         on change => {
             if item.checked != null {
@@ -173,6 +175,7 @@ component MenuRadio(
         aria_keyshortcuts: item.shortcut,
         disabled: item.disabled,
         close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
         group: item.group ?? "",
         host_owned_group: item.checked != null,
     ) as export part entry: Skin<Paint, Typography> {
@@ -262,13 +265,15 @@ component MenuEntry(item: MenuItem, selected: RowKey?, close_on_select: Bool?) {
 }
 
 component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography, Motion, A11y>) wraps headless::Menu {
-    row &host(w: 100%, ...root, item_key: item.id, disabled: item.disabled)
+    col &host(w: 100%, ...root, item_key: item.id, disabled: item.disabled)
         as export part entry: Skin<Paint, Typography> {
         row &trigger(
+            w: 100%,
             skin: MenuEntrySkin,
             align_y: .center,
             a11y_label: item.label,
             aria_keyshortcuts: item.shortcut,
+            hit: .opaque,
         ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
                 MenuCaption(item: item)
@@ -283,8 +288,8 @@ component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography,
             }
         }
         scroll_view(
-            w: clamp(196dp, .fit, 320dp),
-            h: clamp(0dp, .fit, 320dp),
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             pad: $AppTokens.space.xs,
             axis: .y,
@@ -307,6 +312,7 @@ component MenuLeaves(items: List<MenuItem> = [], selected: RowKey?, close_on_sel
                 align_y: .center,
                 item_key: item.id,
                 disabled: true,
+                role: .menuitem,
                 a11y_label: item.label,
             ) as export part entry: Skin<Paint, Typography> {
                 MenuCaption(item: item)
@@ -342,10 +348,9 @@ component MenuGrandchildren(items: List<MenuItem> = [], selected: RowKey?, close
                         items: item.items,
                         selected: selected,
                         close_on_select: item.close_on_select ?? close_on_select,
-                    ) {
+                    ) as part entry = entry {
                         on select(key) => emit self::select(key)
                         on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
                     }
                 }
             }
@@ -374,10 +379,9 @@ component MenuChildren(items: List<MenuItem> = [], selected: RowKey?, close_on_s
                         items: item.items,
                         selected: selected,
                         close_on_select: item.close_on_select ?? close_on_select,
-                    ) {
+                    ) as part entry = entry {
                         on select(key) => emit self::select(key)
                         on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
                     }
                 }
             }
@@ -406,10 +410,9 @@ component MenuItems(items: List<MenuItem> = [], selected: RowKey?, close_on_sele
                         items: item.items,
                         selected: selected,
                         close_on_select: item.close_on_select ?? close_on_select,
-                    ) {
+                    ) as part entry = entry {
                         on select(key) => emit self::select(key)
                         on check_request(request) => emit self::check_request(request)
-                        export part entry = entry
                     }
                 }
             }
@@ -456,10 +459,9 @@ export component Submenu(
                     items: item.items,
                     selected: selected,
                     close_on_select: item.close_on_select ?? close_on_select,
-                ) {
+                ) as part entry = entry {
                     on select(key) => emit self::select(key)
                     on check_request(request) => emit self::check_request(request)
-                    export part entry = entry
                 }
             }
         }
@@ -470,7 +472,7 @@ export component Menu(
     items: List<MenuItem> = [],
     selected: RowKey? = null,
     close_on_select: Bool? = null,
-    inout open: Bool? = null,
+    inout open: Bool?,
     title: String = "",
     trigger_label: String = "Open menu",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
@@ -479,8 +481,13 @@ export component Menu(
     event check_request(MenuCheckRequest)
     event dismiss()
     col &host(w: .fit, ...root, open <=>? open) as export part root: Skin<Paint> {
-        row &trigger(w: .fit, skin: AppControl, align_y: .center, a11y_label: trigger_label)
-            as export part trigger: Skin<Paint, Typography> {
+        row &trigger(
+            key: "menu_trigger",
+            w: .fit,
+            skin: AppControl,
+            align_y: .center,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
             when .open && !.disabled { bg: $AppTokens.accent.subtle }
             slot trigger {
                 text(trigger_label, selectable: false)
@@ -493,8 +500,8 @@ export component Menu(
             }
         }
         scroll_view(
-            w: clamp(196dp, .fit, 320dp),
-            h: clamp(0dp, .fit, 320dp),
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
             axis: .y,
             overscroll: .contain,
             focusable: false,
@@ -538,14 +545,15 @@ export component ContextMenu(
     event dismiss()
     state open: Bool = false
     col &host(w: .fit, ...root, open <=> open, a11y_label: label) as export part root: Skin<Paint> {
-        row(skin: AppControl, a11y_label: label) as export part trigger: Skin<Paint, Typography> {
+        row(key: "menu_trigger", skin: AppControl, a11y_label: label)
+            as export part trigger: Skin<Paint, Typography> {
             slot {
                 text(label, selectable: false)
             }
         }
         scroll_view(
-            w: clamp(196dp, .fit, 320dp),
-            h: clamp(0dp, .fit, 320dp),
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
             axis: .y,
             overscroll: .contain,
             focusable: false,

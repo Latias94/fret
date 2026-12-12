@@ -1,0 +1,127 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import {
+    ColorChannel,
+    ColorPickerPopover,
+    ColorPickerSwatches,
+    ColorPickerView,
+    ColorPlaneMode,
+    ColorReadout,
+    PickerButton,
+} from "./color_picker_popover.fret"
+
+export component WorkbenchColorPicker(
+    color: Color? = null,
+    label: String = "Color",
+    inout picker_view: ColorPickerView = {},
+    confirmed_view: ColorPickerView? = null,
+    inout swatches: ColorPickerSwatches = {},
+    inout open: Bool = false,
+    inout hex: String,
+    read_only: Bool = false,
+    disabled: Bool = false,
+    mixed: Bool = false,
+    row: RowKey? = null,
+    sample_scope: String? = null,
+    reason: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event open(row: RowKey?)
+    event dismiss()
+    event preview(color: Color)
+    event commit(color: Color)
+    event plane_mode_change(mode: ColorPlaneMode)
+    event readout_change(mode: ColorReadout)
+    event channel_change(channel: ColorChannel, value: Number)
+    event hex_change(hex: String)
+    event save_swatch()
+    event eyedropper()
+    event cancel_eyedropper()
+    event choose(color: Color)
+
+    let locked = read_only || disabled
+    let view = confirmed_view ?? picker_view
+
+    ColorPickerPopover(
+        open <=>? open,
+        hex <=>? hex,
+        request_open: is_provided(open),
+        label: label,
+        reason: reason,
+        picker_view <=>? picker_view,
+        confirmed_view: confirmed_view,
+        swatches <=>? swatches,
+        sample_scope: sample_scope,
+        disabled: disabled,
+        read_only: read_only,
+        mixed: mixed,
+        hdr: true,
+        ...root,
+    ) as export part panel = content: Skin<Paint> {
+        export part trigger = trigger: Skin<Paint>
+        export part plane = plane: Skin<Paint>
+        export part hex = hex: Skin<Paint, Typography>
+        on open => emit self::open(row)
+        on dismiss => emit self::dismiss()
+        on preview(color) => emit self::preview(color)
+        on commit(color) => emit self::commit(color)
+        on channel_change(channel, value) => emit self::channel_change(channel, value)
+        on hex_change(value) => emit self::hex_change(value)
+        on save_swatch => emit self::save_swatch()
+        on eyedropper => emit self::eyedropper()
+        on cancel_eyedropper => emit self::cancel_eyedropper()
+        on saved_swatch(color) => {
+            emit self::choose(color)
+            emit self::commit(color)
+        }
+        on recent_swatch(color) => {
+            emit self::choose(color)
+            emit self::commit(color)
+        }
+        fill trigger {
+            slot trigger {
+                frame(
+                    w: 24dp,
+                    h: 14dp,
+                    bg: color ?? $StudioTokens.accent.primary,
+                    radius: $StudioTokens.radius.xs,
+                    border: { width: 1px, color: $StudioTokens.border.control },
+                    hit: .none,
+                    a11y: .decorative,
+                ) {}
+                if mixed {
+                    text("Mixed colors", w: 1fr, truncate: true, selectable: false)
+                }
+            }
+        }
+        fill plane {
+            slot plane
+        }
+        fill tools(view: view) {
+            flow(w: 1fr, wrap: true, align_y: .center, gap: $StudioTokens.space.xs) {
+                PickerButton(label: "HSV", disabled: locked, selected: view.plane_mode == 0.0)
+                    as part sv_tab = action {
+                    on activate => emit self::plane_mode_change(.Hsv)
+                }
+                PickerButton(label: "OKHSL", disabled: locked, selected: view.plane_mode == 1.0)
+                    as part okhsl_tab = action {
+                    on activate => emit self::plane_mode_change(.Okhsl)
+                }
+                PickerButton(label: "Linear", disabled: locked, selected: view.readout == "linear")
+                    as part linear_tab = action {
+                    on activate => emit self::readout_change(.Linear)
+                }
+                PickerButton(label: "sRGB", disabled: locked, selected: view.readout == "srgb")
+                    as part srgb_tab = action {
+                    on activate => emit self::readout_change(.Srgb)
+                }
+                PickerButton(label: "Hex", disabled: locked, selected: view.readout == "hex")
+                    as part hex_tab = action {
+                    on activate => emit self::readout_change(.Hex)
+                }
+                slot actions(chosen: view.linear, locked: locked)
+            }
+        }
+    }
+}

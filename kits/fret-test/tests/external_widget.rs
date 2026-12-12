@@ -22,16 +22,9 @@ use support::{DRAG_NUMBER_TAG, DragNumber, center, key, number_edits};
 
 const NUMBER_SOURCE: &str = r#"@fret(1)
 
-template Main {
-    box &panel {
-        width: 120px
-        height: 72px
-        flex-direction: "column"
-        external_drag_number &exposure {
-            caption: "Exposure"
-            width: 100px
-            height: 28px
-        }
+export component Main() {
+    col &panel(w: 120px, h: 72px) {
+        external_drag_number &exposure(caption: "Exposure", w: 100px, h: 28px)
     }
 }
 "#;
@@ -328,7 +321,7 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
     let changed = NUMBER_SOURCE
         .replace(
             "        external_drag_number",
-            "        text(\"Added\") { height: 16px }\n        external_drag_number",
+            "        text(\"Added\", h: 16px)\n        external_drag_number",
         )
         .replace("caption: \"Exposure\"", "caption: \"Gain\"");
     ui.reload(parse_blueprint(&changed).unwrap()).unwrap();
@@ -409,7 +402,7 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
 }
 
 #[test]
-fn ordinal_reuse_does_not_migrate_the_external_edit_session() {
+fn replacing_an_anonymous_widget_cancels_the_external_edit_session() {
     let source = NUMBER_SOURCE.replace(" &exposure", "");
     let (mut ui, mut number, path) = number_fixture(&source);
     let field = number.field();
@@ -422,20 +415,44 @@ fn ordinal_reuse_does_not_migrate_the_external_edit_session() {
         PointerPhase::Move([8.0, 0.0]).at(MOUSE, OUTSIDE),
     );
 
-    ui.reload(parse_blueprint(&source.replace("Exposure", "Opacity")).unwrap())
+    let caption_changed = source.replace("Exposure", "Gain");
+    ui.reload(parse_blueprint(&caption_changed).unwrap())
         .unwrap();
-    assert!(
-        sync_number(&mut ui, &mut number)
-            .sessions_reset
-            .contains(&anchor)
-    );
+    let delta = sync_number(&mut ui, &mut number);
+    assert!(delta.props_changed.contains(&anchor));
+    assert!(!delta.sessions_reset.contains(&anchor));
     assert_eq!(number.field(), field);
     assert_eq!(ui.tree.children(anchor), [field]);
+    assert_eq!(ui.tree.pointer_capture(MOUSE).unwrap().target, field);
+    assert_eq!(Finder::Label("Gain").find(&ui.snapshot()), [field]);
+    assert_eq!(numeric(&ui, field).value, 14.0);
+
+    let replacement = r#"@fret(1)
+
+component OpacityField() {
+    external_drag_number(caption: "Opacity", w: 100px, h: 28px)
+}
+
+export component Main() {
+    col &panel(w: 120px, h: 72px) {
+        OpacityField()
+    }
+}
+"#;
+    ui.reload(parse_blueprint(replacement).unwrap()).unwrap();
+    let delta = sync_number(&mut ui, &mut number);
+    let new_field = number.field();
+    let new_anchor = ui.tree.parent(new_field).unwrap();
+    assert!(delta.removed.contains(&anchor));
+    assert!(delta.spawned.contains(&new_anchor));
+    assert!(ui.tree.kind(field).is_none());
+    assert_ne!(new_field, field);
+    assert_eq!(ui.tree.children(new_anchor), [new_field]);
     assert_eq!(ui.tree.focused(), None);
     assert_eq!(ui.tree.pointer_capture(MOUSE), None);
     assert_eq!(ui.tree.take_pointer_lock_request(), Some(false));
-    assert_eq!(Finder::Label("Opacity").find(&ui.snapshot()), [field]);
-    assert_eq!(numeric(&ui, field).value, 10.0);
+    assert_eq!(Finder::Label("Opacity").find(&ui.snapshot()), [new_field]);
+    assert_eq!(numeric(&ui, new_field).value, 10.0);
     number_input(&mut ui, &mut number, UP.at(MOUSE, point));
     assert_eq!(
         number_edits(
@@ -455,22 +472,10 @@ fn ordinal_reuse_does_not_migrate_the_external_edit_session() {
 fn curve_fixture(material: MaterialId) -> (FretTester, CurveEditor) {
     let source = r#"@fret(1)
 
-template Main {
-    box {
-        width: 120px
-        height: 96px
-        flex-direction: "column"
-        host_slot &curve {
-            key: "curve"
-            width: 96px
-            height: 64px
-        }
-        button &peer {
-            key: "peer"
-            label: "Peer"
-            width: 96px
-            height: 24px
-        }
+export component Main() {
+    col(w: 120px, h: 96px) {
+        host_slot &curve(key: "curve", w: 96px, h: 64px)
+        button &peer(key: "peer", a11y_label: "Peer", w: 96px, h: 24px)
     }
 }
 "#;

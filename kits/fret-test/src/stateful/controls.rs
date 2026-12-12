@@ -36,15 +36,12 @@ fn trigger_count(ui: &mut FretTester, name: &str, target: NodeId) -> usize {
 pub(super) fn pin_input(mode: u8, frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     let mut ui = mount(
         r#"@fret(1)
+
 action submit() = "pin.submit"
-template Main {
-    pin_input {
-        length: 3
-        pattern: "numeric"
-        default-value: "12"
-        text_input @part(input) {
-            key: "input"
-            width: 120px; height: 24px
+
+export component Main() {
+    pin_input(length: 3, pattern: "numeric", default_value: "12") {
+        text_input(key: "input", w: 120px, h: 24px) as part input {
             on submit => emit submit()
         }
     }
@@ -109,17 +106,21 @@ template Main {
 pub(super) fn tabs(mode: u8, frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     let mut ui = mount(
         r#"@fret(1)
+
 state selected: String = "one"
-template Main {
-    tabs {
-        key: "tabs"
-        value <=> selected
-        row @part(strip) {
-            box @part(tab) { key: "one"; item-key: "one"; width: 50px; height: 26px; }
-            box @part(tab) { key: "two"; item-key: "two"; width: 50px; height: 26px; }
+
+export component Main() {
+    tabs(key: "tabs", value <=> selected) {
+        row() as part strip {
+            frame(key: "one", item_key: "one", w: 50px, h: 26px) as part tab
+            frame(key: "two", item_key: "two", w: 50px, h: 26px) as part tab
         }
-        box @part(panel) { item-key: "one"; text("First panel") }
-        box @part(panel) { item-key: "two"; text("Second panel") }
+        frame(item_key: "one") as part panel {
+            text("First panel")
+        }
+        frame(item_key: "two") as part panel {
+            text("Second panel")
+        }
     }
 }
 "#,
@@ -160,13 +161,14 @@ template Main {
 pub(super) fn hold_button(mode: u8, frames: &mut FrameAudit<'_>, observed: &mut Observations) {
     let mut ui = mount(
         r#"@fret(1)
+
 action held() = "hold.complete"
-template Main {
-    col {
-        hold_button {
-            hold-duration: 300ms
+
+export component Main() {
+    col() {
+        hold_button(hold_duration: 300ms) {
             on press => emit held()
-            box @part(trigger) { key: "hold"; width: 120px; height: 24px; }
+            frame(key: "hold", w: 120px, h: 24px) as part trigger
         }
     }
 }

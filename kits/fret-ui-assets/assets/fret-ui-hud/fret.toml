@@ -1,0 +1,32 @@
+[package]
+name = "@fret_ui/hud_recipes"
+version = "1.0.0"
+role = "library"
+
+[dependencies]
+"@fret_ui/game" = { path = "../../fret-ui-game" }
+
+[exports]
+"." = "src/index.fret"
+"./index.fret" = "src/index.fret"
+"./chat_overlay.fret" = "src/chat_overlay.fret"
+"./combat_feed.fret" = "src/combat_feed.fret"
+"./compass_bar.fret" = "src/compass_bar.fret"
+"./cross_hotbar.fret" = "src/cross_hotbar.fret"
+"./cue_profiles.fret" = "src/cue_profiles.fret"
+"./damage_numbers.fret" = "src/damage_numbers.fret"
+"./dialog_box.fret" = "src/dialog_box.fret"
+"./hold_action.fret" = "src/hold_action.fret"
+"./hotbar.fret" = "src/hotbar.fret"
+"./inventory_transfer.fret" = "src/inventory_transfer.fret"
+"./keybind_capture.fret" = "src/keybind_capture.fret"
+"./minimap_frame.fret" = "src/minimap_frame.fret"
+"./nameplate_pool.fret" = "src/nameplate_pool.fret"
+"./quest_tracker.fret" = "src/quest_tracker.fret"
+"./radial_wheel.fret" = "src/radial_wheel.fret"
+"./resource_bar.fret" = "src/resource_bar.fret"
+"./seat_modal_host.fret" = "src/seat_modal_host.fret"
+"./threat_ring.fret" = "src/threat_ring.fret"
+"./touch_controls.fret" = "src/touch_controls.fret"
+"./typewriter_dialog.fret" = "src/typewriter_dialog.fret"
+"./world_markers.fret" = "src/world_markers.fret"

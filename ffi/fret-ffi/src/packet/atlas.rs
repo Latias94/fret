@@ -1,7 +1,9 @@
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
 
-use fret_render::{IconId, Rect, raster::GlyphVariant};
-use swash::scale::image::{Content, Image};
+use fret_render::{
+    IconId, Rect,
+    raster::{GlyphVariant, RasterContent, RasterImage},
+};
 
 use crate::{
     abi::{FRET_ERR_CAPACITY, FRET_ERR_INVALID_ARGUMENT, FretResult},
@@ -105,10 +107,10 @@ impl Atlas {
         self.recent[Self::cache_index(key)] = Some(CachedTile { key, tile });
     }
 
-    pub fn insert(&mut self, image: &Image, bounds: Rect, private: bool) -> FretResult<Tile> {
+    pub fn insert(&mut self, image: &RasterImage, bounds: Rect, private: bool) -> FretResult<Tile> {
         let width = image.placement.width;
         let height = image.placement.height;
-        let color = image.content == Content::Color;
+        let color = image.content == RasterContent::Color;
         let bytes_per_pixel = if color { 4 } else { 1 };
         if width == 0
             || height == 0

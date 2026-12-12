@@ -134,3 +134,50 @@ fn check_and_preview_reject_a_missing_required_catalog_part() {
     assert_eq!(diagnostics, preview["diagnostics"]);
     assert_eq!(diagnostics[0]["message"], "`knob` requires part `dial`");
 }
+
+#[test]
+fn build_checks_manifest_and_explicit_catalogs_before_writing() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("fret.toml"), MANIFEST).unwrap();
+    let descriptor = TAG.descriptor("studio-host", 1, "studio-host.knob");
+    for catalog in ["controls.fret-controls.json", "override.json"] {
+        fs::write(root.join(catalog), descriptor.canonical_json()).unwrap();
+        let build = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_fret"));
+            command
+                .current_dir(root)
+                .args(["build", "src/main.fret", "-o", "ui.fretb"]);
+            if catalog == "override.json" {
+                command.args(["--catalog", catalog]);
+            }
+            command.output().unwrap()
+        };
+        let entry = root.join("src/main.fret");
+        let bundle = root.join("ui.fretb");
+        fs::write(&entry, ENTRY).unwrap();
+        let result = build();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bytes = fs::read(&bundle).unwrap();
+        FretBundle::from_fretb(&bytes, &Default::default()).unwrap();
+
+        fs::write(
+            &entry,
+            ENTRY.replace(" as export part dial: Skin<Paint>", ""),
+        )
+        .unwrap();
+        let result = build();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("`knob` requires part `dial`"));
+        assert_eq!(fs::read(&bundle).unwrap(), bytes);
+        fs::remove_file(&bundle).unwrap();
+        assert!(!build().status.success());
+        assert!(!bundle.exists());
+        fs::remove_file(root.join(catalog)).unwrap();
+    }
+}

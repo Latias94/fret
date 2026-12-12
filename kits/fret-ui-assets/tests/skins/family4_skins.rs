@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget, accesskit};
@@ -8,243 +8,144 @@ use fret_core::{
     semantics::{SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
 };
-use fret_data::{
-    UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
-    },
-};
+use fret_data::UiValue;
 use fret_test::{FretTester, ddmin};
-use fret_ui_assets::BuiltinAssetProvider;
 
-use super::common::key;
+use super::common::{key, record};
 
-const APP: &str = r#"
-@fret(1)
+const APP: &str = r#"@fret(1)
+
 action choose(RowKey) = "choose"
 
 action move() = "move"
+
 action zoom() = "zoom"
+
 extern items: List<skin::MenuItem>
+
 extern orientation: String
+
 extern show_move: Bool
-import "@fret-ui/app/components/menu.fret" as skin
-import "@fret-ui/app/components/toolbar.fret" as tools_skin
-import "@fret-ui/app/themes/dark.fret"
-template Main {
-    box {
-        width: 100%
-        height: 100%
-        flex-direction: "column"
-        gap: 10px
-        padding: 24px
-        menu_bar &bar {
-            key: "bar"
-            aria-label: "Commands"
-            skin::Menu &commands(part: "entry", trigger_label: "Actions", items: items) {
+
+import "@fret_ui/app/components/menu.fret" as skin
+
+import "@fret_ui/app/components/toolbar.fret" as tools_skin
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+export component Main() {
+    col(w: 100%, h: 100%, gap: 10px, pad: 24px) {
+        menu_bar &bar(key: "bar", a11y_label: "Commands") {
+            skin::Menu &commands(trigger_label: "Actions", items: items) as part entry = root {
                 on select(item) => emit choose(item)
             }
         }
         skin::ContextMenu &context(label: "Scene", items: items) {
             on select(item) => emit choose(item)
         }
-        button &before_tools {
-            key: "before_tools"
-            value: "Before tools"
-        }
+        button &before_tools(key: "before_tools", a11y_label: "Before tools")
         tools_skin::Toolbar(label: "Tools", orientation: orientation) {
             if (show_move) {
-                button &move @part(item) {
-                    value: "Move"
-                    width: 74px
-                    height: 30px
+                button &move(a11y_label: "Move", w: 74px, h: 30px) as part item {
                     on click => emit move()
                 }
             }
-            button &zoom @part(item) {
-                value: "Zoom"
-                width: 74px
-                height: 30px
+            button &zoom(a11y_label: "Zoom", w: 74px, h: 30px) as part item {
                 on click => emit zoom()
             }
         }
-        button &after {
-            key: "after"
-            value: "After tools"
-        }
-        radial_menu &dial {
-            key: "dial"
-            aria-label: "Dial"
-            height: 112px
-            width: 174px
-            box &east @part(item) {
-                key: "east"
-                aria-label: "East"
-                item-key: "east"
-                width: 60px
-                height: 28px
-            }
-            box &west @part(item) {
-                key: "west"
-                aria-label: "West"
-                item-key: "west"
-                width: 60px
-                height: 28px
-            }
+        button &after(key: "after", a11y_label: "After tools")
+        radial_menu &dial(key: "dial", a11y_label: "Dial", h: 112px, w: 174px) {
+            frame &east(key: "east", a11y_label: "East", item_key: "east", w: 60px, h: 28px) as part item
+            frame &west(key: "west", a11y_label: "West", item_key: "west", w: 60px, h: 28px) as part item
         }
     }
 }
 "#;
 
-const STUDIO: &str = r#"
-@fret(1)
+const STUDIO: &str = r#"@fret(1)
+
 action choose(RowKey) = "choose"
 
-import "@fret-ui/studio/components/menu_bar.fret"
-import "@fret-ui/studio/components/context_menu.fret"
-import "@fret-ui/studio/components/tool_strip.fret" as tools_skin
-import "@fret-ui/studio/themes/dark.fret"
+import { MenuBar } from "@fret_ui/studio/components/menu_bar.fret"
+
+import { ContextMenu, MenuEntry, MenuItem } from "@fret_ui/studio/components/context_menu.fret"
+
+import "@fret_ui/studio/components/tool_strip.fret" as tools_skin
+
+import "@fret_ui/studio/themes/dark.fret"
+
 extern items: List<MenuEntry>
+
 extern menus: List<MenuItem>
+
 extern tools: List<tools_skin::ToolItem>
-extern orientation: "horizontal" | "vertical"
+
+extern orientation: String
+
 action tool(RowKey)
-template Main {
-    box {
-        width: 100%
-        height: 100%
-        flex-direction: "column"
-        gap: 12px
-        padding: 22px
+
+export component Main() {
+    col(w: 100%, h: 100%, gap: 12px, pad: 22px) {
         MenuBar &bar(label: "Commands", menus: menus) {
             on select(item) => emit choose(item)
         }
         ContextMenu &context(label: "Scene", items: items) {
             on select(item) => emit choose(item)
-            slot target {
-                button {
-                    value: "Target"
-                    width: 88px
-                    height: 30px
-                }
+            fill target {
+                button(a11y_label: "Target", w: 88px, h: 30px)
             }
         }
-        button &before_tools {
-            key: "before_tools"
-            value: "Before tools"
-        }
-        tools_skin::ToolStrip(label: "Tools", tools: tools, orientation: orientation) {
+        button &before_tools(key: "before_tools", a11y_label: "Before tools")
+        tools_skin::ToolStrip(label: "Tools", tools: tools, vertical: orientation == "vertical") {
             on activate(item) => emit tool(item)
         }
-        button &after {
-            key: "after"
-            value: "After tools"
-        }
-        radial_menu &dial {
-            key: "dial"
-            aria-label: "Dial"
-            height: 112px
-            width: 174px
-            box {
-                flex-direction: "column"
-                text &east @part(item) {
-                    key: "east"
-                    value: "East"
-                    aria-label: "East"
-                    item-key: "east"
-                    width: 60px
-                    height: 28px
-                }
-                text &west @part(item) {
-                    key: "west"
-                    value: "West"
-                    aria-label: "West"
-                    item-key: "west"
-                    width: 60px
-                    height: 28px
-                }
+        button &after(key: "after", a11y_label: "After tools")
+        radial_menu &dial(key: "dial", a11y_label: "Dial", h: 112px, w: 174px) {
+            col() {
+                text &east("East", key: "east", a11y_label: "East", item_key: "east", w: 60px, h: 28px) as part item
+                text &west("West", key: "west", a11y_label: "West", item_key: "west", w: 60px, h: 28px) as part item
             }
         }
     }
 }
 "#;
 
-const INDEPENDENT: &str = r#"
-@fret(1)
+const INDEPENDENT: &str = r#"@fret(1)
+
 action choose(RowKey) = "choose"
+
 extern orientation: String
+
 extern show_move: Bool
 
-template Main {
-    box {
-        width: 100%
-        height: 100%
-        flex-direction: "column"
-        gap: 12px
-        padding: 22px
-        menu_bar {
-            aria-label: "Commands"
-            menu @part(entry) {
-                button @part(trigger) {
-                    value: "Actions"
-                    width: 100px
-                    height: 32px
-                }
-                box @part(content) {
-                    aria-label: "Actions"
-                    width: 135px
-                    flex-direction: "column"
-                    box {
-                        flex-direction: "column"
-                        menu_item @part(entry) {
-                            aria-label: "Copy"
-                            height: 28px
-                            on select => emit choose("copy")
+export component Main() {
+    col(w: 100%, h: 100%, gap: 12px, pad: 22px) {
+        menu_bar(a11y_label: "Commands") {
+            menu() as part entry {
+                button(a11y_label: "Actions", w: 100px, h: 32px) as part trigger
+                col(a11y_label: "Actions", w: 135px) as part content {
+                    col() {
+                        menu_item(a11y_label: "Copy", h: 28px) as part entry {
+                            on select => emit choose(1u64)
                         }
-                        menu_item_checkbox @part(entry) {
-                            aria-label: "Snap"
-                            height: 28px
-                            on click => emit choose("snap")
-                            box @part(indicator) {
-                                width: 10px
-                                height: 10px
-                            }
+                        menu_item_checkbox(a11y_label: "Snap", h: 28px) as part entry {
+                            on click => emit choose(2u64)
+                            frame(w: 10px, h: 10px) as part indicator
                         }
-                        menu_item_radio @part(entry) {
-                            group: "scale"
-                            aria-label: "Linear"
-                            height: 28px
-                            default-value: true
-                            on click => emit choose("linear")
-                            box @part(indicator) {
-                                width: 10px
-                                height: 10px
-                            }
+                        menu_item_radio(group: "scale", a11y_label: "Linear", h: 28px, default_value: true) as part entry {
+                            on click => emit choose(3u64)
+                            frame(w: 10px, h: 10px) as part indicator
                         }
-                        menu_item_radio @part(entry) {
-                            group: "scale"
-                            aria-label: "Log"
-                            height: 28px
-                            on click => emit choose("log")
-                            box @part(indicator) {
-                                width: 10px
-                                height: 10px
-                            }
+                        menu_item_radio(group: "scale", a11y_label: "Log", h: 28px) as part entry {
+                            on click => emit choose(4u64)
+                            frame(w: 10px, h: 10px) as part indicator
                         }
-                        menu @part(entry) {
-                            text @part(trigger) {
-                                value: "More"
-                                aria-label: "More"
-                                height: 28px
-                            }
-                            box @part(content) {
-                                aria-label: "More"
-                                width: 100px
-                                box @part(item) {
-                                    aria-label: "Nested"
-                                    width: 100px
-                                    height: 28px
-                                    on select => emit choose("nested")
+                        menu() as part entry {
+                            text("More", a11y_label: "More", h: 28px) as part trigger
+                            frame(a11y_label: "More", w: 100px) as part content {
+                                frame(a11y_label: "Nested", w: 100px, h: 28px) as part item {
+                                    on select => emit choose(6u64)
                                 }
                             }
                         }
@@ -252,111 +153,32 @@ template Main {
                 }
             }
         }
-        context_menu {
-            button @part(trigger) {
-                value: "Scene"
-                width: 88px
-                height: 30px
-            }
-            box @part(content) {
-                aria-label: "Scene"
-                width: 110px
-                box @part(item) {
-                    aria-label: "Inspect"
-                    height: 28px
-                }
+        context_menu() {
+            button(a11y_label: "Scene", w: 88px, h: 30px) as part trigger
+            frame(a11y_label: "Scene", w: 110px) as part content {
+                frame(a11y_label: "Inspect", h: 28px) as part item
             }
         }
-        button &before_tools {
-            key: "before_tools"
-            value: "Before tools"
-        }
-        toolbar {
-            orientation: orientation
-            aria-label: "Tools"
-            box {
-                flex-direction: orientation == "vertical" ? "column" : "row"
+        button &before_tools(key: "before_tools", a11y_label: "Before tools")
+        toolbar(orientation: orientation, a11y_label: "Tools") {
+            row() {
                 if (show_move) {
-                    button @part(item) {
-                        value: "Move"
-                        width: 74px
-                        height: 30px
-                    }
+                    button(a11y_label: "Move", w: 74px, h: 30px) as part item
                 }
-                button @part(item) {
-                    value: "Zoom"
-                    width: 74px
-                    height: 30px
-                }
+                button(a11y_label: "Zoom", w: 74px, h: 30px) as part item
             }
         }
-        button &after {
-            key: "after"
-            value: "After tools"
-        }
-        radial_menu {
-            aria-label: "Dial"
-            height: 112px
-            width: 174px
-            box &east @part(item) {
-                key: "east"
-                aria-label: "East"
-                item-key: "east"
-                width: 60px
-                height: 28px
-            }
-            box &west @part(item) {
-                key: "west"
-                aria-label: "West"
-                item-key: "west"
-                width: 60px
-                height: 28px
-            }
+        button &after(key: "after", a11y_label: "After tools")
+        radial_menu(a11y_label: "Dial", h: 112px, w: 174px) {
+            frame &east(key: "east", a11y_label: "East", item_key: "east", w: 60px, h: 28px) as part item
+            frame &west(key: "west", a11y_label: "West", item_key: "west", w: 60px, h: 28px) as part item
         }
     }
 }
 "#;
 
-struct Assets {
-    source: Arc<[u8]>,
-    builtin: BuiltinAssetProvider,
-}
-
-impl AssetProvider for Assets {
-    fn package_roots(&self) -> &PackageRoots {
-        self.builtin.package_roots()
-    }
-
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if uri == "family4.fret" {
-            AssetStatus::Ready {
-                bytes: AssetBytes::Shared(self.source.clone()),
-                rev: 1,
-            }
-        } else {
-            self.builtin.fetch(uri)
-        }
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        if uri == "family4.fret" {
-            Some(1)
-        } else {
-            self.builtin.revision(uri)
-        }
-    }
-}
-
 fn mount(source: &'static str, orientation: &str) -> FretTester {
-    let mut assets = Assets {
-        source: Arc::from(source.as_bytes()),
-        builtin: BuiltinAssetProvider::default(),
-    };
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new("family4.fret").unwrap()).unwrap()
-    else {
-        panic!("fixture did not load");
-    };
+    let blueprint = crate::package_fixtures::fixture(source);
     if source == APP {
         let diagnostics = blueprint
             .clone()
@@ -370,61 +192,47 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
         );
     }
     let mut store = fret_data::DataStore::new();
-    let (command, checkbox, radio) = if source == STUDIO {
-        ("Command", "Checkbox", "Radio")
-    } else {
-        ("item", "checkbox", "radio")
-    };
-    let record = |id: &str, label: &str, kind: &str, checked: bool| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), id.into()),
-                ("label".into(), label.into()),
-                ("kind".into(), kind.into()),
-                (
-                    "default_checked".into(),
-                    if kind == command {
-                        UiValue::Null
-                    } else {
-                        checked.into()
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        ))
-    };
-    let submenu = UiValue::Object(Arc::new(
+    let items = if source == STUDIO {
         [
-            ("id".into(), "more".into()),
-            ("label".into(), "More".into()),
-            (
-                "items".into(),
-                UiValue::List(vec![record("nested", "Nested", command, false)].into()),
+            studio_entry(1, "Copy", 0, false, false, vec![]),
+            studio_entry(2, "Snap", 1, false, false, vec![]),
+            studio_entry(3, "Linear", 2, true, false, vec![]),
+            studio_entry(4, "Log", 2, false, false, vec![]),
+            studio_entry(
+                5,
+                "More",
+                0,
+                false,
+                false,
+                vec![studio_option(6, "Nested", 0, false, false)],
             ),
         ]
-        .into_iter()
-        .collect(),
-    ));
-    let items = UiValue::List(
-        vec![
-            record("copy", "Copy", command, false),
-            record("snap", "Snap", checkbox, false),
-            record("linear", "Linear", radio, true),
-            record("log", "Log", radio, false),
-            submenu,
-        ]
-        .into(),
-    );
-    let menu = UiValue::Object(Arc::new(
+    } else {
         [
-            ("id".into(), "actions".into()),
-            ("label".into(), "Actions".into()),
-            ("items".into(), items.clone()),
+            app_entry(1, "Copy", "item", None, "default", vec![]),
+            app_entry(2, "Snap", "checkbox", Some(false), "default", vec![]),
+            app_entry(3, "Linear", "radio", Some(true), "default", vec![]),
+            app_entry(4, "Log", "radio", Some(false), "default", vec![]),
+            app_entry(
+                5,
+                "More",
+                "item",
+                None,
+                "default",
+                vec![app_entry(6, "Nested", "item", None, "default", vec![])],
+            ),
         ]
-        .into_iter()
-        .collect(),
-    ));
+    };
+    let items = UiValue::List(items.to_vec().into());
+    let menu = record([
+        ("id", 1_u64.into()),
+        ("label", "Actions".into()),
+        ("icon", UiValue::Null),
+        ("shortcut", UiValue::Null),
+        ("disabled", false.into()),
+        ("close_on_select", UiValue::Null),
+        ("items", items.clone()),
+    ]);
     for (key, value) in [
         ("items", items),
         ("menus", UiValue::List(vec![menu].into())),
@@ -447,20 +255,82 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
     ui
 }
 
+fn app_entry(
+    id: u64,
+    label: &str,
+    kind: &str,
+    checked: Option<bool>,
+    variant: &str,
+    items: Vec<UiValue>,
+) -> UiValue {
+    record([
+        ("id", id.into()),
+        ("label", label.into()),
+        ("shortcut", UiValue::Null),
+        ("icon", UiValue::Null),
+        ("variant", variant.into()),
+        ("disabled", false.into()),
+        ("checked", UiValue::Null),
+        (
+            "default_checked",
+            checked.map_or(UiValue::Null, UiValue::from),
+        ),
+        ("group", UiValue::Null),
+        ("kind", kind.into()),
+        ("separator", false.into()),
+        ("close_on_select", UiValue::Null),
+        ("items", UiValue::List(items.into())),
+    ])
+}
+
+fn studio_option(id: u64, label: &str, kind: u64, checked: bool, destructive: bool) -> UiValue {
+    record([
+        ("id", id.into()),
+        ("label", label.into()),
+        ("icon", UiValue::Null),
+        ("shortcut", UiValue::Null),
+        ("disabled", false.into()),
+        ("separator", false.into()),
+        ("destructive", destructive.into()),
+        ("kind", kind.into()),
+        ("group", if kind == 2 { "scale" } else { "" }.into()),
+        ("checked", UiValue::Null),
+        ("default_checked", checked.into()),
+        ("close_on_select", UiValue::Null),
+    ])
+}
+
+fn studio_entry(
+    id: u64,
+    label: &str,
+    kind: u64,
+    checked: bool,
+    destructive: bool,
+    items: Vec<UiValue>,
+) -> UiValue {
+    let UiValue::Object(mut fields) = studio_option(id, label, kind, checked, destructive) else {
+        unreachable!()
+    };
+    std::sync::Arc::make_mut(&mut fields).insert("items".into(), UiValue::List(items.into()));
+    UiValue::Object(fields)
+}
+
 fn tools(show_move: bool) -> UiValue {
     UiValue::List(
-        [("move", "Move"), ("zoom", "Zoom")]
+        [(1_u64, "Move"), (2_u64, "Zoom")]
             .into_iter()
-            .filter(|(id, _)| show_move || *id != "move")
+            .filter(|(id, _)| show_move || *id != 1)
             .map(|(id, label)| {
-                UiValue::Object(Arc::new(
-                    [("id".into(), id.into()), ("label".into(), label.into())]
-                        .into_iter()
-                        .collect(),
-                ))
+                record([
+                    ("id", id.into()),
+                    ("label", label.into()),
+                    ("icon", UiValue::Null),
+                    ("shortcut", UiValue::Null),
+                    ("checked", UiValue::Null),
+                    ("disabled", false.into()),
+                ])
             })
-            .collect::<Vec<_>>()
-            .into(),
+            .collect(),
     )
 }
 
@@ -564,8 +434,8 @@ fn center(ui: &FretTester, node: NodeId) -> [f32; 2] {
 fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
     for source in [APP, STUDIO] {
         for (role, label, argument) in [
-            (SemanticsRole::MenuItemCheckBox, "Snap", "snap"),
-            (SemanticsRole::MenuItemRadio, "Log", "log"),
+            (SemanticsRole::MenuItemCheckBox, "Snap", 2),
+            (SemanticsRole::MenuItemRadio, "Log", 4),
         ] {
             let mut ui = mount(source, "horizontal");
             let launcher = find(&ui, SemanticsRole::MenuItem, "Actions").unwrap();
@@ -594,41 +464,31 @@ fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
             let actions = ui.take_output().actions;
             assert_eq!(actions.iter().filter(|action| matches!(action,
                 fret_core::UiAction::Trigger { action, payload: Some(payload), .. }
-                if ui.store.action_interner().resolve(*action) == Some("choose") && payload.as_str() == Some(argument))).count(), 1);
+                if ui.store.action_interner().resolve(*action) == Some("choose") && *payload == UiValue::U64(argument))).count(), 1, "App={} {label} {actions:?}", source == APP);
         }
     }
 }
 
 #[test]
 fn app_context_menu_preserves_one_custom_button_tab_stop() {
-    const CUSTOM: &str = r#"
-    @fret(1)
+    const CUSTOM: &str = r#"@fret(1)
 
-    import "@fret-ui/app/components/menu.fret" as skin
-    import "@fret-ui/app/themes/dark.fret"
-    extern items: List<skin::MenuItem>
-    template Main {
-        box {
-            flex-direction: "column"
-            button &before {
-                key: "before"
-                value: "Before"
-            }
-            skin::ContextMenu(label: "Scene", items: items) {
-                button &custom {
-                    key: "custom"
-                    value: "Custom"
-                    width: 110px
-                    height: 32px
-                }
-            }
-            button &after {
-                key: "after"
-                value: "After"
-            }
+import "@fret_ui/app/components/menu.fret" as skin
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+extern items: List<skin::MenuItem>
+
+export component Main() {
+    col() {
+        button &before(key: "before", a11y_label: "Before")
+        skin::ContextMenu(label: "Scene", items: items) {
+            button &custom(key: "custom", a11y_label: "Custom", w: 110px, h: 32px)
         }
+        button &after(key: "after", a11y_label: "After")
     }
-    "#;
+}
+"#;
     let mut ui = mount(CUSTOM, "horizontal");
     let root = ui.root();
     let [before, custom, after] =
@@ -964,30 +824,30 @@ fn official_and_independent_skins_replay_family_controls_in_a_live_accesskit_con
 
 #[test]
 fn studio_context_menu_respects_disabled_single_tab_stop_and_default_target_contrast() {
-    const STUDIO_CUSTOM: &str = r#"
-    @fret(1)
-    import "@fret-ui/studio/components/context_menu.fret" as skin
-    import "@fret-ui/studio/themes/dark.fret"
-    template Main {
-        box {
-            flex-direction: "column"
-            gap: 8px
-            button &before { key: "before"; value: "Before" }
-            skin::ContextMenu(label: "Active Scene", items: [{ id: "save", label: "Save" }]) {
-                slot target {
-                    button &custom { key: "custom"; value: "Custom"; width: 110px; height: 28px }
-                }
+    const STUDIO_CUSTOM: &str = r#"@fret(1)
+
+import "@fret_ui/studio/components/context_menu.fret" as skin
+
+import { studio_dark } from "@fret_ui/studio/themes/dark.fret"
+
+export component Main() {
+    col(gap: 8px) @theme(apply: studio_dark) {
+        button &before(key: "before", a11y_label: "Before")
+        skin::ContextMenu(label: "Active Scene", items: [{ id: 1u64, label: "Save" }]) {
+            fill target {
+                button &custom(key: "custom", a11y_label: "Custom", w: 110px, h: 28px)
             }
-            skin::ContextMenu(label: "Disabled Scene", disabled: true, items: [{ id: "save", label: "Save" }]) {
-                slot target {
-                    button &blocked { key: "blocked"; value: "Blocked"; width: 110px; height: 28px }
-                }
-            }
-            skin::ContextMenu(label: "Default Target", items: [{ id: "save", label: "Save" }])
-            button &after { key: "after"; value: "After" }
         }
+        skin::ContextMenu(label: "Disabled Scene", disabled: true, items: [{ id: 1u64, label: "Save" }]) {
+            fill target {
+                button &blocked(key: "blocked", a11y_label: "Blocked", w: 110px, h: 28px)
+            }
+        }
+        skin::ContextMenu(label: "Default Target", items: [{ id: 1u64, label: "Save" }])
+        button &after(key: "after", a11y_label: "After")
     }
-    "#;
+}
+"#;
     let mut ui = mount(STUDIO_CUSTOM, "horizontal");
     let root = ui.root();
     let [before, custom, blocked, after] = ["before", "custom", "blocked", "after"]
@@ -1045,133 +905,66 @@ fn studio_context_menu_respects_disabled_single_tab_stop_and_default_target_cont
 
 #[test]
 fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nested_submenus() {
-    const LONG_APP_AND_STUDIO: &str = r#"
-    @fret(1)
-    import "@fret-ui/app/components/menu.fret" as app_skin
-    import "@fret-ui/studio/components/context_menu.fret" as studio_skin
-    import "@fret-ui/app/themes/dark.fret"
-    import "@fret-ui/studio/themes/dark.fret" as studio_theme
-    extern app_items: List<app_skin::MenuItem>
-    extern studio_items: List<studio_skin::MenuEntry>
-    template Main {
-        box {
-            width: 100%
-            height: 100%
-            flex-direction: "row"
-            gap: 20px
-            padding: 12px
-            app_skin::Menu(trigger_label: "App Menu", items: app_items)
-            studio_skin::ContextMenu(label: "Studio Menu", items: studio_items) {
-                slot trigger { text("Studio Menu") }
+    const LONG_APP_AND_STUDIO: &str = r#"@fret(1)
+
+import "@fret_ui/app/components/menu.fret" as app_skin
+
+import "@fret_ui/studio/components/context_menu.fret" as studio_skin
+
+import { dark } from "@fret_ui/app/themes/dark.fret"
+
+import "@fret_ui/studio/themes/dark.fret" as studio_theme
+
+extern app_items: List<app_skin::MenuItem>
+
+extern studio_items: List<studio_skin::MenuEntry>
+
+export component Main() {
+    row(w: 100%, h: 100%, gap: 20px, pad: 12px) {
+        app_skin::Menu(trigger_label: "App Menu", items: app_items)
+        studio_skin::ContextMenu(label: "Studio Menu", items: studio_items) {
+            fill target {
+                button(a11y_label: "Studio Menu", w: 100px, h: 32px)
             }
         }
     }
-    "#;
-    let mut assets = Assets {
-        source: Arc::from(LONG_APP_AND_STUDIO.as_bytes()),
-        builtin: BuiltinAssetProvider::default(),
-    };
-    let LoadOutcome::Ready(blueprint) =
-        load_blueprint(&mut assets, &AssetUri::new("family4.fret").unwrap()).unwrap()
-    else {
-        panic!("expected ready blueprint");
-    };
+}
+"#;
+    let blueprint = crate::package_fixtures::fixture(LONG_APP_AND_STUDIO);
     let mut store = fret_data::DataStore::new();
-    let app_items: Vec<UiValue> = std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "sec".into()),
-            ("label".into(), "Section".into()),
-            ("kind".into(), "heading".into()),
-        ]
-        .into_iter()
-        .collect(),
-    )))
-    .chain(std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "l1".into()),
-            ("label".into(), "Level 1".into()),
-            (
-                "items".into(),
-                UiValue::List(
-                    vec![UiValue::Object(Arc::new(
-                        [
-                            ("id".into(), "l2".into()),
-                            ("label".into(), "Level 2".into()),
-                            (
-                                "items".into(),
-                                UiValue::List(
-                                    vec![UiValue::Object(Arc::new(
-                                        [
-                                            ("id".into(), "l3".into()),
-                                            ("label".into(), "Level 3 Leaf".into()),
-                                            ("variant".into(), "destructive".into()),
-                                        ]
-                                        .into_iter()
-                                        .collect(),
-                                    ))]
-                                    .into(),
-                                ),
-                            ),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    ))]
-                    .into(),
-                ),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-    ))))
+    let level3 = app_entry(4, "Level 3 Leaf", "item", None, "destructive", vec![]);
+    let level2 = app_entry(3, "Level 2", "item", None, "default", vec![level3]);
+    let app_items: Vec<UiValue> = [
+        app_entry(1, "Section", "heading", None, "default", vec![]),
+        app_entry(2, "Level 1", "item", None, "default", vec![level2]),
+    ]
+    .into_iter()
     .chain((0..28).map(|i| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), format!("a-{i}").into()),
-                ("label".into(), format!("App Row {i}").into()),
-            ]
-            .into_iter()
-            .collect(),
-        ))
+        app_entry(
+            10 + i,
+            &format!("App Row {i}"),
+            "item",
+            None,
+            "default",
+            vec![],
+        )
     }))
     .collect();
-    let studio_items: Vec<UiValue> = std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "h0".into()),
-            ("label".into(), "Group".into()),
-            ("kind".into(), "Heading".into()),
-        ]
-        .into_iter()
-        .collect(),
-    )))
-    .chain(std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "r0".into()),
-            ("label".into(), "Wireframe".into()),
-            ("kind".into(), "Radio".into()),
-            ("group".into(), "shade".into()),
-            ("checked".into(), true.into()),
-        ]
-        .into_iter()
-        .collect(),
-    ))))
-    .chain(std::iter::once(UiValue::Object(Arc::new(
-        [
-            ("id".into(), "d0".into()),
-            ("label".into(), "Delete Asset".into()),
-            ("variant".into(), "destructive".into()),
-        ]
-        .into_iter()
-        .collect(),
-    ))))
+    let studio_items: Vec<UiValue> = [
+        studio_entry(1, "Group", 3, false, false, vec![]),
+        studio_entry(2, "Wireframe", 2, true, false, vec![]),
+        studio_entry(3, "Delete Asset", 0, false, true, vec![]),
+    ]
+    .into_iter()
     .chain((0..65).map(|i| {
-        UiValue::Object(Arc::new(
-            [
-                ("id".into(), format!("s-{i}").into()),
-                ("label".into(), format!("Studio Entry {i}").into()),
-            ]
-            .into_iter()
-            .collect(),
-        ))
+        studio_entry(
+            10 + i,
+            &format!("Studio Entry {i}"),
+            0,
+            false,
+            false,
+            vec![],
+        )
     }))
     .collect();
     let p1 = store.path("app_items");
@@ -1232,7 +1025,12 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
     let l2 = find(&ui, SemanticsRole::MenuItem, "Level 2").unwrap();
     key(&mut ui, KeyCode::Arrow(NavDirection::Right));
     ui.pump(Duration::from_millis(160)).unwrap();
-    assert!(ui.tree.pseudo_state(l2).contains(PseudoState::OPEN));
+    assert!(
+        ui.tree.pseudo_state(l2).contains(PseudoState::OPEN),
+        "focus={:?}, l2={l2:?}, rect={:?}",
+        ui.tree.focused(),
+        ui.tree.visual_bounds(l2)
+    );
     assert!(
         find(&ui, SemanticsRole::MenuItem, "Level 3 Leaf").is_some(),
         "App 3-level nested item must mount as a live menu item"
@@ -1247,12 +1045,12 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
     let st_pt = center(&ui, studio_trigger);
     ui.dispatch(InputEvent::PointerDown {
         id: PointerId::Mouse,
-        button: PointerButton::Primary,
+        button: PointerButton::Secondary,
         point: st_pt,
     });
     ui.dispatch(InputEvent::PointerUp {
         id: PointerId::Mouse,
-        button: PointerButton::Primary,
+        button: PointerButton::Secondary,
         point: st_pt,
     });
     ui.pump(Duration::from_millis(160)).unwrap();
@@ -1289,22 +1087,23 @@ fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nes
 
 #[test]
 fn studio_menubar_sibling_switch_projects_instant_group_attribute() {
-    const BAR: &str = r#"
-    @fret(1)
-    import "@fret-ui/studio/components/menu_bar.fret"
-    import "@fret-ui/studio/components/context_menu.fret"
-    import "@fret-ui/studio/themes/dark.fret"
-    template Main {
-        box {
-            width: 100%
-            height: 100%
-            MenuBar(menus: [
-                { id: "file", label: "File", items: [{ id: "save", label: "Save" }] },
-                { id: "edit", label: "Edit", items: [{ id: "undo", label: "Undo" }] },
+    const BAR: &str = r#"@fret(1)
+
+import { MenuBar } from "@fret_ui/studio/components/menu_bar.fret"
+
+import "@fret_ui/studio/components/context_menu.fret"
+
+import "@fret_ui/studio/themes/dark.fret"
+
+export component Main() {
+    frame(w: 100%, h: 100%) {
+        MenuBar(menus: [
+                { id: 1u64, label: "File", items: [{ id: 3u64, label: "Save" }] },
+                { id: 2u64, label: "Edit", items: [{ id: 4u64, label: "Undo" }] },
             ])
-        }
     }
-    "#;
+}
+"#;
     let mut ui = mount(BAR, "horizontal");
     let file = find(&ui, SemanticsRole::MenuItem, "File").unwrap();
     let edit = find(&ui, SemanticsRole::MenuItem, "Edit").unwrap();

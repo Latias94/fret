@@ -36,8 +36,8 @@ pub(super) fn planar_affine(matrix: Matrix) -> Option<Affine2d> {
         .then(|| Affine2d::from_cols([x[0], x[1]], [y[0], y[1]], [offset[0], offset[1]]))
 }
 
-pub(super) fn screen_snap(scale: f32, matrix: Matrix) -> Option<PixelSnap> {
-    PixelSnap::new(scale, planar_affine(matrix)?)
+pub(super) fn screen_snap(scale: f32, matrix: Matrix, origin: [f32; 2]) -> Option<PixelSnap> {
+    PixelSnap::with_origin(scale, planar_affine(matrix)?, origin)
 }
 
 fn translation_xy(matrix: Matrix) -> Option<[f32; 2]> {
@@ -195,7 +195,7 @@ fn icon_zoom_buckets_do_not_change_final_screen_snapping_or_resting_dpr() {
             let mut transform = IDENTITY;
             transform[0][0] = zoom;
             transform[1][1] = zoom;
-            let snap = screen_snap(dpr, transform).unwrap();
+            let snap = screen_snap(dpr, transform, [0.0; 2]).unwrap();
             let (raster, placement, density) =
                 icon_raster_bounds(fitted, Some(snap), glyph_raster(dpr, transform, false));
             assert_eq!(placement, snap.rect(fitted));
@@ -341,12 +341,13 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
     const FRAMES: u32 = 60;
     const DPR: f32 = 1.25;
     let font = ttf_noto_sans::REGULAR;
-    let charmap = swash::FontRef::from_index(font, 0).unwrap().charmap();
+    use skrifa::MetadataProvider;
+    let charmap = skrifa::FontRef::from_index(font, 0).unwrap().charmap();
     let glyphs =
         [('A', 8.0), ('B', 40.0), ('C', 72.0), ('D', 104.0)].map(|(ch, x)| PositionedGlyph {
             key: GlyphKey {
                 font_id: 0,
-                glyph_id: charmap.map(ch),
+                glyph_id: charmap.map(ch).unwrap_or_default().to_u32() as u16,
                 size_px_q4: 48 * 16,
             },
             x,
@@ -386,7 +387,11 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
                 .tile(
                     &device,
                     (scope, glyph, 0.0),
-                    (raster, glyph_distance(transform, false)),
+                    (
+                        raster,
+                        glyph_distance(transform, false),
+                        fret_render::SnapMode::Pixel,
+                    ),
                     &|_| source,
                     (&mut pins, &mut ink),
                     |_| true,
@@ -395,7 +400,7 @@ fn glyph_scale_animation_reuses_one_distance_field_per_glyph() {
             assert!(tile.is_some(), "missing glyph in frame {frame}");
         }
         assert_eq!(atlas.revision(), revision, "frame {frame}");
-        atlas.flush(&queue)
+        atlas.flush(&queue).unwrap()
     };
     assert_ne!(prepare_frame(&mut atlas, 0, Some(source)), 0);
     assert_eq!(atlas.page_count(), 1);

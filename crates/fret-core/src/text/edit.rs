@@ -1,21 +1,23 @@
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 
 use fret_render::{Color, DrawList, Rect};
 use parley::{Affinity, BaseDirection, BoundingBox, Cursor, Selection};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    DocRevision, RevisionRange, SecretBaseline, TextDirection, TextDocument, TextEditConfig,
-    TextEditState, TextStyle, Utf16Range,
+    DocRevision, RevisionRange, TextDirection, TextDocument, TextEditConfig, TextEditState,
+    TextStyle, Utf16Range,
     bidi::paragraph_direction_at,
+    buffer::EditBuffer,
     geometry::{Caret, EditGeometry, EditViewport},
-    history::{EditKind, EditSelection, HistoryDirection},
+    history::{Edit, EditKind, EditSelection, HistoryDirection},
     ime::{ImeCommitState, byte_range},
     paint_mark,
+    session::{EditorOwner, EditorSession},
 };
 use crate::{
-    DirtyFlags, EventKind, NodeId, NodeKind, OccupantEpoch, UiTree,
+    DirtyFlags, EventKind, NodeId, NodeKind, OccupantEpoch, SeatId, UiTree,
     behaviors::Interaction,
     input::{
         ChangeReason, ChangeSource, CommitPolicy, EditMode, EditPhase, KeyCode, KeyStroke,
@@ -23,18 +25,18 @@ use crate::{
     },
     semantics::SemanticsFlags,
     tree::{accessors, next_identity},
-    value::{UiValue, update},
+    value::UiValue,
 };
 
 impl TextDocument {
-    fn apply(&mut self, draft: Option<SmolStr>, selection: EditSelection) {
+    fn apply(&mut self, changed: bool, selection: EditSelection) {
         self.revision = DocRevision(next_identity());
-        if let Some(draft) = draft {
-            self.content_revision = self
-                .content_revision
-                .checked_add(1)
-                .expect("content revision exhausted");
-            self.draft = draft;
+        if changed {
+            assert!(
+                self.content_revision < u64::MAX,
+                "content revision exhausted"
+            );
+            self.content_revision += 1;
         }
         self.selection = selection;
     }
@@ -42,13 +44,18 @@ impl TextDocument {
 
 impl Default for TextEditState {
     fn default() -> Self {
-        Self::new(OccupantEpoch::INITIAL, SmolStr::default())
+        Self::new(OccupantEpoch::INITIAL, SmolStr::default(), false)
     }
 }
 
 impl TextEditState {
-    fn new(occupant_epoch: OccupantEpoch, draft: SmolStr) -> Self {
+    fn new(occupant_epoch: OccupantEpoch, text: SmolStr, share_source: bool) -> Self {
         let identity = next_identity();
+        let draft = if share_source {
+            EditBuffer::shared(text)
+        } else {
+            EditBuffer::from(text.as_str())
+        };
         Self {
             document: TextDocument {
                 selection: EditSelection::at(draft.len()),
@@ -57,11 +64,13 @@ impl TextEditState {
                 content_revision: 0,
                 composition: None,
                 history: Default::default(),
+                share_source,
             },
             occupant_epoch,
             editor_incarnation: identity,
             config: None,
-            original: None,
+            session: None,
+            caret_elapsed: 0.0,
             pending_change_echoes: std::collections::VecDeque::new(),
             selectable: false,
             selection_gesture: None,
@@ -76,20 +85,33 @@ impl TextEditState {
     }
 
     pub(crate) fn sync_external_authoritative(&mut self, text: SmolStr) {
+        let changed = if self.document.share_source && self.config.is_none() && !self.is_editing() {
+            let changed = self.draft() != text.as_str();
+            self.document.draft = EditBuffer::shared(text);
+            changed
+        } else {
+            let len = self.draft().len();
+            self.document.draft.replace(0..len, text.as_str())
+        };
+        self.sync_authoritative(changed);
+    }
+
+    fn sync_authoritative(&mut self, changed: bool) {
         let ime_state = match self.ime_commit {
             ImeCommitState::Retired => Some(ImeCommitState::Retired),
             ImeCommitState::Idle if !self.composing() => None,
             _ => Some(ImeCommitState::Superseded),
         };
-        self.reset_document(text);
+        self.reset_document(changed);
         if let Some(state) = ime_state {
             self.advance_ime_epoch(state);
         }
     }
 
-    fn reset_document(&mut self, text: SmolStr) {
-        if let Some(original) = &mut self.original {
-            original.clone_from(&text);
+    fn reset_document(&mut self, changed: bool) {
+        let text = &self.document.draft;
+        if let Some(session) = &mut self.session {
+            session.baseline.clone_from(text);
         }
         let selection = if self.is_editing() {
             let mut selection = self
@@ -97,7 +119,7 @@ impl TextEditState {
                 .composition
                 .take()
                 .map_or(self.selection_state(), |mark| mark.selection);
-            selection.bytes = selection.bytes.map(|byte| grapheme_floor(&text, byte));
+            selection.bytes = selection.bytes.map(|byte| grapheme_floor(text, byte));
             selection
         } else {
             self.document.composition = None;
@@ -105,33 +127,42 @@ impl TextEditState {
         };
         self.document.history.clear();
         self.pending_change_echoes.clear();
-        let changed = self.draft() != text.as_str();
-        self.apply_document(changed.then_some(text), selection);
+        self.apply_document(changed, selection);
         if !changed {
             self.invalidate_geometry();
         }
     }
 
     fn reinitialize(&mut self, occupant_epoch: OccupantEpoch) {
-        let text = self
-            .original
-            .take()
-            .unwrap_or_else(|| self.document.draft.clone());
-        self.reset_document(text);
+        let changed = self.session.take().is_some_and(|session| {
+            let changed = self.document.draft != session.baseline;
+            self.document.draft = session.baseline;
+            changed
+        });
+        self.reset_document(changed);
         self.advance_ime_epoch(ImeCommitState::Retired);
         self.occupant_epoch = occupant_epoch;
         self.editor_incarnation = self.doc_revision().0;
         self.secret_baseline = None;
         self.published = false;
         self.viewport = EditViewport::default();
+        self.caret_elapsed = 0.0;
     }
 
-    pub(super) fn record_change_echo(&mut self, draft: SmolStr) {
+    fn record_change_echo(&mut self, draft: EditBuffer) {
         const MAX_PENDING_ECHOES: usize = 64;
         if self.pending_change_echoes.len() >= MAX_PENDING_ECHOES {
             self.pending_change_echoes.pop_front();
         }
         self.pending_change_echoes.push_back(draft);
+    }
+
+    pub(crate) fn protect_shared_text(&mut self) {
+        self.document.share_source = false;
+        self.document.draft.protect();
+        if let Some(session) = &mut self.session {
+            session.baseline.protect();
+        }
     }
 
     pub(crate) fn consume_controlled_text_echo(&mut self, text: &str) -> bool {
@@ -146,7 +177,9 @@ impl TextEditState {
             self.pending_change_echoes.drain(..=pos);
             return true;
         }
-        self.original.as_deref() == Some(text)
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.baseline.as_str() == text)
     }
 
     accessors! {
@@ -166,16 +199,16 @@ impl TextEditState {
         pub fn text_run_epoch(&self) -> u64 = self.text_run_epoch;
         pub(crate) fn belongs_to(&self, occupant_epoch: OccupantEpoch) -> bool = self.occupant_epoch == occupant_epoch;
         /// Records the current content for later equality checks without exporting it.
-        pub fn mark_secret_baseline(&mut self) -> () = { self.secret_baseline = Some(SecretBaseline(self.document.draft.clone())); };
+        pub fn mark_secret_baseline(&mut self) -> () = { self.secret_baseline = Some(self.document.draft.clone()); };
         /// Returns whether the current content equals the recorded baseline.
-        pub fn matches_secret_baseline(&self) -> bool = self.secret_baseline.as_ref().is_some_and(|baseline| baseline.0 == self.document.draft);
+        pub fn matches_secret_baseline(&self) -> bool = self.secret_baseline.as_ref().is_some_and(|baseline| *baseline == self.document.draft);
         /// Borrows the current unmasked draft, including active preedit text.
         pub fn draft(&self) -> &str = self.document.draft.as_str();
         /// Returns the editor configuration, or `None` for selection-only state.
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
         /// Reports whether a draft edit session is open.
-        pub fn is_editing(&self) -> bool = self.original.is_some();
-        pub(crate) fn is_draft_unmodified(&self) -> bool = self.original.as_deref() == Some(self.draft());
+        pub fn is_editing(&self) -> bool = self.session.is_some();
+        pub(crate) fn is_draft_unmodified(&self) -> bool = self.session.as_ref().is_some_and(|session| session.baseline == self.document.draft);
         /// Returns the selection's focus endpoint as a UTF-8 byte offset.
         pub fn caret(&self) -> usize = self.document.selection.bytes[1];
         /// Returns the selection's focus endpoint as a UTF-16 code-unit offset.
@@ -238,9 +271,8 @@ impl TextEditState {
         Some(bytes)
     }
 
-    pub(super) fn apply_document(&mut self, draft: Option<SmolStr>, selection: EditSelection) {
-        let changed = draft.is_some();
-        self.document.apply(draft, selection);
+    pub(super) fn apply_document(&mut self, changed: bool, selection: EditSelection) {
+        self.document.apply(changed, selection);
         self.selection_gesture = None;
         self.preferred_x = None;
         if changed {
@@ -249,16 +281,21 @@ impl TextEditState {
     }
 
     fn replace_recorded(&mut self, range: Range<usize>, text: &str, kind: EditKind) -> bool {
-        let draft = replacement(self.draft(), range.clone(), text);
-        let after = replacement_caret(draft.as_deref().unwrap_or(self.draft()), range.start, text);
-        let changed = self.document.history.record(
-            range.start,
-            &self.document.draft[range],
-            text,
-            [self.document.selection, after],
-            kind,
-        );
-        self.apply_document(draft, after);
+        let removed = &self.document.draft[range.clone()];
+        let before = self.document.selection;
+        let start = range.start;
+        let edit = (removed != text).then(|| Edit::new(start, removed, text));
+        let changed = self.document.draft.replace(range, text);
+        let after = replacement_caret(self.draft(), start, text);
+        if let Some(edit) = edit {
+            self.document.share_source = false;
+            self.document
+                .history
+                .record(edit, [before, after], kind, &self.document.draft);
+        } else {
+            self.document.history.stop_coalescing();
+        }
+        self.apply_document(changed, after);
         changed
     }
 
@@ -278,20 +315,29 @@ impl TextEditState {
         &text[..end]
     }
 
-    fn replay_history(&mut self, direction: HistoryDirection) -> Option<()> {
+    fn replay_history(&mut self, direction: HistoryDirection) -> Option<bool> {
         let (draft, selection) = self
             .document
             .history
             .step(direction, &self.document.draft)?;
-        self.apply_document(Some(draft), selection);
+        let changed = self.draft() != draft.as_str();
+        if changed {
+            self.document.draft = draft;
+        }
+        self.apply_document(changed, selection);
         self.retire_pending_ime();
-        Some(())
+        Some(changed)
     }
     pub(super) fn project_scroll(&self, geometry: &EditGeometry, reveal: bool) -> [f32; 2] {
+        self.project_scroll_in(geometry, reveal, geometry.size)
+    }
+
+    fn project_scroll_in(&self, geometry: &EditGeometry, reveal: bool, size: [f32; 2]) -> [f32; 2] {
         if reveal {
             geometry.reveal(
                 self.selection_in(geometry).focus(),
                 self.viewport.edit_scroll,
+                size,
             )
         } else {
             [0.0; 2]
@@ -391,19 +437,24 @@ impl UiTree {
                 self.text_edits.remove(id);
             }
             self.refresh_text_pseudo(id);
-            if config.is_some() && self.focused() == Some(id) { self.focus_text(self.interaction_root(id), id); }
+            let focused = self.focused_seats().find(|&(_, target)| target == id);
+            if config.is_some() && let Some((seat, _)) = focused {
+                let surface = self.focus_surface(seat).unwrap_or_else(|| self.interaction_root(id));
+                self.focus_text_for_seat(surface, seat, id);
+            }
             self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y);
         };
         pub(super) fn text_state_mut(&mut self, id: NodeId) -> Option<&mut TextEditState> = {
             self.refresh_text_occupant(id);
             self.materialize_cached_text_for_editor(id);
             let epoch = self.occupant_epoch(id)?;
+            let share_source = !self.secret_text(id);
             let text = match self.kinds.get(id)? {
                 NodeKind::Text(text) => text,
                 NodeKind::RichText(rich) => &rich.text,
                 _ => return None,
             };
-            Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState::new(epoch, text.clone())))
+            Some(self.text_edits.entry(id)?.or_insert_with(|| TextEditState::new(epoch, text.clone(), share_source)))
         };
         pub(crate) fn current_text_edit(&self, id: NodeId) -> Option<&TextEditState> = {
             let edit = self.text_edit(id)?;
@@ -433,9 +484,10 @@ impl UiTree {
             }
         };
         pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.config.is_some());
-        pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = {
-            let editing = self.is_text_input(id) && self.begin_text(root, id);
-            if editing { self.resume_text_ime(root, id); }
+        pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = self.focus_text_for_seat(root, SeatId::PRIMARY, id);
+        pub(crate) fn focus_text_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> bool = {
+            let editing = self.is_text_input(id) && self.begin_text_for_seat(root, seat, id);
+            if editing { self.resume_text_ime_for_seat(root, seat, id); }
             editing
         };
     }
@@ -459,12 +511,35 @@ impl UiTree {
     /// Opens a draft through the editor's interaction surface or ends it with blur settlement.
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if !editing {
-            let source = self.active_input_device().source();
+            let seat = self
+                .current_text_edit(id)
+                .and_then(TextEditState::owner)
+                .map_or(SeatId::PRIMARY, |owner| owner.seat.seat);
+            let source = self.active_input_device_for_seat(seat).source();
             self.finish_text(id, Some(CommitPolicy::Blur), source, ChangeReason::Blur);
         } else {
-            self.begin_text(self.interaction_root(id), id);
+            let seat = self.event_seat();
+            let root = self
+                .focus_surface(seat)
+                .filter(|_| self.focused_for_seat(seat) == Some(id))
+                .unwrap_or_else(|| self.interaction_root(id));
+            self.begin_text_for_seat(root, seat, id);
         }
     }
+    pub(crate) fn blur_text_for_seat(&mut self, id: NodeId, seat: SeatId, source: ChangeSource) {
+        if let Some(owner) = self.current_text_edit(id).and_then(TextEditState::owner) {
+            if owner.seat.seat != seat {
+                return;
+            }
+        } else if self
+            .focused_seats()
+            .any(|(other, target)| other != seat && target == id)
+        {
+            return;
+        }
+        self.blur_text(id, source);
+    }
+
     pub(crate) fn blur_text(&mut self, id: NodeId, source: ChangeSource) {
         self.finish_text(id, Some(CommitPolicy::Blur), source, ChangeReason::Blur);
         let secret = self.secret_text(id);
@@ -519,6 +594,33 @@ impl UiTree {
         reason: ChangeReason,
         force_commit: bool,
     ) -> bool {
+        let Some(owner) = self.current_text_edit(id).and_then(TextEditState::owner) else {
+            if commit.is_none()
+                && let Some(edit) = self.text_edit_mut(id)
+            {
+                edit.document.history.clear();
+            }
+            return false;
+        };
+        let surface = owner.surface.node;
+        let seat = owner.seat.seat;
+        self.with_input_origin(surface, seat, |tree| {
+            let finished = tree.finish_owned_text(id, commit, source, reason, force_commit);
+            if finished {
+                tree.cancel_key_chords_on_seat(surface, seat);
+            }
+            finished
+        })
+    }
+
+    fn finish_owned_text(
+        &mut self,
+        id: NodeId,
+        commit: Option<CommitPolicy>,
+        source: ChangeSource,
+        reason: ChangeReason,
+        force_commit: bool,
+    ) -> bool {
         let binding = self.write_binding(id, "value");
         let discard = commit.is_none()
             || commit == Some(CommitPolicy::Blur)
@@ -526,12 +628,6 @@ impl UiTree {
         let Some(edit) = self.text_edit_mut(id) else {
             return false;
         };
-        if !edit.is_editing() {
-            if commit.is_none() {
-                edit.document.history.clear();
-            }
-            return false;
-        }
         if !discard && edit.composing() {
             let Some(changed) = edit.commit_mark(None) else {
                 return false;
@@ -539,17 +635,19 @@ impl UiTree {
             self.publish_text_change(id, changed, source, ChangeReason::ImeCommit);
         }
         let edit = &mut self.text_edits[id];
-        let Some(original) = edit.original.take() else {
+        let Some(session) = edit.session.take() else {
             return false;
         };
-        let changed = edit.draft() != original.as_str();
+        edit.selection_gesture = None;
+        let changed = edit.draft() != session.baseline.as_str();
         if discard {
-            edit.sync_external_authoritative(original);
+            edit.document.draft = session.baseline;
+            edit.sync_authoritative(changed);
         } else {
-            edit.apply_document(None, edit.selection_state());
+            edit.apply_document(false, edit.selection_state());
             edit.retire_pending_ime();
         }
-        edit.document.history.stop_coalescing();
+        edit.document.history.finish_groups();
         if discard
             || binding.is_none_or(|b| b.commit != CommitPolicy::Change)
             || commit == Some(CommitPolicy::Blur)
@@ -560,22 +658,22 @@ impl UiTree {
         let enabled = edit.config.is_some() || edit.selectable;
         let published = std::mem::take(&mut edit.published);
         self.sync_text_draft(id);
-        if let Some(binding) =
-            binding.filter(|b| published || (changed || force_commit) && commit == Some(b.commit))
+        if !self.secret_text(id)
+            && let Some(binding) = binding
+                .filter(|b| published || (changed || force_commit) && commit == Some(b.commit))
         {
             let phase = if discard {
                 EditPhase::Cancel
             } else {
                 EditPhase::Commit
             };
-            let draft = self.text_edits[id].document.draft.clone();
+            let draft = self.text_edits[id].draft().into();
             self.text_action(id, binding, phase, source, reason, draft);
         }
         if !enabled {
             self.text_edits.remove(id);
         }
         self.finished_editing.insert(id);
-        self.reset_key_chord();
         true
     }
 
@@ -592,13 +690,18 @@ impl UiTree {
         let draft = edit.draft();
         if value != draft {
             let normalized = single_line_text(edit, value);
-            if edit.limit_replacement(&(0..draft.len()), &normalized) != draft {
+            if edit.limit_replacement(&(0..draft.len()), normalized.as_deref().unwrap_or(value))
+                != draft
+            {
                 let range = Utf16Range::new(0, draft.encode_utf16().count());
                 return self.edit_semantic_text_utf16(root, id, range, value);
             }
         }
         if !edit.is_editing() {
             return true;
+        }
+        if !self.owns_text_session(root, SeatId::PRIMARY, id) {
+            return false;
         }
 
         let commit = self
@@ -622,25 +725,25 @@ impl UiTree {
         committed
     }
 
-    pub(crate) fn cancel_text_draft(&mut self, id: NodeId, source: ChangeSource) -> bool {
+    pub(crate) fn cancel_text_draft(
+        &mut self,
+        root: NodeId,
+        id: NodeId,
+        source: ChangeSource,
+    ) -> bool {
         if source == ChangeSource::Keyboard
             && self
                 .active_text_edit(id)
                 .and_then(TextEditState::config)
                 .is_some_and(|config| config.clear_on_escape)
-            && self.clear_text(self.interaction_root(id), id, source)
+            && self.clear_text(root, id, source)
         {
             return true;
         }
         let secret = self.secret_text(id);
-        let pending = self.active_text_edit(id).is_some_and(|edit| {
-            secret
-                || edit.published
-                || edit
-                    .original
-                    .as_ref()
-                    .is_some_and(|text| text.as_str() != edit.draft())
-        });
+        let pending = self
+            .active_text_edit(id)
+            .is_some_and(|edit| secret || edit.published || !edit.is_draft_unmodified());
         pending && self.finish_text(id, None, source, ChangeReason::Escape)
     }
 
@@ -651,9 +754,10 @@ impl UiTree {
         else {
             return false;
         };
+        let seat = self.event_seat();
         let root = self.interaction_root(control);
-        if !self.can_interact_in(root, control, Interaction::Activate)
-            || !self.can_interact_in(root, id, Interaction::Edit)
+        if !self.can_interact_for_seat(root, seat, control, Interaction::Activate)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
         {
             return false;
         }
@@ -663,11 +767,13 @@ impl UiTree {
         {
             return true;
         }
-        if self.focused() != Some(id) && !self.set_focus_in(root, id) {
+        if self.focused_for_seat(seat) != Some(id) && !self.set_focus_for_seat(root, seat, id) {
             return false;
         }
-        self.clear_text(root, id, source);
-        true
+        self.owns_text_session(root, seat, id) && {
+            self.clear_text(root, id, source);
+            true
+        }
     }
 
     fn clear_text(&mut self, root: NodeId, id: NodeId, source: ChangeSource) -> bool {
@@ -689,15 +795,30 @@ impl UiTree {
     }
 
     accessors! {
-        pub(crate) fn begin_text(&mut self, root: NodeId, id: NodeId) -> bool = {
-            if !matches!(self.kind(id), Some(NodeKind::Text(_))) || !self.can_interact_in(root, id, Interaction::Edit) { return false; }
+        pub(crate) fn begin_text(&mut self, root: NodeId, id: NodeId) -> bool = self.begin_text_for_seat(root, SeatId::PRIMARY, id);
+        pub(crate) fn begin_text_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> bool = {
+            if !matches!(self.kind(id), Some(NodeKind::Text(_))) || !self.can_interact_for_seat(root, seat, id, Interaction::Edit) { return false; }
+            if let Some(owner) = self.current_text_edit(id).and_then(TextEditState::owner) {
+                if self.owns_text_session(root, seat, id) { return true; }
+                if seat != SeatId::PRIMARY || owner.seat.seat == seat { return false; }
+                self.with_input_origin(owner.surface.node, owner.seat.seat, |tree| {
+                    tree.blur_editor_ime(owner.surface.node, id);
+                });
+                let Some(surface) = self.occupant_id(root) else { return false; };
+                let owner = EditorOwner { surface, seat: self.seat_stamp(seat) };
+                if let Some(session) = self.text_edit_mut(id).and_then(|edit| edit.session.as_mut()) {
+                    session.owner = owner;
+                    return true;
+                }
+            }
+            let Some(surface) = self.occupant_id(root) else { return false; };
+            let owner = EditorOwner { surface, seat: self.seat_stamp(seat) };
             let Some(edit) = self.text_state_mut(id) else { return false; };
             if edit.selectable && edit.config.is_none() { return false; }
-            if !edit.is_editing() {
-                edit.original = Some(edit.document.draft.clone());
-                edit.reset_reveal();
-                self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
-            }
+            edit.session = Some(EditorSession { owner, baseline: edit.document.draft.clone() });
+            edit.reset_reveal();
+            edit.caret_elapsed = 0.0;
+            self.mark_dirty(id, DirtyFlags::PAINT | DirtyFlags::A11Y);
             true
         };
         fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, reason: ChangeReason, text: SmolStr) -> () =
@@ -711,19 +832,34 @@ impl UiTree {
         reason: ChangeReason,
     ) {
         use CommitPolicy::{Change, Session};
+        let secret = self.secret_text(id);
         if changed && let Some(binding) = self.write_binding(id, "value") {
             let edit = &mut self.text_edits[id];
             match binding.commit {
                 Change => {
                     let draft = edit.document.draft.clone();
-                    edit.original = Some(draft.clone());
+                    if let Some(session) = &mut edit.session {
+                        session.baseline = draft.clone();
+                    }
                     edit.record_change_echo(draft.clone());
-                    self.text_action(id, binding, EditPhase::Commit, source, reason, draft);
+                    if !secret {
+                        self.text_action(
+                            id,
+                            binding,
+                            EditPhase::Commit,
+                            source,
+                            reason,
+                            draft.as_str().into(),
+                        );
+                    }
                 }
-                Session => {
-                    let draft = edit.document.draft.clone();
+                Session if !secret => {
+                    let draft = edit.draft().into();
                     if !std::mem::replace(&mut edit.published, true)
-                        && let Some(base) = edit.original.clone()
+                        && let Some(base) = edit
+                            .session
+                            .as_ref()
+                            .map(|session| session.baseline.as_str().into())
                     {
                         self.text_action(id, binding, EditPhase::Begin, source, reason, base);
                     }
@@ -732,20 +868,53 @@ impl UiTree {
                 _ => {}
             }
         }
-        if changed || self.secret_text(id) {
+        if changed && !secret {
+            let event = EventKind::named("change");
+            if let Some(handler) = self.authored_handler(id, &event) {
+                let draft = std::sync::Arc::from(self.text_edits[id].draft());
+                let seat = self.event_seat();
+                let (surface, tx) = self.trigger_origin(id);
+                let _ = self.queue_scoped_authored_event(
+                    id,
+                    id,
+                    &event,
+                    handler,
+                    crate::input::AuthoredEventInput {
+                        source_kind: source,
+                        seat,
+                        surface,
+                        tx,
+                        point: None,
+                        command_context: None,
+                        payload: Some(UiValue::Str(draft)),
+                    },
+                );
+            }
+        }
+        if changed || secret {
             let _ = self.emit_cue(
                 id,
                 crate::CueTrigger::ValueChange,
                 source,
-                crate::SeatId::PRIMARY,
+                self.event_seat(),
                 self.center(id),
             );
         }
     }
     /// Publishes the same invalidation for each accepted mutation of a masked draft.
     pub(crate) fn sync_text_draft(&mut self, id: NodeId) {
+        self.sync_text_draft_from(id, None);
+    }
+
+    pub(crate) fn sync_text_draft_from(&mut self, id: NodeId, source: Option<&SmolStr>) {
+        let draft = self.text_edits[id].draft();
         let changed = match self.kinds.get_mut(id) {
-            Some(NodeKind::Text(text)) => update(text, self.text_edits[id].document.draft.clone()),
+            Some(NodeKind::Text(text)) if text.as_str() != draft => {
+                *text = source
+                    .filter(|source| source.as_str() == draft)
+                    .map_or_else(|| draft.into(), SmolStr::clone);
+                true
+            }
             _ => false,
         };
         let mut dirty = DirtyFlags::PAINT | DirtyFlags::A11Y;
@@ -763,7 +932,10 @@ impl UiTree {
         source: ChangeSource,
         (kind, reason): (EditKind, ChangeReason),
     ) -> bool {
-        if !self.can_interact_in(root, id, Interaction::Edit) {
+        let seat = self.event_seat();
+        if !self.owns_text_session(root, seat, id)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
             return false;
         }
         let Some(edit) = self.text_edit_mut(id).filter(|edit| edit.is_editing()) else {
@@ -772,8 +944,8 @@ impl UiTree {
         if edit.draft().get(range.clone()).is_none() {
             return false;
         }
-        let text = single_line_text(edit, text);
-        let text = edit.limit_replacement(&range, &text);
+        let normalized = single_line_text(edit, text);
+        let text = edit.limit_replacement(&range, normalized.as_deref().unwrap_or(text));
         let changed = if edit.composing() {
             if reason != ChangeReason::ImeCommit || edit.marked_range().as_ref() != Some(&range) {
                 return false;
@@ -808,19 +980,24 @@ impl UiTree {
         pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.current_text_edit(id).filter(|edit|
             edit.is_editing() || edit.selectable || edit.config.is_some() && self.has_presentation_flag(id, SemanticsFlags::READ_ONLY));
         pub(super) fn secret_text(&self, id: NodeId) -> bool = self.text_presentation(id).is_masked();
-        fn clipboard_selection(&self, root: NodeId) -> Option<(NodeId, Range<usize>, &str)> = {
-            let id = self.focused()?;
-            if !self.can_interact_in(root, id, Interaction::Read) { return None; }
+        fn clipboard_selection(&self, root: NodeId, seat: SeatId) -> Option<(NodeId, Range<usize>, &str)> = {
+            let id = self.focused_for_seat(seat)?;
+            if self.visible_text_seat(root, id) != Some(seat) { return None; }
             let edit = self.selection_edit(id).filter(|edit| !edit.composing())?;
             let range = edit.selection();
             if range.is_empty() || self.secret_text(id) { return None; }
             Some((id, range.clone(), edit.draft().get(range)?))
         };
         /// Borrows selected text without exporting secrets or active preedit.
-        pub fn copy_selection(&self, root: NodeId) -> Option<&str> = self.clipboard_selection(root).map(|(_, _, text)| text);
+        pub fn copy_selection(&self, root: NodeId) -> Option<&str> = self.copy_selection_for_seat(root, SeatId::PRIMARY);
+        pub(crate) fn copy_selection_for_seat(&self, root: NodeId, seat: SeatId) -> Option<&str> =
+            self.clipboard_selection(root, seat).map(|(_, _, text)| text);
         /// Cuts the selection through the binding commit path when copying is allowed.
         pub fn cut_selection(&mut self, root: NodeId, source: ChangeSource) -> Option<String> = {
-            let (id, range, text) = self.clipboard_selection(root)?;
+            self.with_input_origin(root, SeatId::PRIMARY, |tree| tree.cut_focused_selection(root, source))
+        };
+        pub(crate) fn cut_focused_selection(&mut self, root: NodeId, source: ChangeSource) -> Option<String> = {
+            let (id, range, text) = self.clipboard_selection(root, self.event_seat())?;
             self.active_text_edit(id)?;
             let text = text.to_owned();
             self.replace_draft(root, id, range, "", source, (EditKind::Isolated, ChangeReason::Typing)).then_some(text)
@@ -828,7 +1005,10 @@ impl UiTree {
         /// Replaces the focused selection, including in password editors, outside preedit.
         #[must_use]
         pub fn paste_text(&mut self, root: NodeId, text: &str, source: ChangeSource) -> bool = {
-            let Some(id) = self.focused() else { return false; };
+            self.with_input_origin(root, SeatId::PRIMARY, |tree| tree.paste_focused_text(root, text, source))
+        };
+        pub(crate) fn paste_focused_text(&mut self, root: NodeId, text: &str, source: ChangeSource) -> bool = {
+            let Some(id) = self.focused_for_seat(self.event_seat()) else { return false; };
             let Some(edit) = self.active_text_edit(id).filter(|edit| !edit.composing()) else { return false; };
             let range = edit.selection();
             self.replace_draft(root, id, range, text, source, (EditKind::Isolated, ChangeReason::Typing))
@@ -855,7 +1035,7 @@ impl UiTree {
         origin: [f32; 2],
         scale: f32,
     ) -> Option<[f32; 2]> {
-        let [x, y] = self.layout_point(id, point)?;
+        let [x, y] = self.content_to_surface(id)?.unproject(point)?;
         Some([(x - origin[0]) * scale, (y - origin[1]) * scale])
     }
 
@@ -863,16 +1043,23 @@ impl UiTree {
         &self,
         id: NodeId,
         point: [f32; 2],
+        edit: &TextEditState,
         geometry: &EditGeometry,
         scroll: [f32; 2],
     ) -> Option<[f32; 2]> {
-        let origin = self.text_vertical_align(id).origin(
-            self.content_bounds(id)?,
-            scroll,
-            self.text_snap(id),
-            geometry.block,
-            !geometry.single_line,
-        );
+        let sample = self.text_projection(id);
+        let scroll = sample.map_or(scroll, |sample| {
+            let visible = self.content_in_box(id, sample.outer);
+            let focused = self
+                .text_selection_surface(id)
+                .is_some_and(|root| self.is_text_selection_visible(root, id));
+            edit.project_scroll_in(geometry, focused, [visible.width, visible.height])
+        });
+        let align = self.text_vertical_align(id);
+        let origin =
+            self.presented_text_origin(id, sample, self.content_bounds(id)?, |bounds, snap| {
+                align.origin(bounds, scroll, snap, geometry.block, !geometry.single_line)
+            });
         self.parley_point(id, point, origin, geometry.layout.scale())
     }
 
@@ -883,7 +1070,7 @@ impl UiTree {
         point: [f32; 2],
     ) -> Option<Caret> {
         edit.geometry(|geometry, scroll| {
-            let point = self.installed_text_point(id, point, geometry, scroll)?;
+            let point = self.installed_text_point(id, point, edit, geometry, scroll)?;
             Some(edit.caret_at(geometry, point))
         })?
     }
@@ -912,7 +1099,7 @@ impl UiTree {
             return false;
         }
         edit.document.history.stop_coalescing();
-        edit.apply_document(None, selection);
+        edit.apply_document(false, selection);
         if let Some(marked) = marked {
             let owned = edit.stamp_ime_range(marked);
             if let Some(mark) = &mut edit.document.composition {
@@ -926,6 +1113,23 @@ impl UiTree {
         true
     }
 
+    /// Groups subsequent edits in this active session into one undo step.
+    /// Nested groups close at the matching outermost `end_undo_group`.
+    /// A successful undo or redo, an authoritative write, or session settlement closes the group.
+    #[must_use]
+    pub fn begin_undo_group(&mut self, id: NodeId) -> bool {
+        self.text_edit_mut(id)
+            .filter(|edit| edit.is_editing())
+            .is_some_and(|edit| edit.document.history.begin_group())
+    }
+
+    /// Closes one level of the editor's undo group. Returns false if no group is open.
+    #[must_use]
+    pub fn end_undo_group(&mut self, id: NodeId) -> bool {
+        self.text_edit_mut(id)
+            .is_some_and(|edit| edit.document.history.end_group())
+    }
+
     pub(crate) fn edit_history_key(
         &mut self,
         root: NodeId,
@@ -936,7 +1140,10 @@ impl UiTree {
         else {
             return false;
         };
-        if !self.can_interact_in(root, id, Interaction::Edit) {
+        let seat = self.event_seat();
+        if !self.owns_text_session(root, seat, id)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
             return false;
         }
         let Some(edit) = self
@@ -945,11 +1152,16 @@ impl UiTree {
         else {
             return false;
         };
-        let changed = edit.replay_history(direction).is_some();
-        if changed || self.secret_text(id) {
+        let changed = edit.replay_history(direction);
+        if changed.is_some() || self.secret_text(id) {
             self.sync_text_draft(id);
         }
-        self.publish_text_change(id, changed, ChangeSource::Keyboard, ChangeReason::Typing);
+        self.publish_text_change(
+            id,
+            changed.unwrap_or(false),
+            ChangeSource::Keyboard,
+            ChangeReason::Typing,
+        );
         true
     }
 
@@ -1054,9 +1266,9 @@ impl UiTree {
                     && self.trigger(id, &EventKind::Submit, source);
                 if handled
                     && matches!(policy, Some(CommitPolicy::Change | CommitPolicy::Blur))
-                    && self.focused() == Some(id)
+                    && self.focused_for_seat(self.event_seat()) == Some(id)
                 {
-                    let _ = self.begin_text(root, id);
+                    let _ = self.begin_text_for_seat(root, self.event_seat(), id);
                 }
                 return handled || submit;
             }
@@ -1405,11 +1617,6 @@ impl TextEditState {
     }
 }
 
-pub(super) fn replacement(draft: &str, range: Range<usize>, text: &str) -> Option<SmolStr> {
-    (draft.get(range.clone())? != text)
-        .then(|| format_smolstr!("{}{text}{}", &draft[..range.start], &draft[range.end..]))
-}
-
 pub(super) fn replacement_caret(draft: &str, start: usize, text: &str) -> EditSelection {
     EditSelection::at(grapheme_ceil(draft, start + text.len()))
 }
@@ -1458,15 +1665,15 @@ pub(super) const LINE_BREAKS: [char; 7] = [
     '\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}',
 ];
 
-pub(super) fn single_line_text<'a>(edit: &TextEditState, text: &'a str) -> Cow<'a, str> {
+pub(super) fn single_line_text(edit: &TextEditState, text: &str) -> Option<EditBuffer> {
     if edit.config().is_some_and(|config| config.multiline) || !text.contains(LINE_BREAKS) {
-        return Cow::Borrowed(text);
+        return None;
     }
-    Cow::Owned(
-        text.chars()
-            .filter(|ch| !LINE_BREAKS.contains(ch))
-            .collect(),
-    )
+    let mut normalized = EditBuffer::default();
+    for part in text.split(LINE_BREAKS) {
+        normalized.append(part);
+    }
+    Some(normalized)
 }
 
 #[cfg(test)]
@@ -1483,6 +1690,49 @@ pub(super) mod tests {
         tree.set_text_input(id, Some(TextEditConfig::default()));
         assert!(tree.set_focus_in(id, id));
         (tree, id)
+    }
+
+    #[test]
+    fn selectable_labels_share_long_text_until_edit_or_secret_presentation() {
+        use crate::semantics::SemanticsNode;
+
+        let text = SmolStr::new("One retained allocation serves both selectable labels.");
+        let mut tree = UiTree::new();
+        let spawn = |tree: &mut UiTree| {
+            tree.spawn(
+                NodeKind::Text(text.clone()),
+                NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+            )
+        };
+        let first = spawn(&mut tree);
+        let second = spawn(&mut tree);
+        for id in [first, second] {
+            tree.set_text_selectable(id, true);
+            assert_eq!(tree.text_edit(id).unwrap().draft().as_ptr(), text.as_ptr());
+        }
+
+        tree.node_mut(first)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::default().with(|node| {
+                node.flags = SemanticsFlags::SECRET;
+            })))
+            .unwrap();
+        assert_eq!(tree.text_edit(first).unwrap().draft(), text.as_str());
+        assert_ne!(
+            tree.text_edit(first).unwrap().draft().as_ptr(),
+            text.as_ptr()
+        );
+
+        tree.set_text_input(second, Some(TextEditConfig::default()));
+        assert!(tree.set_focus_in(second, second));
+        assert!(tree.insert_text(second, second, "!", ChangeSource::Keyboard));
+        let edit = tree.text_edit(second).unwrap();
+        assert_ne!(edit.draft().as_ptr(), text.as_ptr());
+        assert!(edit.draft().ends_with('!'));
+        assert_eq!(
+            edit.session.as_ref().unwrap().baseline.as_str(),
+            text.as_str()
+        );
     }
 
     pub(in crate::text) fn bind(tree: &mut UiTree, id: NodeId, commit: CommitPolicy) {

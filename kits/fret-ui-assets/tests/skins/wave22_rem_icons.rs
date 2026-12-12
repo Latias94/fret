@@ -1,14 +1,10 @@
 use std::{fmt::Write, time::Duration};
 
-use fret_core::layout::ViewportMetrics;
-use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-    load_blueprint,
-};
+use fret_core::{NodeKind, layout::ViewportMetrics};
+use fret_data::runtime::FretBundle;
 use fret_render::{Icon, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
 use fret_test::{FretTester, golden::CpuGoldenRenderer};
-use fret_ui_assets::BuiltinAssetProvider;
-use swash::zeno::{Fill, bounds, validate_svg};
+use zeno::{Fill, bounds, validate_svg};
 
 const APP_FONT_SIZES: &[(&str, u16)] = &[
     ("2xs", 11),
@@ -22,30 +18,51 @@ const APP_FONT_SIZES: &[(&str, u16)] = &[
 ];
 const STUDIO_FONT_SIZES: &[(&str, u16)] = &[("sm", 11), ("md", 12), ("lg", 16)];
 const KEYCAPS: [&str; 10] = [
-    "key-command",
-    "key-option",
-    "key-shift",
-    "key-control",
-    "key-enter",
-    "key-backspace",
-    "key-escape",
-    "key-tab",
-    "key-caps-lock",
-    "key-space",
+    "key_command",
+    "key_option",
+    "key_shift",
+    "key_control",
+    "key_enter",
+    "key_backspace",
+    "key_escape",
+    "key_tab",
+    "key_caps_lock",
+    "key_space",
 ];
 
 fn mount(source: String, size: [f32; 2]) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("wave22.fret").unwrap();
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded registry fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     FretTester::mount(blueprint, "Fixture", size.into(), fret_base::CONTROL_TAGS).unwrap()
+}
+
+#[test]
+fn registered_svg_icons_keep_the_canonical_stroke_width() {
+    let provider = fret_ui_assets::BuiltinAssetProvider::new();
+    let package = provider
+        .manifest()
+        .packages
+        .iter()
+        .find(|package| package.package_id == "@fret_ui/icons")
+        .unwrap();
+    let icons: Vec<_> = package
+        .assets
+        .iter()
+        .filter(|asset| asset.uri.ends_with(".svg"))
+        .collect();
+    assert_eq!(icons.len(), 69);
+    for asset in icons {
+        let source = crate::package_fixtures::source(&asset.uri);
+        let icon = Icon::from_svg_bytes(source.as_bytes())
+            .unwrap_or_else(|| panic!("invalid SVG {}", asset.uri));
+        for path in icon.paths() {
+            assert_eq!(
+                path.style,
+                IconStyle::Stroke { width: 1.5 },
+                "{}",
+                asset.uri
+            );
+        }
+    }
 }
 
 #[test]
@@ -55,36 +72,27 @@ fn official_font_tokens_scale_the_painted_component_text() {
     for palette in ["light", "dark", "high_contrast"] {
         let mut source = format!(
             r#"@fret(1)
-import "@fret-ui/app/components/button.fret" as app
-import "@fret-ui/studio/components/inspector_section.fret"
-import "@fret-ui/studio/components/status_bar.fret"
-theme fixture {{
-    import "@fret-ui/app/themes/{palette}.fret" as app
-    import "@fret-ui/studio/themes/{palette}.fret"
-}}
-template Fixture {{
-    col @theme(apply: fixture) {{
-        app::Button(label: "H")
-        InspectorSection(label: "H", default_expanded: false)
+
+import {{ Button, AppTokens, {palette} }} from "@fret_ui/app/core.fret"
+import {{ InspectorSection, StatusBar, StudioTokens, studio_{palette} }} from "@fret_ui/studio"
+
+export component Fixture() {{
+    col(w: 100%) @theme(apply: [{palette}, studio_{palette}]) {{
+        Button(label: "H")
+        InspectorSection(label: "H", expanded: false)
 "#
         );
         for (suffix, _) in APP_FONT_SIZES {
             writeln!(
                 source,
-                r#"        app::Button(label: "H") {{
-            root {{ height: 54px; flex-shrink: 0 }}
-            style (::part(caption)) {{ font-size: $(app::font.size-{suffix}) }}
-        }}"#
+                r#"        Button(label: "H", h: 54px) {{ override part caption {{ font_size: $AppTokens.font.size_{suffix} }} }}"#
             )
             .unwrap();
         }
         for (suffix, _) in STUDIO_FONT_SIZES {
             writeln!(
                 source,
-                r#"        StatusBar(label: "H") {{
-            root {{ height: 40px }}
-            style (::part(label)) {{ font-size: $(font.size-{suffix}) }}
-        }}"#
+                r#"        StatusBar(label: "H", h: 40px) {{ override part label {{ font_size: $StudioTokens.font.size_{suffix} }} }}"#
             )
             .unwrap();
         }
@@ -122,18 +130,17 @@ template Fixture {{
 fn keycap_paths_fit_the_icon_viewbox_and_paint_at_16px() {
     let mut source = String::from(
         r#"@fret(1)
-import "@fret-ui/icons/index.fret" as icons
-template Fixture {
-    row {
-        bg: #000
-        gap: 4px
-        padding: 2px
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+export component Fixture() {
+    row(bg: #000, gap: 4px, pad: 2px) {
 "#,
     );
     for name in KEYCAPS {
         writeln!(
             source,
-            "        icons::Icon(path: $(icons::icon.{name}), color: #fff)"
+            r#"        Icon(glyph: $Icons.{name}, size: 16px, color: #fff, key: "{name}")"#
         )
         .unwrap();
     }
@@ -142,10 +149,26 @@ template Fixture {
     let mut ui = mount(source, [200.0, 20.0]);
     ui.set_screen_overlay(true);
     ui.pump(Duration::ZERO).unwrap();
+    let mounted = ui.mounted().unwrap();
+    let bundle =
+        FretBundle::from_fretb(mounted.module().fretb_bytes().unwrap(), &Default::default())
+            .unwrap();
     let icons = ui.draw_list().icons();
     assert_eq!(icons.len(), KEYCAPS.len());
     let capture = CpuGoldenRenderer::default().capture(&ui).unwrap();
     for (index, (name, icon)) in KEYCAPS.into_iter().zip(icons).enumerate() {
+        let node = ui.tree.find_by_key(ui.root(), name).unwrap();
+        let asset = mounted
+            .active_prop(&ui.store, node, "icon")
+            .and_then(|value| value.as_u64())
+            .and_then(|id| bundle.asset(u32::try_from(id).unwrap()))
+            .expect("registered keycap asset");
+        let asset_path = format!("assets/icons/{name}.svg");
+        assert_eq!(bundle.string(asset.path_id), Some(asset_path.as_str()));
+        let Some(NodeKind::Icon(mounted_icon)) = ui.tree.kind(node) else {
+            panic!("{name} must mount as a vector icon");
+        };
+        assert_eq!(mounted_icon.paths(), icon.paths(), "{name}");
         assert_eq!(icon.view_box(), Icon::DEFAULT_VIEW_BOX, "{name}");
         let [path] = icon.paths() else {
             panic!("{name} must have one SVG path");

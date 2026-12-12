@@ -30,10 +30,10 @@ icu_properties = { version = "2.3", default-features = false, features = ["compi
 parley = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
+skrifa = { workspace = true }
 slotmap = { workspace = true, features = ["serde"] }
 smallvec = { workspace = true, features = ["serde"] }
 smol_str = { workspace = true, features = ["serde"] }
-swash = { workspace = true }
 taffy = { workspace = true, features = ["content_size"] }
 thiserror = { workspace = true }
 ttf-noto-sans = { workspace = true, optional = true }
@@ -42,5 +42,5 @@ unicode-segmentation = "1"
 [dev-dependencies]
 allocation-counter = "0.8"
 font-test-data = { workspace = true }
-fret-render = { workspace = true, features = ["raster"] }
+fret-render = { workspace = true, features = ["raster-png"] }
 ttf-noto-sans = { workspace = true }

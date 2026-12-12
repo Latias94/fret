@@ -15,6 +15,7 @@ mod virtual_viewport;
 
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     iter::successors,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -28,14 +29,14 @@ use fret_core::{
     behaviors::{Interaction, LayerKind},
     layout::RevealAlignment,
     semantics::{
-        A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveRegion,
+        A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveAnnouncement, LiveRegion,
         SemanticActionRequest, SemanticScroll, SemanticsActions as A, SemanticsFlags as F,
         SemanticsNode, SemanticsProjection, SemanticsRole, SortDirection,
     },
     text::{TextContent, TextLayoutCache},
 };
 use fret_render::Rect;
-use scheduler::A11yThrottleScheduler;
+use scheduler::{A11yThrottleScheduler, ScheduledAnnouncement};
 use text::{EditorRevision, PublishedText, without_inline_objects};
 use virtual_viewport::{RevealTarget, VirtualWindows, Window};
 
@@ -246,6 +247,7 @@ struct ProjectionPass<'a> {
     scroll_containers: &'a [NodeId],
     timed: bool,
     value_focus: Option<NodeId>,
+    live: &'a mut Vec<ScheduledAnnouncement>,
 }
 
 impl ProjectionPass<'_> {
@@ -448,6 +450,25 @@ impl ExposureIdentity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VirtualLive {
+    item: AccessId,
+    node: OccupantId,
+    content: u64,
+    priority: LiveRegion,
+    visible: bool,
+}
+
+impl VirtualLive {
+    fn stays_visible(self, prior: Self) -> bool {
+        self.visible && prior.visible && self.item == prior.item && self.node == prior.node
+    }
+
+    fn same_live_source(self, prior: Self) -> bool {
+        self.stays_visible(prior) && self.priority == prior.priority
+    }
+}
+
 #[derive(Debug)]
 struct PublishedNode {
     exposure: Exposure,
@@ -462,6 +483,8 @@ struct PublishedNode {
     scroll: Option<(AccessId, Node)>,
     virtual_actions: Vec<AccessId>,
     virtual_focus: Option<AccessId>,
+    virtual_live: Option<VirtualLive>,
+    virtual_row: Option<(AccessId, bool)>,
 }
 
 #[derive(Default)]
@@ -546,9 +569,38 @@ pub struct Accessibility {
     native_snapshot_pending: bool,
     virtual_windows: VirtualWindows,
     virtual_targets: HashMap<AccessId, RevealTarget>,
+    virtual_live_users: HashMap<AccessId, HashSet<NodeId>>,
 }
 
 impl Accessibility {
+    fn track_virtual_live(
+        &mut self,
+        node: NodeId,
+        prior: Option<VirtualLive>,
+        next: Option<VirtualLive>,
+    ) {
+        let prior = prior.map(|live| live.item);
+        let next = next.map(|live| live.item);
+        if prior == next {
+            return;
+        }
+        if let Some(item) = prior
+            && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.virtual_live_users.entry(item)
+        {
+            entry.get_mut().remove(&node);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        if let Some(item) = next {
+            self.virtual_live_users
+                .entry(item)
+                .or_default()
+                .insert(node);
+        }
+    }
+
     /// Whether a consumer has requested this projection.
     pub fn is_active(&self) -> bool {
         self.active
@@ -898,13 +950,11 @@ impl Accessibility {
         }) {
             self.scheduler.clear_live();
         }
-        let announcements = self.scheduler.live_messages(
-            announcements,
-            timed,
-            NodeEligibility::projects_semantics(flags) && !flags.contains(F::SECRET),
-        );
-        let had_announcements = self.published_announcements;
-        self.published_announcements = !announcements.is_empty();
+        let public_live = NodeEligibility::projects_semantics(flags) && !flags.contains(F::SECRET);
+        let mut announcements: Vec<_> = announcements
+            .into_iter()
+            .map(ScheduledAnnouncement::from)
+            .collect();
         let snapshot_pending = std::mem::take(&mut self.native_snapshot_pending);
         let snapshot = initial || changes.is_err() || snapshot_pending;
         let mut native_changes = std::mem::take(&mut self.native_changes);
@@ -955,6 +1005,7 @@ impl Accessibility {
             scroll_containers: frame.map_or(&[], |frame| frame.scroll_containers),
             timed,
             value_focus,
+            live: &mut announcements,
         };
         let mut nodes = self.project(
             pass,
@@ -965,6 +1016,22 @@ impl Accessibility {
             snapshot,
             &mut roots_changed,
         );
+        let announcements =
+            self.scheduler
+                .live_messages(announcements, timed, public_live, |origin| {
+                    let node = origin.node.node;
+                    origin.node.is_live_in(tree)
+                        && self
+                            .nodes
+                            .get(&node)
+                            .and_then(|published| published.virtual_live)
+                            .is_some_and(|current| current.same_live_source(origin))
+                        && windows
+                            .item_containing(tree, node)
+                            .is_some_and(|item| !item.overscan && item.id == origin.item)
+                });
+        let had_announcements = self.published_announcements;
+        self.published_announcements = !announcements.is_empty();
         self.native_changes = native_changes;
         windows.clear_dirty();
         self.virtual_windows = windows;
@@ -1120,6 +1187,13 @@ impl Accessibility {
                 }
             } else {
                 work.rebuild([id]);
+                if !pass.windows.is_empty() {
+                    work.rebuild(ancestors(tree, id).skip(1).filter(|parent| {
+                        self.nodes
+                            .get(parent)
+                            .is_some_and(|node| node.virtual_live.is_some())
+                    }));
+                }
             }
             if let Some(users) = self.link_users.get(&id)
                 && tree.scroll_viewport_rect(id).is_some()
@@ -1161,6 +1235,7 @@ impl Accessibility {
                 .as_ref()
                 .and_then(|sem| pass.exposure(&self.nodes, id, sem.flags));
             let old = self.nodes.remove(&id);
+            let prior_live = old.as_ref().and_then(|node| node.virtual_live);
             let rotated = old
                 .as_ref()
                 .is_some_and(|old| Some(old.exposure) != exposure);
@@ -1248,12 +1323,26 @@ impl Accessibility {
                         .map_or_else(|| children.contains(child), |set| set.contains(child))
                 }));
             }
-            let (Some(semantic), Some(exposure)) = (semantic, exposure) else {
+            let (Some(mut semantic), Some(exposure)) = (semantic, exposure) else {
+                self.track_virtual_live(id, prior_live, None);
                 self.scheduler.retire(id);
                 continue;
             };
             self.addressed.insert(exposure.id, id);
             pass.reserved.remove(&id);
+            let virtual_item = pass.windows.slot(tree, id);
+            let virtual_row = virtual_item.map(|(_, item)| (item.id, !item.overscan));
+            let prior_row = old.as_ref().and_then(|old| old.virtual_row);
+            if prior_row != virtual_row {
+                work.rebuild(
+                    prior_row
+                        .into_iter()
+                        .chain(virtual_row)
+                        .flat_map(|(item, _)| self.virtual_live_users.get(&item))
+                        .flatten()
+                        .copied(),
+                );
+            }
             let inherited_actions =
                 A::SHOW_CONTEXT_MENU | A::SCROLL_INTO_VIEW | A::SET_SCROLL_OFFSET;
             let cascade = snapshot
@@ -1262,6 +1351,7 @@ impl Accessibility {
                     (old.actions ^ semantic.actions).intersects(inherited_actions)
                         || old.exposure.identity.opening != exposure.identity.opening
                         || old.exposure.logical != exposure.logical
+                        || old.virtual_row != virtual_row
                 });
             work.rebuild(
                 children
@@ -1271,8 +1361,46 @@ impl Accessibility {
             );
 
             let scrollable = tree.node_scrolls(id);
+            let mut virtual_live = None;
+            if let Some(priority) = semantic.live
+                && !semantic.flags.contains(F::SECRET)
+                && let Some(item) = pass.windows.item_containing(tree, id)
+            {
+                // Native adapters announce added live nodes. Virtual rows publish their
+                // changes through the queue, based on the same logical key and occupant.
+                semantic.live = None;
+                semantic.flags.insert(F::LIVE_OFF);
+                let message = virtual_status_text(&mut pass, id, &semantic);
+                let mut hasher = DefaultHasher::new();
+                message.as_str().hash(&mut hasher);
+                let current = VirtualLive {
+                    item: item.id,
+                    node: exposure.identity.occupant,
+                    content: hasher.finish(),
+                    priority,
+                    visible: !item.overscan,
+                };
+                if !message.trim().is_empty()
+                    && prior_live.is_some_and(|prior| {
+                        current.stays_visible(prior) && current.content != prior.content
+                    })
+                {
+                    pass.live.push(ScheduledAnnouncement {
+                        message: LiveAnnouncement {
+                            text: message.into(),
+                            priority,
+                        },
+                        origin: Some(current),
+                    });
+                }
+                virtual_live = Some(current);
+            }
+            self.track_virtual_live(id, prior_live, virtual_live);
+            if virtual_item.is_some() {
+                semantic.live = None;
+                semantic.flags.insert(F::LIVE_OFF);
+            }
             let mut node = project_node(tree, id, &semantic);
-            let virtual_item = pass.windows.slot(tree, id);
             if let Some((window, item)) = virtual_item
                 && !semantic.flags.contains(F::SECRET)
             {
@@ -1281,9 +1409,6 @@ impl Accessibility {
                     node.add_action(Action::Focus);
                     node.add_action(Action::ScrollIntoView);
                 }
-            }
-            if virtual_item.is_some() || semantic.live.is_some() && pass.windows.in_item(tree, id) {
-                node.set_live(accesskit::Live::Off);
             }
             if matches!(node.role(), Role::Table | Role::Grid)
                 && node.column_count().is_none()
@@ -1402,6 +1527,8 @@ impl Accessibility {
                     scroll,
                     virtual_actions: projected_window.actions,
                     virtual_focus: projected_window.focus,
+                    virtual_live,
+                    virtual_row,
                 },
             );
         }
@@ -2140,6 +2267,54 @@ fn bounds(rect: Rect) -> accesskit::Rect {
     accesskit::Rect::new(x, y, x + width, y + height)
 }
 
+fn virtual_status_text(
+    pass: &mut ProjectionPass<'_>,
+    id: NodeId,
+    semantic: &SemanticsNode,
+) -> String {
+    let name = |node: &SemanticsNode| {
+        node.properties
+            .as_ref()
+            .and_then(|props| props.valuetext.clone())
+            .or_else(|| node.value.clone())
+            .or_else(|| node.label.clone())
+    };
+    if let Some(text) = name(semantic) {
+        return without_inline_objects(&text).into_owned();
+    }
+    let mut text = String::new();
+    let mut pending: Vec<_> = pass
+        .windows
+        .children(pass.tree, id)
+        .iter()
+        .rev()
+        .copied()
+        .collect();
+    while let Some(child) = pending.pop() {
+        let Some(semantic) = pass
+            .node(child)
+            .filter(|node| !node.flags.contains(F::SECRET))
+        else {
+            continue;
+        };
+        if let Some(part) = name(&semantic) {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(without_inline_objects(&part).as_ref());
+        } else {
+            pending.extend(
+                pass.windows
+                    .children(pass.tree, child)
+                    .iter()
+                    .rev()
+                    .copied(),
+            );
+        }
+    }
+    text
+}
+
 fn live_priority(live: LiveRegion) -> accesskit::Live {
     match live {
         LiveRegion::Polite => accesskit::Live::Polite,
@@ -2197,6 +2372,9 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         }
         if let Some(shortcuts) = &props.keyshortcuts {
             node.set_keyboard_shortcut(shortcuts.as_str());
+        }
+        if let Some(description) = &props.role_description {
+            node.set_role_description(without_inline_objects(description).as_ref());
         }
         if let Some(current) = props.current {
             node.set_aria_current(match current {

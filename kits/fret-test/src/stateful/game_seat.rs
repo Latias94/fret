@@ -12,36 +12,39 @@ use super::{
 };
 
 const SOURCE: &str = r#"@fret(1)
+
 extern choice: String?
+
 extern binding: String
-action picked(RowKey)
-action moved(Object)
-action pickup_cancelled(RowKey)
+
+action picked(String)
+
+action moved(from: String, to: String)
+
+action pickup_cancelled(String)
+
 action capture_cancelled()
-template Scene {
-    col {
-        slot_transfer {
-            key: "bag"
+
+export component Scene() {
+    col() {
+        slot_transfer(key: "bag") {
             on pickup(key) => emit picked(key)
-            on transfer(request) => emit moved(request)
+            on transfer(from, to) => emit moved(from: from, to: to)
             on cancel(key) => emit pickup_cancelled(key)
-            row {
-                box @part(slot) { key: "sword"; item-key: "sword"; width: 60px; height: 40px }
-                box @part(slot) { key: "shield"; item-key: "shield"; width: 60px; height: 40px }
+            row() {
+                frame(key: "sword", item_key: "sword", w: 60px, h: 40px) as part slot
+                frame(key: "shield", item_key: "shield", w: 60px, h: 40px) as part slot
             }
         }
-        radial_menu {
-            key: "wheel"; width: 160px; height: 160px; deadzone: 20
-            value <=> choice
-            box @part(item) { key: "east"; item-key: "east"; width: 24px; height: 24px }
-            box @part(item) { key: "south"; item-key: "south"; width: 24px; height: 24px }
-            box @part(item) { key: "west"; item-key: "west"; width: 24px; height: 24px }
-            box @part(item) { key: "north"; item-key: "north"; width: 24px; height: 24px }
+        radial_menu(key: "wheel", w: 160px, h: 160px, deadzone: 20, value <=> choice) {
+            frame(key: "east", item_key: "east", w: 24px, h: 24px) as part item
+            frame(key: "south", item_key: "south", w: 24px, h: 24px) as part item
+            frame(key: "west", item_key: "west", w: 24px, h: 24px) as part item
+            frame(key: "north", item_key: "north", w: 24px, h: 24px) as part item
         }
-        input_capture {
-            key: "capture"; value <=> binding
+        input_capture(key: "capture", value <=> binding) {
             on cancel => emit capture_cancelled()
-            button @part(trigger) { key: "arm"; width: 96px; height: 30px }
+            button(key: "arm", w: 96px, h: 30px) as part trigger
         }
     }
 }

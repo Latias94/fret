@@ -25,7 +25,7 @@ pub(crate) struct HostBus {
     pub(crate) externs: BTreeMap<String, ExternSlotDesc>,
     pub(crate) actions: BTreeMap<String, ActionDesc>,
     pub(crate) action_types: BTreeMap<String, u16>,
-    pub(crate) control_wraps: BTreeMap<String, ControlWrapDesc>,
+    pub(crate) control_wraps: BTreeMap<String, BTreeMap<(String, u64), ControlWrapDesc>>,
     pub(crate) materials: BTreeMap<String, MaterialParamLayout>,
     pub(crate) entry_ports: BTreeMap<(String, String), EntryPortDesc>,
 }
@@ -38,7 +38,7 @@ pub(crate) fn encode(bus: &HostBus) -> Result<(Section, [u8; 16]), LoadError> {
     let table_lengths = [
         bus.externs.len(),
         bus.actions.len(),
-        bus.control_wraps.len(),
+        bus.control_wraps.values().map(BTreeMap::len).sum(),
         bus.materials.len(),
         bus.entry_ports.len(),
     ];
@@ -80,13 +80,31 @@ pub(crate) fn encode(bus: &HostBus) -> Result<(Section, [u8; 16]), LoadError> {
         bytes.extend_from_slice(&action.flags.to_le_bytes());
         bytes.extend_from_slice(&[0; 4]);
     }
-    for (index, (tag, wrap)) in bus.control_wraps.iter().enumerate() {
-        let id = u32::try_from(index).map_err(|_| InvalidHeaderOrDigest)?;
-        bytes.extend_from_slice(&blake3_64(tag.as_bytes()).to_le_bytes());
-        bytes.extend_from_slice(&wrap.protocol_hash.to_le_bytes());
-        bytes.extend_from_slice(&id.to_le_bytes());
-        bytes.extend_from_slice(&wrap.flags.to_le_bytes());
-        bytes.extend_from_slice(&[0; 8]);
+    let mut control_id = 0u32;
+    for (tag, wraps) in &bus.control_wraps {
+        // Keep the controller name addressable, favoring the more capable contract
+        // when multiple components share a controller name.
+        let Some((primary, wrap)) = wraps.iter().max_by_key(|(_, wrap)| wrap.flags) else {
+            continue;
+        };
+        let others =
+            wraps
+                .iter()
+                .filter(|(key, _)| *key != primary)
+                .map(|((component, protocol), wrap)| {
+                    (
+                        blake3_64(format!("{tag}/{component}/{protocol:016x}").as_bytes()),
+                        wrap,
+                    )
+                });
+        for (key, wrap) in std::iter::once((blake3_64(tag.as_bytes()), wrap)).chain(others) {
+            bytes.extend_from_slice(&key.to_le_bytes());
+            bytes.extend_from_slice(&wrap.protocol_hash.to_le_bytes());
+            bytes.extend_from_slice(&control_id.to_le_bytes());
+            bytes.extend_from_slice(&wrap.flags.to_le_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            control_id = control_id.checked_add(1).ok_or(InvalidHeaderOrDigest)?;
+        }
     }
     for (name, material) in &bus.materials {
         bytes.extend_from_slice(&blake3_64(name.as_bytes()).to_le_bytes());

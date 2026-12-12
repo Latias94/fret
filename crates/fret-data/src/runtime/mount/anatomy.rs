@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "source")]
 use std::collections::BTreeSet;
 
+use fret_core::semantics::SemanticsRole;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -21,19 +22,64 @@ pub(super) fn wrapped_controller(
     owner: &rom::Owner,
     tags: &[TagSpec],
 ) -> Option<TagSpec> {
-    let (_, wraps) = owner.children(0).find(|(_, node)| node.tag == rom::WRAPS)?;
-    let controller = bundle.string(wraps.symbol)?.strip_prefix("headless::")?;
+    let controller = wrapper_name(bundle, owner)?;
     tags.iter().copied().find(|spec| {
         let tag = if spec.tag == "base_button" {
             "button"
         } else {
             spec.tag
         };
-        tag.bytes().filter(|&byte| byte != b'_').eq(controller
-            .bytes()
-            .filter(|&byte| byte != b'_')
-            .map(|byte| byte.to_ascii_lowercase()))
+        protocol_name_matches(tag, controller)
     })
+}
+
+pub(super) fn wrapper_symbol(owner: &rom::Owner) -> Option<u32> {
+    owner
+        .children(0)
+        .find(|(_, node)| node.tag == rom::WRAPS)
+        .map(|(_, wraps)| wraps.symbol)
+}
+
+fn wrapper_name<'a>(bundle: &'a FretBundle, owner: &rom::Owner) -> Option<&'a str> {
+    let symbol = wrapper_symbol(owner)?;
+    bundle
+        .string(symbol)?
+        .rsplit_once("::")
+        .map(|(_, name)| name)
+}
+
+fn protocol_name_matches(tag: &str, controller: &str) -> bool {
+    let letters = |byte: &u8| !matches!(byte, b'_' | b'-');
+    tag.bytes().filter(letters).eq(controller
+        .bytes()
+        .filter(letters)
+        .map(|byte| byte.to_ascii_lowercase()))
+}
+
+pub(super) fn projected_part_role(spec: TagSpec, part: &str) -> Option<SemanticsRole> {
+    spec.projections()
+        .iter()
+        .find_map(|projection| (projection.part?.0 == part).then_some(projection.role))
+}
+
+impl MountedBundle {
+    pub(super) fn standalone_portal_role(&self, index: usize) -> Option<SemanticsRole> {
+        let node = &self.nodes[index];
+        if node.part_name.as_deref() != Some("content") {
+            return None;
+        }
+        let owner = self
+            .rom
+            .owners
+            .get(&self.instances.get(node.instance)?.owner)?;
+        let name = wrapper_name(&self.bundle, owner)?;
+        // A bundle can mount its authored anatomy without registering controllers.
+        SemanticsRole::AUTHORED_NAMES.iter().find_map(|&role| {
+            protocol_name_matches(role, name)
+                .then(|| SemanticsRole::from_name(role))
+                .flatten()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -189,7 +235,12 @@ impl<'a> Anatomy<'a> {
                             site.span,
                         ));
                     }
-                    let parent = site.parent.expect("a part belongs to an ancestor boundary");
+                    let Some(parent) = site.parent else {
+                        return Err(error(
+                            ControlAttachErrorKind::Misplaced(part.placement),
+                            site.span,
+                        ));
+                    };
                     let placed = match part.placement {
                         PartPlacement::Descendant => true,
                         PartPlacement::DirectChild => parent == root,
@@ -281,6 +332,91 @@ impl<'a> Anatomy<'a> {
 }
 
 impl MountedBundle {
+    /// Validates instantiated part cardinality and pairing against external catalog
+    /// descriptors whose runtime behavior is not compiled into `self.tags`.
+    pub fn validate_descriptor_parts(
+        &self,
+        descriptors: &crate::schema::DescriptorCatalog,
+    ) -> Result<(), String> {
+        let descriptor_for = |index: usize| {
+            let node = &self.nodes[index];
+            if crate::schema::registered_tag(&self.tags, &node.tag).is_some() {
+                return None;
+            }
+            let wrapped = node
+                .wrapped_symbol
+                .and_then(|sym| self.bundle.string(sym))
+                .map(|qualified| qualified.rsplit_once("::").map_or(qualified, |(_, n)| n));
+            descriptors.iter().find(|descriptor| {
+                descriptor.package != "fret-data"
+                    && !descriptor.parts.is_empty()
+                    && (wrapped.is_some_and(|name| protocol_name_matches(&descriptor.key, name))
+                        || protocol_name_matches(&descriptor.key, &node.tag))
+            })
+        };
+        let mut boundaries: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        let mut owners: Vec<(usize, &crate::schema::TagDescriptor)> = Vec::new();
+        let mut parts: BTreeMap<(usize, String), u32> = BTreeMap::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if !node.visible || node.exiting {
+                continue;
+            }
+            let parent_boundary = node.parent.and_then(|parent| boundaries[parent]);
+            if let (Some(owner), Some(part)) = (parent_boundary, node.part_name.as_deref()) {
+                *parts.entry((owner, part.replace('-', "_"))).or_insert(0) += 1;
+            }
+            if let Some(descriptor) = descriptor_for(index) {
+                boundaries[index] = Some(index);
+                owners.push((index, descriptor));
+                if let Some(part) = node.self_part.as_deref() {
+                    *parts.entry((index, part.replace('-', "_"))).or_insert(0) += 1;
+                }
+            } else if crate::schema::registered_tag(&self.tags, &node.tag)
+                .is_some_and(TagSpec::is_part_boundary)
+            {
+                boundaries[index] = None;
+            } else {
+                boundaries[index] = parent_boundary;
+            }
+        }
+        for (owner, descriptor) in owners {
+            let count = |id: &str| {
+                parts
+                    .get(&(owner, id.replace('-', "_")))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            for part in &descriptor.parts {
+                if part.placement == crate::schema::Placement::Root {
+                    continue;
+                }
+                let actual = count(&part.id);
+                let required = part
+                    .required_when
+                    .as_deref()
+                    .is_none_or(|dep| dep == "root" || count(dep) > 0);
+                if required && actual < part.min {
+                    return Err(format!("`{}` requires part `{}`", descriptor.key, part.id));
+                }
+                if part.max.is_some_and(|max| actual > max) {
+                    return Err(format!(
+                        "`{}` has too many `{}` parts",
+                        descriptor.key, part.id
+                    ));
+                }
+                if let Some(pair) = part.pair.as_deref()
+                    && actual != count(pair)
+                {
+                    return Err(format!(
+                        "`{}` part `{}` requires matching `{}` parts",
+                        descriptor.key, part.id, pair
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_parts(
         &self,
         tree: &super::UiTree,

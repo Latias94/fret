@@ -177,8 +177,129 @@ struct Rebound {
 
 impl Rebound {
     fn displacement(self) -> f32 {
-        let t = self.elapsed * SPRING;
-        (self.start * (1.0 + t) + self.velocity * self.elapsed) * (-t).exp()
+        crate::behaviors::SpringState::critical_offset(
+            f64::from(SPRING),
+            f64::from(self.start),
+            f64::from(self.velocity),
+            f64::from(self.elapsed),
+        )
+        .0 as f32
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum ScrollMode {
+    #[default]
+    Idle,
+    Held {
+        overshoot: f32,
+    },
+    Coast {
+        velocity: f32,
+    },
+    Rebound(Rebound),
+    Wheel {
+        target: f64,
+        velocity: f32,
+    },
+}
+
+impl ScrollMode {
+    fn held(self) -> bool {
+        matches!(self, Self::Held { .. })
+    }
+
+    fn overshoot(self) -> f32 {
+        match self {
+            Self::Held { overshoot } => overshoot,
+            Self::Rebound(rebound) => rebound.displacement().clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT),
+            _ => 0.0,
+        }
+    }
+
+    fn release(self, velocity: f32) -> Self {
+        match self {
+            Self::Held { overshoot } if overshoot != 0.0 => Self::Rebound(Rebound {
+                start: overshoot,
+                velocity: 0.0,
+                elapsed: 0.0,
+            }),
+            Self::Held { .. } if velocity != 0.0 => Self::Coast { velocity },
+            Self::Held { .. } => Self::Idle,
+            mode => mode,
+        }
+    }
+
+    fn wheel_target(self) -> Option<f64> {
+        match self {
+            Self::Wheel { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn wheel_to(self, target: f64) -> Self {
+        let velocity = match self {
+            Self::Wheel { velocity, .. } => velocity,
+            _ => 0.0,
+        };
+        Self::Wheel { target, velocity }
+    }
+
+    fn tick(
+        self,
+        offset: f64,
+        limit: f32,
+        dt: f32,
+        reduced: bool,
+    ) -> (Self, f64, Option<AxisImpact>) {
+        match self {
+            Self::Idle => (Self::Idle, offset, None),
+            Self::Held { .. } if reduced => (Self::Held { overshoot: 0.0 }, offset, None),
+            Self::Held { .. } => (self, offset, None),
+            Self::Wheel { target, .. } if reduced => (Self::Idle, target, None),
+            Self::Coast { .. } | Self::Rebound(_) if reduced => (Self::Idle, offset, None),
+            Self::Coast { velocity } => tick_fling_axis(velocity, limit, offset, dt),
+            Self::Wheel { target, velocity } => {
+                let (mode, next) = tick_wheel_glide(target, velocity, offset, limit, dt);
+                (mode, next, None)
+            }
+            Self::Rebound(mut rebound) => {
+                rebound.elapsed = (rebound.elapsed + dt).min(1.0);
+                let mode =
+                    if rebound.elapsed > SPRING.recip() && rebound.displacement().abs() < 0.05 {
+                        Self::Idle
+                    } else {
+                        Self::Rebound(rebound)
+                    };
+                (mode, offset, None)
+            }
+        }
+    }
+}
+
+fn tick_wheel_glide(
+    target: f64,
+    velocity: f32,
+    offset: f64,
+    limit: f32,
+    dt: f32,
+) -> (ScrollMode, f64) {
+    let limit = f64::from(limit);
+    let target = target.clamp(limit.min(0.0), limit.max(0.0));
+    let (displacement, velocity) = crate::behaviors::SpringState::critical_offset(
+        WHEEL_GLIDE_SPRING,
+        offset - target,
+        f64::from(velocity),
+        f64::from(dt),
+    );
+    let velocity = velocity as f32;
+    let next = target + displacement;
+    let clamped = next.clamp(limit.min(0.0), limit.max(0.0));
+    if (displacement.abs() < 0.01 && velocity.abs() < 0.1) || clamped == target && next != clamped {
+        (ScrollMode::Idle, target)
+    } else {
+        let velocity = if next == clamped { velocity } else { 0.0 };
+        (ScrollMode::Wheel { target, velocity }, clamped)
     }
 }
 
@@ -186,63 +307,16 @@ impl Rebound {
 struct AxisMotion {
     lease: Option<ScrollWriteLease>,
     owner: Option<AxisOwner>,
-    velocity: f32,
-    overshoot: f32,
-    rebound: Option<Rebound>,
-    wheel_target: Option<f32>,
-    held: bool,
+    mode: ScrollMode,
 }
 
 impl AxisMotion {
-    fn release(&mut self) {
-        self.held = false;
-        if self.overshoot != 0.0 {
-            self.velocity = 0.0;
-            self.rebound = Some(Rebound {
-                start: self.overshoot,
-                velocity: 0.0,
-                elapsed: 0.0,
-            });
-        }
-    }
-
     fn active(self) -> bool {
-        self.held || self.velocity != 0.0 || self.rebound.is_some() || self.wheel_target.is_some()
+        !matches!(self.mode, ScrollMode::Idle)
     }
 
-    fn tick_rebound(&mut self, dt: f32) {
-        if let Some(rebound) = &mut self.rebound {
-            rebound.elapsed = (rebound.elapsed + dt).min(1.0);
-            self.overshoot = rebound.displacement().clamp(-MAX_OVERSHOOT, MAX_OVERSHOOT);
-            if rebound.elapsed > SPRING.recip() && self.overshoot.abs() < 0.05 {
-                self.overshoot = 0.0;
-                self.rebound = None;
-            }
-        }
-    }
-
-    fn tick_wheel_glide(&mut self, target: f32, offset: f32, limit: f32, dt: f32) -> f32 {
-        let target = target.clamp(limit.min(0.0), limit.max(0.0));
-        let spring = WHEEL_GLIDE_SPRING;
-        let error = f64::from(offset) - f64::from(target);
-        let velocity = f64::from(self.velocity);
-        let dt = f64::from(dt);
-        let rate = velocity + spring * error;
-        let decay = (-spring * dt).exp();
-        let displacement = (error + rate * dt) * decay;
-        let velocity = ((velocity - spring * rate * dt) * decay) as f32;
-        let next = (f64::from(target) + displacement) as f32;
-        let clamped = next.clamp(limit.min(0.0), limit.max(0.0));
-        if (displacement.abs() < 0.01 && velocity.abs() < 0.1)
-            || clamped == target && next != clamped
-        {
-            *self = Self::default();
-            target
-        } else {
-            self.wheel_target = Some(target);
-            self.velocity = if next == clamped { velocity } else { 0.0 };
-            clamped
-        }
+    fn overshoot(self) -> f32 {
+        self.mode.overshoot()
     }
 }
 
@@ -259,7 +333,7 @@ struct ScrollTrack {
 
 impl ScrollTrack {
     fn overshoot(self) -> [f32; 2] {
-        self.axes.map(|axis| axis.overshoot)
+        self.axes.map(AxisMotion::overshoot)
     }
 }
 
@@ -331,14 +405,14 @@ impl AxisOwner {
 
 #[derive(Debug, Clone, Copy)]
 struct AxisStep {
-    offset: f32,
+    offset: f64,
     overshoot: f32,
     prior_overshoot: f32,
     residual: f32,
     contains: bool,
 }
 
-fn axis_step(limit: f32, offset: f32, overshoot: f32, delta: f32, contain: bool) -> AxisStep {
+fn axis_step(limit: f32, offset: f64, overshoot: f32, delta: f32, contain: bool) -> AxisStep {
     let delta = if delta.is_finite() { delta } else { 0.0 };
     if limit == 0.0 {
         return AxisStep {
@@ -354,7 +428,8 @@ fn axis_step(limit: f32, offset: f32, overshoot: f32, delta: f32, contain: bool)
     } else {
         0.0
     };
-    let step = delta - unwind;
+    let step = f64::from(delta - unwind);
+    let limit = f64::from(limit);
     let low = limit.min(0.0);
     let high = limit.max(0.0);
     let applied = step.clamp((low - offset).min(0.0), (high - offset).max(0.0));
@@ -362,7 +437,7 @@ fn axis_step(limit: f32, offset: f32, overshoot: f32, delta: f32, contain: bool)
         offset: (offset + applied).clamp(low, high),
         overshoot: overshoot + unwind,
         prior_overshoot: overshoot,
-        residual: step - applied,
+        residual: (step - applied) as f32,
         contains: contain && delta != 0.0,
     }
 }
@@ -536,7 +611,11 @@ impl ScrollMotion {
         owns: impl Fn(ScrollOwner) -> bool,
     ) -> bool {
         self.tracks.iter().any(|(&node, track)| {
-            on_surface(node) && track.axes.iter().any(|axis| !axis.held && axis.active())
+            on_surface(node)
+                && track
+                    .axes
+                    .iter()
+                    .any(|axis| !axis.mode.held() && axis.active())
         }) || self.sessions.iter().any(|(&owner, session)| {
             owns(owner)
                 && session.pan.is_none()
@@ -891,10 +970,10 @@ impl UiTree {
         } else if self.scroll_motion.wheel_glides.remove(id).is_some()
             && let Some(track) = self.scroll_motion.tracks.get(&id)
         {
-            let mut offset = self.scroll_offset(id);
-            let axes = track.axes.map(|axis| axis.wheel_target.is_some());
+            let mut offset = self.scroll_offset_f64(id);
+            let axes = track.axes.map(|axis| axis.mode.wheel_target().is_some());
             for (offset, axis) in offset.iter_mut().zip(track.axes) {
-                if let Some(target) = axis.wheel_target {
+                if let Some(target) = axis.mode.wheel_target() {
                     *offset = target;
                 }
             }
@@ -906,6 +985,25 @@ impl UiTree {
     /// Returns the scroll offset at the far edge of each axis, signed from its layout origin.
     pub fn scroll_limit(&self, id: NodeId) -> [f32; 2] {
         self.measured_scroll_limit(id).unwrap_or_default()
+    }
+
+    /// Returns the horizontal and vertical scroll offsets in logical pixels, defaulting to zero.
+    pub fn scroll_offset(&self, id: NodeId) -> [f32; 2] {
+        self.scroll_offset_f64(id).map(|offset| offset as f32)
+    }
+
+    /// Sets the origin used by caller-positioned content in this viewport. Lay out
+    /// its content relative to this origin. Scroll offsets and ranges stay absolute.
+    pub fn set_scroll_scene_origin(&mut self, id: NodeId, origin: [f64; 2]) -> bool {
+        if self.kind(id).is_none() || !origin.into_iter().all(|v| (v as f32).is_finite()) {
+            return false;
+        }
+        let changed = update_sparse(
+            &mut self.scroll_scene_origins,
+            id,
+            (origin != [0.0; 2]).then_some(origin),
+        );
+        self.scroll_geometry_changed(id, changed)
     }
 
     /// Returns the scroll viewport's padding box, excluding reserved gutters, in node-local coordinates.
@@ -932,7 +1030,8 @@ impl UiTree {
         if self.kind(id).is_none() {
             return false;
         }
-        self.stop_scroll_motion(id) | self.write_scroll(id, offset, self.scroll_limit(id))
+        self.stop_scroll_motion(id)
+            | self.write_scroll(id, offset.map(f64::from), self.scroll_limit(id))
     }
 
     /// Claims one scroll axis for a controller on this surface, preempting its previous writer.
@@ -955,8 +1054,7 @@ impl UiTree {
         self.scroll_motion.tracks.entry(node).or_default().axes[index] = AxisMotion {
             lease: Some(lease),
             owner: Some(AxisOwner::Controller(surface)),
-            held: true,
-            ..Default::default()
+            mode: ScrollMode::Held { overshoot: 0.0 },
         };
         Some(lease)
     }
@@ -966,8 +1064,8 @@ impl UiTree {
         if self.scroll_write_lease(lease.node, lease.axis) != Some(lease) || !value.is_finite() {
             return false;
         }
-        let mut offset = self.scroll_offset(lease.node);
-        offset[usize::from(lease.axis)] = value;
+        let mut offset = self.scroll_offset_f64(lease.node);
+        offset[usize::from(lease.axis)] = f64::from(value);
         self.write_scroll(lease.node, offset, self.scroll_limit(lease.node));
         true
     }
@@ -1002,23 +1100,24 @@ impl UiTree {
         self.reveal_rect_aligned(root, id, rect, alignment)
     }
 
-    fn write_scroll(&mut self, id: NodeId, offset: [f32; 2], limit: [f32; 2]) -> bool {
-        let offset = Self::clamped_scroll(self.scroll_offset(id), offset, limit);
+    fn write_scroll(&mut self, id: NodeId, offset: [f64; 2], limit: [f32; 2]) -> bool {
+        let offset = Self::clamped_scroll(self.scroll_offset_f64(id), offset, limit);
         self.write_clamped_scroll(id, offset)
     }
 
-    fn clamped_scroll(previous: [f32; 2], offset: [f32; 2], limit: [f32; 2]) -> [f32; 2] {
+    fn clamped_scroll(previous: [f64; 2], offset: [f64; 2], limit: [f32; 2]) -> [f64; 2] {
         std::array::from_fn(|i| {
             let value = if offset[i].is_finite() {
                 offset[i]
             } else {
                 previous[i]
             };
-            value.clamp(limit[i].min(0.0), limit[i].max(0.0))
+            let limit = f64::from(limit[i]);
+            value.clamp(limit.min(0.0), limit.max(0.0))
         })
     }
 
-    fn write_clamped_scroll(&mut self, id: NodeId, offset: [f32; 2]) -> bool {
+    fn write_clamped_scroll(&mut self, id: NodeId, offset: [f64; 2]) -> bool {
         let changed = update_sparse(
             &mut self.scroll_offsets,
             id,
@@ -1028,10 +1127,10 @@ impl UiTree {
     }
 
     pub(crate) fn reclamp_scroll(&mut self, id: NodeId) {
-        let previous = self.scroll_offset(id);
+        let previous = self.scroll_offset_f64(id);
         let limit = self.scroll_limit(id);
         self.write_scroll(id, previous, limit);
-        let offset = self.scroll_offset(id);
+        let offset = self.scroll_offset_f64(id);
         self.stop_scroll_axes(
             id,
             std::array::from_fn(|axis| limit[axis] == 0.0 || previous[axis] != offset[axis]),
@@ -1039,8 +1138,8 @@ impl UiTree {
     }
 
     pub(crate) fn reveal_scroll_by(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
-        let previous = self.scroll_offset(id);
-        let offset = std::array::from_fn(|axis| previous[axis] + delta[axis]);
+        let previous = self.scroll_offset_f64(id);
+        let offset = std::array::from_fn(|axis| previous[axis] + f64::from(delta[axis]));
         if let Some(limit) = self.measured_scroll_limit(id) {
             self.apply_reveal_offset(id, previous, offset, limit)
         } else {
@@ -1050,9 +1149,9 @@ impl UiTree {
             let axes = style.scroll_axes();
             let limit = std::array::from_fn(|axis| {
                 if axes[axis] && offset[axis].is_finite() {
-                    offset[axis]
+                    offset[axis] as f32
                 } else {
-                    previous[axis]
+                    previous[axis] as f32
                 }
             });
             self.apply_reveal_offset(id, previous, offset, limit)
@@ -1063,16 +1162,32 @@ impl UiTree {
     /// axes whose offsets remain unchanged continue to own those axes.
     #[must_use]
     pub fn set_scroll_offset_for_reveal(&mut self, id: NodeId, offset: [f32; 2]) -> bool {
+        let previous = self.scroll_offset_f64(id);
+        self.set_scroll_offset_for_reveal_f64(
+            id,
+            std::array::from_fn(|axis| {
+                if offset[axis] == previous[axis] as f32 {
+                    previous[axis]
+                } else {
+                    f64::from(offset[axis])
+                }
+            }),
+        )
+    }
+
+    /// Reveals caller-positioned content using an absolute logical offset at full precision.
+    #[must_use]
+    pub fn set_scroll_offset_for_reveal_f64(&mut self, id: NodeId, offset: [f64; 2]) -> bool {
         self.measured_scroll_limit(id).is_some_and(|limit| {
-            self.apply_reveal_offset(id, self.scroll_offset(id), offset, limit)
+            self.apply_reveal_offset(id, self.scroll_offset_f64(id), offset, limit)
         })
     }
 
     fn apply_reveal_offset(
         &mut self,
         id: NodeId,
-        previous: [f32; 2],
-        offset: [f32; 2],
+        previous: [f64; 2],
+        offset: [f64; 2],
         limit: [f32; 2],
     ) -> bool {
         let offset = Self::clamped_scroll(previous, offset, limit);
@@ -1096,7 +1211,7 @@ impl UiTree {
 
     pub(super) fn write_anchored_scroll(&mut self, id: NodeId, delta: [f32; 2]) -> bool {
         let limit = self.scroll_limit(id);
-        let before = self.scroll_offset(id);
+        let before = self.scroll_offset_f64(id);
         let mut offset = before;
         for axis in 0..2 {
             let wheel = self.wheel_glide_target(id, axis);
@@ -1108,8 +1223,15 @@ impl UiTree {
             if let Some(target) = wheel
                 && let Some(track) = self.scroll_motion.tracks.get_mut(&id)
             {
-                let target = axis_step(limit[axis], target, 0.0, next - before[axis], false).offset;
-                track.axes[axis].wheel_target = Some(target);
+                let target = axis_step(
+                    limit[axis],
+                    target,
+                    0.0,
+                    (next - before[axis]) as f32,
+                    false,
+                )
+                .offset;
+                track.axes[axis].mode = track.axes[axis].mode.wheel_to(target);
             }
         }
         self.write_scroll(id, offset, limit)
@@ -1180,15 +1302,15 @@ impl UiTree {
         )
     }
 
-    fn wheel_glide_target(&self, id: NodeId, axis: usize) -> Option<f32> {
+    fn wheel_glide_target(&self, id: NodeId, axis: usize) -> Option<f64> {
         let motion = self.scroll_motion.tracks.get(&id)?.axes[axis];
-        let target = motion.wheel_target?;
+        let target = motion.mode.wheel_target()?;
         (self.occupant_epoch(id)? == motion.lease?.owner.occupant).then_some(target)
     }
 
     fn wheel_glide(&mut self, id: NodeId, delta: [f32; 2]) -> (bool, [f32; 2], [bool; 2]) {
         let limit = self.scroll_limit(id);
-        let offset = self.scroll_offset(id);
+        let offset = self.scroll_offset_f64(id);
         let contain = self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
         let root = self.interaction_root(id);
         let mut residual = [0.0; 2];
@@ -1197,9 +1319,10 @@ impl UiTree {
         let mut visual_changed = false;
         for axis in 0..2 {
             let existing = self.wheel_glide_target(id, axis);
+            let extent = f64::from(limit[axis]);
             let target = existing
                 .unwrap_or(offset[axis])
-                .clamp(limit[axis].min(0.0), limit[axis].max(0.0));
+                .clamp(extent.min(0.0), extent.max(0.0));
             let step = axis_step(limit[axis], target, 0.0, delta[axis], contain);
             contained[axis] = step.contains && step.residual != 0.0;
             residual[axis] = if contained[axis] { 0.0 } else { step.residual };
@@ -1221,9 +1344,9 @@ impl UiTree {
                 }
             };
             let next = &mut self.scroll_motion.tracks.entry(id).or_default().axes[axis];
-            visual_changed |= next.overshoot != 0.0;
+            visual_changed |= next.overshoot() != 0.0;
             *next = AxisMotion {
-                wheel_target: Some(step.offset),
+                mode: motion.mode.wheel_to(step.offset),
                 ..motion
             };
             changed = true;
@@ -1256,7 +1379,7 @@ impl UiTree {
             }
             let limit = self.scroll_limit(id)[axis];
             if limit != 0.0 {
-                let offset = self.scroll_offset(id)[axis];
+                let offset = self.scroll_offset_f64(id)[axis];
                 let contain =
                     self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
                 let step = axis_step(limit, offset, 0.0, delta, contain);
@@ -1295,11 +1418,10 @@ impl UiTree {
                 self.scroll_motion.tracks.entry(id).or_default().axes[axis] = AxisMotion {
                     lease: Some(lease),
                     owner: Some(AxisOwner::Edge(owner)),
-                    held: true,
-                    ..Default::default()
+                    mode: ScrollMode::Held { overshoot: 0.0 },
                 };
             }
-            let mut offset = self.scroll_offset(id);
+            let mut offset = self.scroll_offset_f64(id);
             offset[axis] = step.offset;
             changed |= self.write_scroll(id, offset, self.scroll_limit(id));
             if step.residual == 0.0 || step.contains || self.scroll_chain_boundary(owner.root, id) {
@@ -1338,11 +1460,21 @@ impl UiTree {
     }
 
     pub(crate) fn visual_scroll_offset(&self, id: NodeId) -> [f32; 2] {
-        let offset = self.scroll_offset(id);
+        let offset = self.scene_scroll_offset(id);
         match self.scroll_motion.tracks.get(&id) {
-            Some(track) => std::array::from_fn(|i| offset[i] + track.axes[i].overshoot),
+            Some(track) => std::array::from_fn(|i| offset[i] + track.axes[i].overshoot()),
             None => offset,
         }
+    }
+
+    pub(crate) fn scene_scroll_offset(&self, id: NodeId) -> [f32; 2] {
+        let offset = self.scroll_offset_f64(id);
+        let origin = self
+            .scroll_scene_origins
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        std::array::from_fn(|axis| (offset[axis] - origin[axis]) as f32)
     }
 
     pub(crate) fn scroll_contains(&self, id: NodeId, delta: [f32; 2]) -> bool {
@@ -1357,10 +1489,11 @@ impl UiTree {
 
     pub(crate) fn scroll_can_move(&self, id: NodeId, axis: usize, delta: f32) -> bool {
         let limit = self.scroll_limit(id)[axis];
+        let extent = f64::from(limit);
         let offset = self
             .wheel_glide_target(id, axis)
-            .unwrap_or_else(|| self.scroll_offset(id)[axis])
-            .clamp(limit.min(0.0), limit.max(0.0));
+            .unwrap_or_else(|| self.scroll_offset_f64(id)[axis])
+            .clamp(extent.min(0.0), extent.max(0.0));
         axis_step(limit, offset, 0.0, delta, false).offset != offset
     }
 
@@ -1371,7 +1504,7 @@ impl UiTree {
         owner: Option<ScrollOwner>,
     ) -> [AxisStep; 2] {
         let limit = self.scroll_limit(id);
-        let offset = self.scroll_offset(id);
+        let offset = self.scroll_offset_f64(id);
         let contain = self
             .styles
             .flags
@@ -1383,10 +1516,10 @@ impl UiTree {
                 let motion = track.axes[axis];
                 if owner.is_some()
                     && motion.owner.and_then(AxisOwner::session) == owner
-                    && motion.held
+                    && motion.mode.held()
                     && !self.reduced_motion()
                 {
-                    motion.overshoot
+                    motion.overshoot()
                 } else {
                     0.0
                 }
@@ -1413,7 +1546,7 @@ impl UiTree {
                 let style = self.styles.flags[id];
                 let steps = self.scroll_steps(id, delta, None);
                 let limit = self.scroll_limit(id);
-                let offset = self.scroll_offset(id);
+                let offset = self.scroll_offset_f64(id);
                 for axis in order {
                     if !style.scroll_axes()[axis] || targets[axis].is_some() || delta[axis] == 0.0 {
                         continue;
@@ -1559,7 +1692,7 @@ impl UiTree {
                 let steps = self.scroll_steps(node, local, None);
                 if steps
                     .iter()
-                    .zip(self.scroll_offset(node))
+                    .zip(self.scroll_offset_f64(node))
                     .any(|(step, offset)| step.offset != offset || step.contains)
                 {
                     return true;
@@ -1624,7 +1757,7 @@ impl UiTree {
         latched: bool,
     ) -> bool {
         let limit = self.scroll_limit(id);
-        let before = self.scroll_offset(id);
+        let before = self.scroll_offset_f64(id);
         let visual_before = self.visual_scroll_offset(id);
         let axes: [bool; 2] = std::array::from_fn(|axis| delta[axis] != 0.0 && limit[axis] != 0.0);
         let reduced = self.reduced_motion();
@@ -1646,19 +1779,17 @@ impl UiTree {
             }
             if let Some(lease) = self.session_scroll_lease(owner, id, axis) {
                 let track = &mut self.scroll_motion.tracks.entry(id).or_default().axes[axis];
-                changed |= track.overshoot != overshoot;
+                changed |= track.overshoot() != overshoot;
                 *track = AxisMotion {
                     lease: Some(lease),
                     owner: Some(AxisOwner::Session(owner)),
-                    overshoot,
-                    held: true,
-                    ..Default::default()
+                    mode: ScrollMode::Held { overshoot },
                 };
             }
         }
         changed = self.write_scroll(id, steps.map(|step| step.offset), limit)
             | self.scroll_geometry_changed(id, changed);
-        let offset = self.scroll_offset(id);
+        let offset = self.scroll_offset_f64(id);
         let visual = self.visual_scroll_offset(id);
         let decisions = std::array::from_fn(|axis| {
             (axes[axis] || delta[axis] != 0.0).then_some(if offset[axis] != before[axis] {
@@ -1972,8 +2103,8 @@ impl UiTree {
         let mut released = false;
         self.scroll_motion.tracks.retain(|_, track| {
             for axis in &mut track.axes {
-                if axis.owner == Some(AxisOwner::Session(owner)) && axis.held {
-                    axis.release();
+                if axis.owner == Some(AxisOwner::Session(owner)) && axis.mode.held() {
+                    axis.mode = axis.mode.release(0.0);
                     if !axis.active() {
                         *axis = AxisMotion::default();
                     }
@@ -2190,12 +2321,17 @@ impl UiTree {
             if let Some(track) = self.scroll_motion.tracks.get_mut(&id) {
                 for (motion, delta) in track.axes.iter_mut().zip(&mut local) {
                     if motion.owner == Some(AxisOwner::Session(owner))
-                        && motion.held
+                        && motion.mode.held()
                         && motion
                             .lease
                             .is_some_and(|lease| epoch == Some(lease.owner.occupant))
                     {
-                        motion.velocity = std::mem::take(delta);
+                        let released = motion.mode.release(std::mem::take(delta));
+                        if matches!(released, ScrollMode::Idle) {
+                            *motion = AxisMotion::default();
+                        } else {
+                            motion.mode = released;
+                        }
                     }
                 }
             }
@@ -2241,7 +2377,7 @@ impl UiTree {
         let Some(track) = self.scroll_motion.tracks.get(&id) else {
             return false;
         };
-        self.stop_scroll_axes(id, track.axes.map(|axis| !axis.held))
+        self.stop_scroll_axes(id, track.axes.map(|axis| !axis.mode.held()))
     }
 
     pub(crate) fn tick_scroll_motion(&mut self, dt: f32) -> bool {
@@ -2260,7 +2396,7 @@ impl UiTree {
         let mut impacts = smallvec::SmallVec::<[_; 8]>::new();
         for (id, mut track) in tracks.drain() {
             let limit = self.scroll_limit(id);
-            let mut offset = self.scroll_offset(id);
+            let mut offset = self.scroll_offset_f64(id);
             let old = track.overshoot();
             for (index, axis) in track.axes.iter_mut().enumerate() {
                 if !axis.active() {
@@ -2275,23 +2411,8 @@ impl UiTree {
                     *axis = AxisMotion::default();
                     continue;
                 }
-                if let Some(target) = axis.wheel_target {
-                    if reduced {
-                        offset[index] = target;
-                        *axis = AxisMotion::default();
-                    } else {
-                        offset[index] =
-                            axis.tick_wheel_glide(target, offset[index], limit[index], dt);
-                    }
-                    continue;
-                }
-                if reduced {
-                    axis.velocity = 0.0;
-                    axis.overshoot = 0.0;
-                    axis.rebound = None;
-                }
                 let mut axis_dt = dt;
-                if axis.held
+                if axis.mode.held()
                     && let Some(session) = axis
                         .owner
                         .and_then(AxisOwner::session)
@@ -2300,19 +2421,21 @@ impl UiTree {
                     && session.idle_left <= 0.0
                 {
                     axis_dt = (-session.idle_left).min(dt);
-                    axis.release();
+                    axis.mode = axis.mode.release(0.0);
                 }
-                if !axis.held {
-                    let (next, impact) =
-                        tick_fling_axis(axis, limit[index], offset[index], axis_dt);
-                    offset[index] = next;
-                    if let Some(impact) = impact
-                        && let (Some(AxisOwner::Session(owner)), Some(lease)) =
-                            (axis.owner, axis.lease)
-                    {
-                        impacts.push((owner, lease, impact));
-                    }
-                    axis.tick_rebound(axis_dt);
+                let (mode, next, impact) =
+                    axis.mode
+                        .tick(offset[index], limit[index], axis_dt, reduced);
+                offset[index] = next;
+                if let Some(impact) = impact
+                    && let (Some(AxisOwner::Session(owner)), Some(lease)) = (axis.owner, axis.lease)
+                {
+                    impacts.push((owner, lease, impact));
+                }
+                if matches!(mode, ScrollMode::Idle) {
+                    *axis = AxisMotion::default();
+                } else {
+                    axis.mode = mode;
                 }
             }
             changed |= self.write_scroll(id, offset, limit);
@@ -2395,7 +2518,7 @@ impl UiTree {
                 .then(|| self.fling_receiver(owner.root, node, point, velocity))
                 .flatten();
             if let Some((id, velocity)) = next {
-                let mut offset = self.scroll_offset(id);
+                let mut offset = self.scroll_offset_f64(id);
                 let limit = self.scroll_limit(id);
                 for axis in 0..2 {
                     if velocity[axis] == 0.0 {
@@ -2404,37 +2527,38 @@ impl UiTree {
                     let Some(lease) = self.session_scroll_lease(owner, id, axis) else {
                         continue;
                     };
-                    let mut motion = AxisMotion {
-                        lease: Some(lease),
-                        owner: Some(AxisOwner::Session(owner)),
-                        velocity: velocity[axis],
-                        ..Default::default()
-                    };
-                    let (next, impact) =
-                        tick_fling_axis(&mut motion, limit[axis], offset[axis], impact.time_left);
+                    let (mode, next, impact) = tick_fling_axis(
+                        velocity[axis],
+                        limit[axis],
+                        offset[axis],
+                        impact.time_left,
+                    );
                     offset[axis] = next;
                     if let Some(impact) = impact {
                         impacts.push((lease, impact));
-                    } else if motion.active() {
-                        self.scroll_motion.tracks.entry(id).or_default().axes[axis] = motion;
+                    } else if !matches!(mode, ScrollMode::Idle) {
+                        self.scroll_motion.tracks.entry(id).or_default().axes[axis] = AxisMotion {
+                            lease: Some(lease),
+                            owner: Some(AxisOwner::Session(owner)),
+                            mode,
+                        };
                     }
                 }
                 changed |= self.write_scroll(id, offset, limit);
             } else {
-                let mut motion = AxisMotion {
-                    lease: Some(lease),
-                    owner: Some(AxisOwner::Session(owner)),
-                    rebound: Some(Rebound {
-                        start: 0.0,
-                        velocity: impact.velocity * 0.12,
-                        elapsed: 0.0,
-                    }),
-                    ..Default::default()
-                };
-                motion.tick_rebound(impact.time_left);
-                if motion.active() {
-                    changed |= self.spatial_changed(node, motion.overshoot != 0.0);
-                    self.scroll_motion.tracks.entry(node).or_default().axes[axis] = motion;
+                let rebound = ScrollMode::Rebound(Rebound {
+                    start: 0.0,
+                    velocity: impact.velocity * 0.12,
+                    elapsed: 0.0,
+                });
+                let (mode, _, _) = rebound.tick(0.0, 0.0, impact.time_left, false);
+                if !matches!(mode, ScrollMode::Idle) {
+                    changed |= self.spatial_changed(node, mode.overshoot() != 0.0);
+                    self.scroll_motion.tracks.entry(node).or_default().axes[axis] = AxisMotion {
+                        lease: Some(lease),
+                        owner: Some(AxisOwner::Session(owner)),
+                        mode,
+                    };
                 }
             }
         }
@@ -2454,7 +2578,7 @@ impl UiTree {
             if self.valid_smooth_wheel_target(root, id) {
                 let mut local = self.scroll_local_delta(id, Some(point), velocity);
                 let steps = self.scroll_steps(id, local, None);
-                let offset = self.scroll_offset(id);
+                let offset = self.scroll_offset_f64(id);
                 for axis in 0..2 {
                     if self.scroll_write_lease(id, axis as u8).is_some()
                         || !steps[axis].contains && steps[axis].offset == offset[axis]
@@ -2557,37 +2681,35 @@ fn affine_delta(transform: fret_render::Affine2d, [x, y]: [f32; 2]) -> [f32; 2] 
 }
 
 fn tick_fling_axis(
-    axis: &mut AxisMotion,
+    velocity: f32,
     limit: f32,
-    offset: f32,
+    offset: f64,
     dt: f32,
-) -> (f32, Option<AxisImpact>) {
-    if axis.velocity == 0.0 {
-        return (offset, None);
-    }
-    let speed = axis.velocity.abs();
+) -> (ScrollMode, f64, Option<AxisImpact>) {
+    let speed = velocity.abs();
     let active_dt = dt.min((speed / FLING_STOP_SPEED).ln().max(0.0) / DECAY);
-    let delta = axis.velocity * -(-DECAY * active_dt).exp_m1() / DECAY;
+    let delta = velocity * -(-DECAY * active_dt).exp_m1() / DECAY;
     let step = axis_step(limit, offset, 0.0, delta, false);
     if step.residual != 0.0 {
-        let distance = (step.offset - offset).abs();
+        let distance = (step.offset - offset).abs() as f32;
         let collision = (-DECAY * distance / speed).ln_1p() / -DECAY;
-        let velocity = axis.velocity * (-DECAY * collision).exp();
-        axis.velocity = 0.0;
         (
+            ScrollMode::Idle,
             step.offset,
             Some(AxisImpact {
-                velocity,
+                velocity: velocity * (-DECAY * collision).exp(),
                 time_left: (dt - collision).max(0.0),
             }),
         )
     } else {
-        axis.velocity = if active_dt < dt {
-            0.0
+        let mode = if active_dt < dt {
+            ScrollMode::Idle
         } else {
-            axis.velocity * (-DECAY * dt).exp()
+            ScrollMode::Coast {
+                velocity: velocity * (-DECAY * dt).exp(),
+            }
         };
-        (step.offset, None)
+        (mode, step.offset, None)
     }
 }
 
@@ -2664,6 +2786,33 @@ mod tests {
         .consumed
     }
 
+    fn wheel_velocity(axis: AxisMotion) -> f32 {
+        let ScrollMode::Wheel { velocity, .. } = axis.mode else {
+            panic!("expected wheel glide, got {:?}", axis.mode);
+        };
+        velocity
+    }
+
+    #[test]
+    fn releasing_an_axis_chooses_coast_or_rebound_and_reduced_motion_settles_both() {
+        let held = ScrollMode::Held { overshoot: 12.0 };
+        let rebound = held.release(200.0);
+        assert!(matches!(rebound, ScrollMode::Rebound(_)));
+        assert_eq!(rebound.overshoot(), 12.0);
+        let (stopped, offset, impact) = rebound.tick(50.0, 50.0, 0.0, true);
+        assert!(matches!(stopped, ScrollMode::Idle));
+        assert_eq!(offset, 50.0);
+        assert!(impact.is_none());
+
+        let held = ScrollMode::Held { overshoot: 0.0 };
+        let coast = held.release(200.0);
+        assert!(matches!(coast, ScrollMode::Coast { velocity: 200.0 }));
+        let (stopped, offset, impact) = coast.tick(49.0, 50.0, 0.1, false);
+        assert!(matches!(stopped, ScrollMode::Idle));
+        assert_eq!(offset, 50.0);
+        assert!(impact.is_some_and(|hit| hit.velocity > 0.0 && hit.time_left > 0.0));
+    }
+
     #[test]
     fn wheel_glide_retargets_without_resetting_velocity() {
         let (mut tree, root) = page();
@@ -2675,12 +2824,12 @@ mod tests {
         let before = tree.scroll_offset(root)[1];
         let motion = tree.scroll_motion.tracks[&root].axes[1];
         assert!(before > 0.0 && before < 80.0);
-        assert!(motion.velocity > 0.0);
+        assert!(wheel_velocity(motion) > 0.0);
 
         assert!(wheel(&mut tree, root, 60.0));
         assert!(wheel(&mut tree, root, -30.0));
         let next = tree.scroll_motion.tracks[&root].axes[1];
-        assert_eq!(next.velocity, motion.velocity);
+        assert_eq!(wheel_velocity(next), wheel_velocity(motion));
         assert_eq!(next.lease, motion.lease);
         assert_eq!(tree.scroll_offset(root)[1], before);
         let _ = tree.tick_scroll_motion(1.0);
@@ -2776,8 +2925,8 @@ mod tests {
             "{before:?} -> {after:?}"
         );
         assert_eq!(
-            tree.scroll_motion.tracks[&root].axes[1].velocity,
-            motion.velocity
+            wheel_velocity(tree.scroll_motion.tracks[&root].axes[1]),
+            wheel_velocity(motion)
         );
         assert_eq!(tree.scroll_write_lease(root, 1), motion.lease);
         let _ = tree.tick_scroll_motion(1.0);

@@ -1,10 +1,13 @@
 #![cfg(feature = "surface-audit")]
 
 use fret_core::{
-    NodeId, UiTree, layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache,
+    NodeId, UiTree,
+    layout::{Overflow, ViewportMetrics},
+    paint::PaintCache,
+    text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{MountedBlueprint, mount_blueprint},
@@ -14,24 +17,19 @@ use fret_render::DrawList;
 const CONTENT_HEIGHT: f32 = 100.0;
 const GUTTER: f32 = 12.0;
 const SCALE: f32 = 1.25;
-const SOURCE: &str = r#"
-@fret(1)
-extern readonly reference_width: Number = "reference_width"
+const SOURCE: &str = r#"@fret(1)
 
-template Main {
-    col {
-        key: "viewport"
-        width: 100vw
-        height: 100vh
-        col {
-            height: 100px
-            flex-shrink: 0
-            text &caption {
-                key: "caption"
-                width: 100%
-                height: $(self.width) / 2
-                value: f"{$(self.width)} px: a caption that wraps at the viewport gutter."
-            }
+extern readonly reference_width: Length
+
+export component Main() {
+    col(key: "viewport", w: 100vw, h: 100vh) {
+        col(h: 100px) {
+            text &caption(
+                "A caption that wraps at the viewport gutter.",
+                key: "caption",
+                w: 100%,
+                h: .fit,
+            )
         }
     }
 }
@@ -51,7 +49,7 @@ impl Fixture {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let width = store.path("reference_width");
-        let _ = store.set(width, UiValue::F64(0.0));
+        let _ = store.set(width, fret_core::layout::Length::Px(0.0).into());
         let mount = mount_blueprint(
             &mut tree,
             &mut store,
@@ -84,9 +82,10 @@ impl Fixture {
             .unwrap()
     }
 
-    fn frame(&mut self, size: [f32; 2]) {
+    fn frame(&mut self, size: [f32; 2], auto_overflow: bool) {
         let input =
             SurfaceFrameInput::new(self.mount.root(), ViewportMetrics::new(size), SCALE, 0.0);
+        let viewport = self.viewport();
         SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
@@ -94,7 +93,15 @@ impl Fixture {
             paint_cache: &mut self.paint,
             draw_list: &mut self.list,
         }
-        .step(input, [&mut self.mount], |_| {})
+        .step(input, [&mut self.mount], |tree| {
+            if auto_overflow {
+                // The host supplies the automatic gutter policy after authored styles publish.
+                tree.node_mut(viewport)
+                    .unwrap()
+                    .edit_style(|style| style.overflow_y = Overflow::Auto)
+                    .unwrap();
+            }
+        })
         .unwrap();
     }
 }
@@ -102,19 +109,7 @@ impl Fixture {
 fn replay(omit_gutter: bool) {
     let mut live = Fixture::new(SOURCE);
     let scroller = live.viewport();
-    if !omit_gutter {
-        assert!(
-            live.tree
-                .node_mut(scroller)
-                .unwrap()
-                .apply_property("overflow-y", &UiValue::from("auto"))
-        );
-    }
-    let mut reference = Fixture::new(
-        &SOURCE
-            .replace("width: 100vw", "width: reference_width")
-            .replace("$(self.width)", "reference_width"),
-    );
+    let mut reference = Fixture::new(&SOURCE.replace("w: 100vw", "w: reference_width"));
     let mut gutter = false;
 
     for size @ [width, height] in [
@@ -134,9 +129,9 @@ fn replay(omit_gutter: bool) {
         let path = reference.store.path("reference_width");
         let _ = reference
             .store
-            .set(path, UiValue::F64(f64::from(inner_width)));
-        reference.frame(size);
-        live.frame(size);
+            .set(path, fret_core::layout::Length::Px(inner_width).into());
+        reference.frame(size, false);
+        live.frame(size, !omit_gutter);
 
         let viewport = |fixture: &Fixture| fixture.tree.content_bounds(fixture.viewport()).unwrap();
         assert_eq!(viewport(&reference).width, inner_width);
@@ -147,8 +142,6 @@ fn replay(omit_gutter: bool) {
         );
         assert_eq!(live.tree.scroll_limit(scroller), [0.0, overflow.max(0.0)]);
 
-        // Ordinary geometry bindings read the preceding frame's settled metrics.
-        live.frame(size);
         let a = live.caption();
         let b = reference.caption();
         assert_eq!(live.tree.local_bounds(a), reference.tree.local_bounds(b));
@@ -166,7 +159,7 @@ fn replay(omit_gutter: bool) {
 }
 
 #[test]
-fn authored_feedback_matches_an_independent_gutter_history() {
+fn authored_wrapping_matches_an_independent_gutter_history() {
     replay(false);
 }
 

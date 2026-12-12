@@ -66,39 +66,30 @@ fn assert_surface_clean(ui: &FretTester) {
 #[test]
 fn hover_card_layer_defers_enter_animation_until_placement_settles() {
     let source = r#"@fret(1)
+
 keyframes enter_card {
-    from { opacity: 0; }
-    to { opacity: 1; }
+    from { opacity: 0.0; }
+    to { opacity: 1.0; }
 }
-style (.card-anim) {
-    @animation(track: "enter", frames: enter_card, duration: 160ms, curve: "linear")
+
+skin CardAnimSkin {
+    @animation(track: "enter", frames: enter_card, duration: 160ms, curve: .linear, phase: .enter)
 }
-template Main {
-    box {
-        width: 360px
-        height: 240px
-        button &anchor {
-            key: "anchor"
-            value: "Target"
-            width: 96px
-            height: 32px
-        }
-        box {
-            key: "popover_layer"
-            class: "card-anim"
-            layer: "popover"
-            anchor: &anchor
-            width: 120px
-            height: 48px
+
+export component Main() {
+    row &host(w: 360px, h: 240px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        button &anchor(key: "anchor", a11y_label: "Target", w: 96px, h: 32px)
+        frame(key: "popover_layer", layer: .popover, w: 120px, h: 48px, skin: CardAnimSkin)
+            @portal(to: &host) @anchor_to(&anchor, placement: .bottom_start) {
             text("Popover")
         }
-        box {
-            key: "hover_card_layer"
-            class: "card-anim"
-            layer: "hover-card"
-            anchor: &anchor
-            width: 120px
-            height: 48px
+        frame(
+            key: "hover_card_layer",
+            layer: .hover_card,
+            w: 120px,
+            h: 48px,
+            skin: CardAnimSkin,
+        ) @portal(to: &host) @anchor_to(&anchor, placement: .bottom_start) {
             text("HoverCard")
         }
     }
@@ -132,75 +123,37 @@ template Main {
 #[test]
 fn nested_modal_dialogs_escape_closes_only_topmost_and_restores_parent_focus() {
     let source = r#"@fret(1)
-template Main {
-    col {
-        width: 480px
-        height: 320px
-        gap: 8px
-        padding: 12px
-        button {
-            key: "page_btn"
-            value: "Page Action"
-            width: 120px
-            height: 32px
-        }
-        dialog {
-            key: "outer_dialog"
-            button @part(trigger) {
-                key: "outer_trigger"
-                value: "Open Outer"
-                width: 120px
-                height: 32px
-            }
-            box @part(content) {
-                key: "outer_panel"
-                role: "dialog"
-                aria-label: "Outer Modal"
-                width: 300px
-                height: 180px
-                padding: 12px
-                col {
-                    gap: 8px
-                    button {
-                        key: "outer_first"
-                        autofocus: true
-                        value: "Outer Action"
-                        width: 120px
-                        height: 32px
-                    }
-                    alert_dialog {
-                        key: "inner_dialog"
-                        button @part(trigger) {
-                            key: "inner_trigger"
-                            value: "Open Inner"
-                            width: 120px
-                            height: 32px
-                        }
-                        box @part(content) {
-                            key: "inner_panel"
-                            role: "alertdialog"
-                            aria-label: "Confirm Inner"
-                            width: 220px
-                            height: 110px
-                            padding: 12px
-                            col {
-                                gap: 8px
-                                button @part(close) {
-                                    key: "inner_cancel"
-                                    autofocus: true
-                                    value: "Cancel"
-                                    width: 90px
-                                    height: 32px
-                                }
+
+export component Main() {
+    col(w: 480px, h: 320px, gap: 8px, pad: 12px) {
+        button(key: "page_btn", a11y_label: "Page Action", w: 120px, h: 32px)
+        dialog(key: "outer_dialog") {
+            button(key: "outer_trigger", a11y_label: "Open Outer", w: 120px, h: 32px) as part trigger
+            frame(key: "outer_panel", role: .dialog, a11y_label: "Outer Modal", w: 300px, h: 180px, pad: 12px) as part content {
+                col(gap: 8px) {
+                    button(key: "outer_first", autofocus: true, a11y_label: "Outer Action", w: 120px, h: 32px)
+                    alert_dialog(key: "inner_dialog") {
+                        button(key: "inner_trigger", a11y_label: "Open Inner", w: 120px, h: 32px) as part trigger
+                        frame(
+                            key: "inner_panel",
+                            role: .alertdialog,
+                            a11y_label: "Confirm Inner",
+                            w: 220px,
+                            h: 110px,
+                            pad: 12px,
+                        ) as part content {
+                            col(gap: 8px) {
+                                button(
+                                    key: "inner_cancel",
+                                    autofocus: true,
+                                    a11y_label: "Cancel",
+                                    w: 90px,
+                                    h: 32px,
+                                ) as part close
                             }
                         }
                     }
-                    button @part(close) {
-                        key: "outer_close"
-                        value: "Close Outer"
-                        width: 100px
-                        height: 32px
-                    }
+                    button(key: "outer_close", a11y_label: "Close Outer", w: 100px, h: 32px) as part close
                 }
             }
         }
@@ -294,47 +247,30 @@ template Main {
 #[test]
 fn modal_dialog_opener_deleted_while_open_recovers_focus_cleanly() {
     let source = r#"@fret(1)
+
 extern show_opener: Bool
+
 extern dialog_open: Bool
+
 action close_ephemeral()
-template Main {
-    col {
-        width: 420px
-        height: 260px
-        gap: 8px
-        padding: 12px
-        button {
-            key: "fallback_btn"
-            value: "Fallback"
-            width: 100px
-            height: 32px
-        }
-        dialog {
-            key: "dlg"
-            open: dialog_open
+
+export component Main() {
+    col(w: 420px, h: 260px, gap: 8px, pad: 12px) {
+        button(key: "fallback_btn", a11y_label: "Fallback", w: 100px, h: 32px)
+        dialog(key: "dlg", open: dialog_open) {
             if (show_opener) {
-                button @part(trigger) {
-                    key: "ephemeral_trigger"
-                    value: "Open Ephemeral"
-                    width: 130px
-                    height: 32px
-                }
+                button(key: "ephemeral_trigger", a11y_label: "Open Ephemeral", w: 130px, h: 32px) as part trigger
             }
-            box @part(content) {
-                key: "dlg_panel"
-                role: "dialog"
-                aria-label: "Ephemeral Modal"
+            frame(
+                key: "dlg_panel",
+                role: .dialog,
+                a11y_label: "Ephemeral Modal",
+                w: 240px,
+                h: 120px,
+                pad: 12px,
+            ) as part content {
                 on dismiss => emit close_ephemeral()
-                width: 240px
-                height: 120px
-                padding: 12px
-                button @part(close) {
-                    key: "dlg_close"
-                    autofocus: true
-                    value: "Close"
-                    width: 88px
-                    height: 32px
-                }
+                button(key: "dlg_close", autofocus: true, a11y_label: "Close", w: 88px, h: 32px) as part close
             }
         }
     }
@@ -404,50 +340,24 @@ template Main {
 #[test]
 fn modal_dialog_inside_display_contents_preserves_initial_focus_and_tab_trap() {
     let source = r#"@fret(1)
-template Main {
-    col {
-        width: 440px
-        height: 280px
-        gap: 8px
-        padding: 12px
-        button {
-            key: "outside_btn"
-            value: "Outside"
-            width: 100px
-            height: 32px
-        }
-        dialog {
-            key: "dlg"
-            button @part(trigger) {
-                key: "trigger"
-                value: "Open"
-                width: 100px
-                height: 32px
-            }
-            box @part(content) {
-                key: "panel"
-                role: "dialog"
-                aria-label: "Display Contents Dialog"
-                width: 260px
-                height: 150px
-                padding: 12px
-                col {
-                    gap: 8px
-                    box {
-                        display: "contents"
-                        button {
-                            key: "first_in_contents"
-                            autofocus: true
-                            value: "First"
-                            width: 100px
-                            height: 32px
-                        }
-                        button @part(close) {
-                            key: "second_in_contents"
-                            value: "Second"
-                            width: 100px
-                            height: 32px
-                        }
+
+export component Main() {
+    col(w: 440px, h: 280px, gap: 8px, pad: 12px) {
+        button(key: "outside_btn", a11y_label: "Outside", w: 100px, h: 32px)
+        dialog(key: "dlg") {
+            button(key: "trigger", a11y_label: "Open", w: 100px, h: 32px) as part trigger
+            frame(
+                key: "panel",
+                role: .dialog,
+                a11y_label: "Display Contents Dialog",
+                w: 260px,
+                h: 150px,
+                pad: 12px,
+            ) as part content {
+                col(gap: 8px) {
+                    row(display: .contents) {
+                        button(key: "first_in_contents", autofocus: true, a11y_label: "First", w: 100px, h: 32px)
+                        button(key: "second_in_contents", a11y_label: "Second", w: 100px, h: 32px) as part close
                     }
                 }
             }
@@ -515,37 +425,25 @@ template Main {
 #[test]
 fn controlled_dialog_vetoed_close_preserves_open_state_focus_and_trigger_aria() {
     let source = r#"@fret(1)
+
 extern locked_open: Bool
+
 action close_attempt(Bool)
-template Main {
-    col {
-        width: 440px
-        height: 280px
-        padding: 12px
-        dialog {
-            key: "ctrl_dlg"
-            open: locked_open
+
+export component Main() {
+    col(w: 440px, h: 280px, pad: 12px) {
+        dialog(key: "ctrl_dlg", open: locked_open) {
             on open_change(next) => emit close_attempt(next)
-            button @part(trigger) {
-                key: "ctrl_trigger"
-                value: "Open Controlled"
-                width: 140px
-                height: 32px
-            }
-            box @part(content) {
-                key: "ctrl_panel"
-                role: "dialog"
-                aria-label: "Controlled Modal"
-                width: 240px
-                height: 120px
-                padding: 12px
-                button @part(close) {
-                    key: "ctrl_close"
-                    autofocus: true
-                    value: "Close"
-                    width: 90px
-                    height: 32px
-                }
+            button(key: "ctrl_trigger", a11y_label: "Open Controlled", w: 140px, h: 32px) as part trigger
+            frame(
+                key: "ctrl_panel",
+                role: .dialog,
+                a11y_label: "Controlled Modal",
+                w: 240px,
+                h: 120px,
+                pad: 12px,
+            ) as part content {
+                button(key: "ctrl_close", autofocus: true, a11y_label: "Close", w: 90px, h: 32px) as part close
             }
         }
     }
@@ -614,59 +512,30 @@ template Main {
 #[test]
 fn multi_decorator_popover_excludes_tooltip_and_suppresses_restored_and_window_refocus() {
     let source = r#"@fret(1)
-template Main {
-    col {
-        width: 480px
-        height: 300px
-        padding: 20px
-        gap: 24px
-        button &shared_btn {
-            key: "shared_btn"
-            value: "Inspect"
-            width: 120px
-            height: 36px
-        }
-        tooltip @attach-to(&shared_btn) {
-            key: "shared_tip"
-            delay: 40ms
-            box @part(content) {
-                key: "tip_panel"
-                width: 140px
-                height: 32px
+
+export component Main() {
+    col(w: 480px, h: 300px, pad: 20px, gap: 24px) {
+        button &shared_btn(key: "shared_btn", a11y_label: "Inspect", w: 120px, h: 36px)
+        tooltip(key: "shared_tip", delay: 40ms) @attach_to(&shared_btn) {
+            frame(key: "tip_panel", w: 140px, h: 32px) as part content {
                 text("Inspect details")
             }
         }
-        popover @attach-to(&shared_btn) {
-            key: "shared_pop"
-            box @part(content) {
-                key: "pop_panel"
-                role: "dialog"
-                aria-label: "Inspector Popover"
-                width: 180px
-                height: 80px
-                padding: 8px
-                button @part(close) {
-                    key: "pop_close"
-                    autofocus: true
-                    value: "Done"
-                    width: 80px
-                    height: 30px
-                }
+        popover(key: "shared_pop") @attach_to(&shared_btn) {
+            frame(
+                key: "pop_panel",
+                role: .dialog,
+                a11y_label: "Inspector Popover",
+                w: 180px,
+                h: 80px,
+                pad: 8px,
+            ) as part content {
+                button(key: "pop_close", autofocus: true, a11y_label: "Done", w: 80px, h: 30px) as part close
             }
         }
-        button &card_btn {
-            key: "card_btn"
-            value: "Author"
-            width: 120px
-            height: 36px
-        }
-        hover_card @attach-to(&card_btn) {
-            key: "author_card"
-            delay: 40ms
-            box @part(content) {
-                key: "card_panel"
-                width: 160px
-                height: 50px
+        button &card_btn(key: "card_btn", a11y_label: "Author", w: 120px, h: 36px)
+        hover_card(key: "author_card", delay: 40ms) @attach_to(&card_btn) {
+            frame(key: "card_panel", w: 160px, h: 50px) as part content {
                 text("Author bio")
             }
         }
@@ -761,67 +630,37 @@ template Main {
 #[test]
 fn submenu_safe_corridor_protects_diagonal_move_and_rtl_flips_submenu_arrows() {
     let source = r#"@fret(1)
-template Main {
-    box {
-        width: 520px
-        height: 300px
-        padding: 16px
-        menu {
-            key: "root_menu"
-            button @part(trigger) {
-                key: "menu_trigger"
-                value: "File"
-                width: 80px
-                height: 32px
-            }
-            col @part(content) {
-                key: "menu_panel"
-                width: 150px
-                padding: 4px
-                menu @part(entry) {
-                    key: "export_sub"
-                    box @part(trigger) {
-                        key: "sub_trigger"
-                        aria-label: "Export"
-                        width: 100%
-                        height: 32px
+
+export component Main() {
+    frame(w: 520px, h: 300px, pad: 16px) {
+        menu(key: "root_menu") {
+            button(key: "menu_trigger", a11y_label: "File", w: 80px, h: 32px) as part trigger
+            col(key: "menu_panel", w: 150px, pad: 4px) as part content {
+                menu(key: "export_sub") as part entry {
+                    frame(key: "sub_trigger", a11y_label: "Export", w: 100%, h: 32px) as part trigger {
                         text("Export")
                     }
-                    col @part(content) {
-                        key: "sub_panel"
-                        width: 140px
-                        padding: 4px
-                        menu_item @part(entry) {
-                            key: "sub_png"
-                            aria-label: "PNG"
-                            height: 30px
+                    col(key: "sub_panel", w: 140px, pad: 4px) as part content {
+                        menu_item(key: "sub_png", a11y_label: "PNG", h: 30px) as part entry {
                             text("PNG")
                         }
-                        menu_item @part(entry) {
-                            key: "sub_svg"
-                            aria-label: "SVG"
-                            height: 30px
+                        menu_item(key: "sub_svg", a11y_label: "SVG", h: 30px) as part entry {
                             text("SVG")
                         }
                     }
                 }
-                menu_item @part(entry) {
-                    key: "sibling_item"
-                    aria-label: "Print"
-                    height: 32px
+                menu_item(key: "sibling_item", a11y_label: "Print", h: 32px) as part entry {
                     text("Print")
                 }
-                menu_item_checkbox @part(entry) {
-                    key: "disabled_check"
-                    aria-label: "Locked Option"
-                    disabled: true
-                    height: 32px
+                menu_item_checkbox(
+                    key: "disabled_check",
+                    a11y_label: "Locked Option",
+                    disabled: true,
+                    h: 32px,
+                ) as part entry {
                     text("Locked Option")
                 }
-                menu_item_checkbox @part(entry) {
-                    key: "enabled_check"
-                    aria-label: "Auto Save"
-                    height: 32px
+                menu_item_checkbox(key: "enabled_check", a11y_label: "Auto Save", h: 32px) as part entry {
                     text("Auto Save")
                 }
             }
@@ -968,42 +807,16 @@ template Main {
 #[test]
 fn non_modal_popover_click_outside_dismisses_and_restores_focus() {
     let source = r#"@fret(1)
-template Main {
-    col {
-        width: 440px
-        height: 280px
-        padding: 16px
-        gap: 16px
-        popover {
-            key: "pop"
-            button @part(trigger) {
-                key: "pop_trigger"
-                value: "Options"
-                width: 100px
-                height: 32px
-            }
-            box @part(content) {
-                key: "pop_panel"
-                role: "dialog"
-                aria-label: "Options Popover"
-                width: 180px
-                height: 80px
-                padding: 8px
-                button {
-                    key: "pop_action"
-                    autofocus: true
-                    value: "Apply"
-                    width: 80px
-                    height: 30px
-                }
+
+export component Main() {
+    col(w: 440px, h: 280px, pad: 16px, gap: 16px) {
+        popover(key: "pop") {
+            button(key: "pop_trigger", a11y_label: "Options", w: 100px, h: 32px) as part trigger
+            frame(key: "pop_panel", role: .dialog, a11y_label: "Options Popover", w: 180px, h: 80px, pad: 8px) as part content {
+                button(key: "pop_action", autofocus: true, a11y_label: "Apply", w: 80px, h: 30px)
             }
         }
-        button {
-            key: "outside_target"
-            value: "Outside"
-            width: 100px
-            height: 32px
-        }
+        button(key: "outside_target", a11y_label: "Outside", w: 100px, h: 32px)
     }
 }
 "#;

@@ -1169,6 +1169,7 @@ impl BaseRuntime {
         self.sync_tree_view_focus(tree);
         self.sync_accessibility_tab_focus(tree);
         self.sync_tooltip_truncation(tree, text);
+        self.floating.refresh(tree);
         self.sync_overlay_anchors(tree, None);
     }
 

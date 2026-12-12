@@ -1,0 +1,155 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { ActivationReason, activation_ink, slot_activation } from "./slot_activation.fret"
+
+import { HudActionSkin, HudProgress } from "./primitives.fret"
+
+export enum InventoryRarity { Common, Rare, Epic, Legendary }
+
+fn rarity_ink(rarity: InventoryRarity) -> Color {
+    match rarity {
+        .Common => $GameTokens.rarity.common,
+        .Rare => $GameTokens.rarity.rare,
+        .Epic => $GameTokens.rarity.epic,
+        .Legendary => $GameTokens.rarity.legendary,
+    }
+}
+
+skin InventorySlotSkin(rarity: InventoryRarity = .Common, selected: Bool = false) {
+    ...HudActionSkin
+    h: clamp(56dp * $GameViewportTokens.scale, .fit, .unbounded)
+    pad: $GameTokens.space_sm * $GameViewportTokens.scale
+    gap: $GameTokens.space_xs * $GameViewportTokens.scale
+    bg: $GameTokens.panel
+    border_color: rarity_ink(rarity)
+    radius: $GameTokens.radius
+    when selected {
+        bg: $GameTokens.local_row
+        border_color: $GameTokens.accent
+    }
+}
+
+export struct InventorySlot {
+    id: RowKey
+    label: String
+    quantity: Int = 0
+    rarity: InventoryRarity = .Common
+    disabled: Bool = false
+}
+
+export component InventorySlotCard(
+    id: RowKey = 0u64,
+    label: String = "Empty",
+    quantity: Int = 0,
+    rarity: InventoryRarity = .Common,
+    show_rarity: Bool = false,
+    details: String = "",
+    cooldown: Number = 0.0,
+    selected: Bool = false,
+    disabled: Bool = false,
+    insufficient_resource: Bool = false,
+    allow_cooldown_queue: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    let fraction = clamp(0.0, cooldown, 1.0)
+    let activation = slot_activation(
+        disabled,
+        insufficient_resource,
+        fraction,
+        allow_cooldown_queue,
+        "Cooldown",
+    )
+    let ink = rarity_ink(rarity)
+    let rarity_name = match rarity {
+        .Legendary => "★ Legendary",
+        .Epic => "◆ Epic",
+        .Rare => "▲ Rare",
+        .Common => "● Common",
+    }
+    let name = show_rarity ? f"{label}, {rarity_name}" : label
+    col &trigger(
+        skin: InventorySlotSkin(rarity: rarity, selected: selected),
+        w: clamp(56dp * $GameViewportTokens.scale, .fit, 240dp * $GameViewportTokens.scale),
+        align_y: .space_between,
+        selected: selected,
+        disabled: !activation.enabled,
+        a11y_label: activation.label == "" ? name : f"{name}, {activation.label}",
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        on press => emit self::activate()
+        text(label, truncate: true, font_weight: 600, selectable: false)
+        if show_rarity {
+            text(rarity_name, color: ink, font_weight: 700, selectable: false)
+                as export part rarity_badge: Skin<Paint, Typography>
+        }
+        if selected && details != "" {
+            text(details, overflow_wrap: .anywhere, color: $GameTokens.muted, selectable: false)
+                as export part details: Skin<Paint, Typography>
+        }
+        if quantity > 1 {
+            text(
+                f"×{quantity}",
+                font_numeric: .tabular,
+                color: $GameTokens.muted,
+                selectable: false,
+            )
+        }
+        if activation.badge != "" {
+            text(
+                activation.badge,
+                color: activation_ink(activation.reason),
+                font_numeric: .tabular,
+                truncate: true,
+                selectable: false,
+            ) as export part status: Skin<Paint, Typography>
+        }
+        if activation.reason == ActivationReason::Cooldown {
+            HudProgress(
+                label: "Cooldown",
+                progress: fraction,
+                ink: $GameTokens.signal.warning,
+                h: 3dp,
+            ) as export part cooldown = track: Skin<Paint>
+        }
+    }
+}
+
+export component InventoryGrid(
+    slots: List<InventorySlot> = [],
+    label: String = "Inventory",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event activate(RowKey)
+
+    let card_width = 56dp * $GameViewportTokens.scale
+    let gap = $GameTokens.space_sm * $GameViewportTokens.scale
+    flow &inventory(
+        dir: .row,
+        wrap: true,
+        w: clamp(0dp, 100%, 6 * card_width + 5 * gap),
+        gap: gap,
+        role: .grid,
+        a11y_label: label,
+        hit: .passthrough,
+        ...root,
+    ) as export part root: Skin<Paint> {
+        for item in slots key item.id {
+            InventorySlotCard(
+                id: item.id,
+                label: item.label,
+                quantity: item.quantity,
+                rarity: item.rarity,
+                selected: false,
+                disabled: item.disabled,
+                w: clamp(0dp, 100%, card_width),
+            ) {
+                on activate => emit self::activate(item.id)
+            }
+        }
+    }
+}

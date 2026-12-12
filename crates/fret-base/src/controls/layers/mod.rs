@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeReason, ChangeSource, EventKind, InputEvent, NodeId, OccupantId, PointerButton,
-    PointerId, PseudoState as P, SeatId, SeatStamp, UiTree,
+    PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{Interaction, LayerKind, Placement, PlacementAlign, PlacementSide, SpringState},
     semantics::{SemanticsFlags as Flags, SemanticsRole as Role},
 };
@@ -27,7 +27,7 @@ use crate::{
     DismissReason, EditOrigin, PartCardinality as Count, PartId, PortKind,
     controls::{Behavior, drag_number::scalar},
     pending_intent::PendingIntentSlot,
-    registry::{CONTENT, HANDLE, TRIGGER, project, schema_parts, value_ports},
+    registry::{CONTENT, HANDLE, TRIGGER, action_port, project, schema_parts, value_ports},
 };
 
 pub(super) use dismissal::{
@@ -35,7 +35,7 @@ pub(super) use dismissal::{
 };
 use dismissal::{LayerDismiss, LayerWrite, PendingClosePayload, top_modal};
 use hover::{Hover, PATIENT_CLICK, Truncation, WARM_GRACE, hover_focus, opposite};
-use presentation::{LayerOpening, layer_live};
+use presentation::layer_live;
 pub(super) use swipe::{Swipe, SwipeDirection, cancel_swipe, route_swipe};
 
 const SAFE_ACTION: PartId = PartId("safe_action");
@@ -48,7 +48,12 @@ const OPEN: ControlPortSpec = ControlPortSpec {
     default_prop: Some("default-open"),
     request_action: Some("open_change"),
 };
-const OPEN_PORTS: &[ControlPortSpec] = &value_ports(OPEN);
+const OPEN_VALUE_PORTS: [ControlPortSpec; 2] = value_ports(OPEN);
+const OPEN_PORTS: &[ControlPortSpec] = &[
+    OPEN_VALUE_PORTS[0],
+    OPEN_VALUE_PORTS[1],
+    action_port("dismiss"),
+];
 const ATTRS: &[&str] = &[
     "data-state",
     "data-presented",
@@ -88,6 +93,7 @@ const PROPERTIES: &[PropSpec] = &[
     PropSpec::new("delegate-dismiss", PropType::Bool),
     PropSpec::new("trigger-wrapper", PropType::Bool),
     PropSpec::new("scrim-blur", PropType::Scalar),
+    PropSpec::new("scrim-color", PropType::Color),
     PropSpec::new("modal", PropType::Bool),
     PropSpec::new("auto-focus", PropType::Bool),
 ];
@@ -101,6 +107,11 @@ const ANCHORED_PARTS: [ControlPartSpec; 3] = [
     ControlPartSpec::new(TRIGGER.0, Count::One).with_role(PartRole::Decorator),
     MODAL_PARTS[1],
     MODAL_PARTS[2],
+];
+const TOOLTIP_PARTS: [ControlPartSpec; 3] = [
+    ANCHORED_PARTS[0],
+    ControlPartSpec::new(CONTENT.0, Count::ZeroOrOne),
+    ANCHORED_PARTS[2],
 ];
 const POPOVER_PARTS: [ControlPartSpec; 3] = [
     ANCHORED_PARTS[0].with_routes(&["context"]),
@@ -155,9 +166,23 @@ const fn overlay_spec(
         keyed_parts: &[],
         visual_outputs: ATTRS,
         parked_input_keepalive: false,
-        metadata: crate::spec::TagMetadata::EMPTY,
+        metadata: OVERLAY_METADATA,
     }
 }
+
+const OVERLAY_METADATA: crate::spec::TagMetadata = crate::spec::TagMetadata {
+    coercions: &[PropertyCoercionSpec::new(
+        "delay",
+        "delay-ms",
+        PropertyCoercion::DurationToMs,
+    )],
+    scalar_coercions: &[PropertyCoercionSpec::new(
+        "scrim-blur",
+        "scrim-blur",
+        PropertyCoercion::LengthPxToF64,
+    )],
+    ..crate::spec::TagMetadata::EMPTY
+};
 
 const ROOT: crate::ProjectionSpec = project(None, Role::Box, P::OPEN.union(P::INVALID), ATTRS);
 const BUTTON: crate::ProjectionSpec = project(Some(TRIGGER), Role::Button, P::OPEN, ATTRS);
@@ -222,7 +247,7 @@ pub(crate) const DRAWER: ControlSpec = ControlSpec {
     ..SHEET
 };
 pub(crate) const POPOVER: ControlSpec = ControlSpec {
-    metadata: crate::spec::TagMetadata::RESETTABLE,
+    metadata: HOVER_METADATA,
     ..overlay_spec(
         "popover",
         ControlKind::Popover,
@@ -232,20 +257,16 @@ pub(crate) const POPOVER: ControlSpec = ControlSpec {
     )
 };
 const HOVER_METADATA: crate::spec::TagMetadata = crate::spec::TagMetadata {
-    coercions: &[PropertyCoercionSpec::new(
-        "delay",
-        "delay-ms",
-        PropertyCoercion::DurationToMs,
-    )],
-    ..crate::spec::TagMetadata::RESETTABLE
+    reset: crate::spec::TagMetadata::RESETTABLE.reset,
+    ..OVERLAY_METADATA
 };
 pub(crate) const TOOLTIP: ControlSpec = ControlSpec {
     metadata: HOVER_METADATA,
     ..overlay_spec(
         "tooltip",
         ControlKind::Tooltip,
-        &ANCHORED_PARTS,
-        &schema_parts(ANCHORED_PARTS),
+        &TOOLTIP_PARTS,
+        &schema_parts(TOOLTIP_PARTS),
         &[
             ROOT,
             DISMISS,
@@ -275,10 +296,10 @@ pub(crate) struct Layers {
     trigger: Option<OccupantId>,
     spring_target: Option<NodeId>,
     retired: bool,
-    opening: Option<LayerOpening>,
-    opening_seat: Option<SeatStamp>,
+    opening_seat: Option<fret_core::behaviors::PresentationSeat>,
     has_exit: bool,
     pending_close: PendingIntentSlot<PendingClosePayload>,
+    close_readback: Option<crate::overlay::PendingDismiss>,
     exit_handlers: SmallVec<[(NodeId, u64); 2]>,
     guarded_revision: Option<u64>,
     anchor_hidden: bool,
@@ -302,8 +323,6 @@ pub(crate) struct Layers {
     close_delay: Duration,
     modal: bool,
     auto_focus: bool,
-    autofocus_handled: bool,
-    autofocus_nodes: SmallVec<[OccupantId; 4]>,
     warm_group: SmolStr,
     hover: Hover,
     swipe_threshold: f32,
@@ -325,10 +344,10 @@ impl Layers {
             trigger: None,
             spring_target: None,
             retired: false,
-            opening: None,
             opening_seat: None,
             has_exit: false,
             pending_close: PendingIntentSlot::default(),
+            close_readback: None,
             exit_handlers: SmallVec::new(),
             guarded_revision: None,
             anchor_hidden: false,
@@ -352,8 +371,6 @@ impl Layers {
             close_delay: Duration::ZERO,
             modal: true,
             auto_focus: true,
-            autofocus_handled: false,
-            autofocus_nodes: SmallVec::new(),
             warm_group: SmolStr::default(),
             hover: Hover::default(),
             swipe_threshold: 48.0,
@@ -386,7 +403,7 @@ impl Layers {
             _ => PlacementAlign::Start,
         };
         let positive = |name, default| {
-            scalar(&prop(name))
+            crate::controls::drag_number::length_px_or_scalar(&prop(name))
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .unwrap_or(default)
@@ -454,7 +471,7 @@ impl BaseRuntime {
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
-        let surface = layers.surface(tree, control.root);
+        let surface = self.floating.surface(tree, control.root, layers.content);
         if let Some(spring) = &mut layers.recovery {
             spring.advance(elapsed.as_secs_f32(), 0.32, 1.0);
             if tree.reduced_motion() || spring.pos.abs() < 0.1 && spring.vel.abs() < 0.5 {

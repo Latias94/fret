@@ -1,19 +1,26 @@
 # Fret companion kits
 
-This workspace contains opt-in extensions for Fret 0.2.0. The root workspace contains 12 crates.
+This workspace contains opt-in companion kits for Fret. The root workspace contains 15 crates.
 Table and grid are hostless and expose their data and layout results to `.fret` skins or
 caller-owned views. [Root workspace manifest](../Cargo.toml)
 
 | Crate | Purpose |
 | --- | --- |
-| `fret-table` | Filter, sort, group, and expand records, then virtualize and pin rows and columns. |
-| `fret-grid` | Virtualize responsive lanes or a dual-axis matrix with sticky categories and typed item transfers. |
-| `fret-test` | Pump a deterministic clock, drive real Fret input, inspect semantics and actions, and capture sRGB PNG fixtures. |
+| `fret-bindgen` | Generate host path and action handles from `.fret` modules and manifests. |
+| `fret-cli` | Check, format, build, preview, stress-test, and patch `@fret(1)` projects, convert tokens, and validate Fluent catalogs. |
+| `fret-datetime` | Civil calendar and date-range models backed by `jiff` (outside `crates/`). |
 | `fret-derive` | Derive inspector schemas and typed field get/set bridges from Rust structs. |
-| `fret-bindgen` | Generate host path and action handles from the `.fret` manifest. |
-| `fret-cli` | Check `.fret` projects, generate handles, convert tokens, and validate Fluent catalogs. |
+| `fret-dockspace` | Multi-pane docking layout and tab-group persistence for studio workbenches. |
 | `fret-fluent` | Resolve localizer bindings against Fluent messages and attributes. |
-| `fret-ui-assets` | Embed the official App, Studio, and icon registries. |
+| `fret-game` | Game-oriented HUD, inventory, cooldown, and optional node-graph helpers. |
+| `fret-graph` | Retained node-graph canvas, wiring, and minimap interactions. |
+| `fret-grid` | Virtualize responsive lanes or a dual-axis matrix with sticky categories and typed item transfers. |
+| `fret-lsp` | Language Server Protocol daemon with diagnostics, hover, completion, and catalog reload. |
+| `fret-table` | Filter, sort, group, and expand records, then virtualize and pin rows and columns. |
+| `fret-test` | Pump a deterministic clock, drive real Fret input, inspect semantics and actions, and capture sRGB PNG fixtures. |
+| `fret-timeline` | Keyframe tracks, scrubber, and range selection for timeline editors. |
+| `fret-tooling` | Shared diagnostics, formatting, preview oracles, project catalogs, and AI patch planning. |
+| `fret-ui-assets` | Embed the official `@fret_ui/*` App, Studio, Game, HUD recipe, icon, and story registries. |
 
 ## Virtualization
 

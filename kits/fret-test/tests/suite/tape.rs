@@ -3,51 +3,33 @@
 use std::time::Duration;
 
 use fret_core::{InputEvent, KeyCode, KeyStroke, PointerButton, PointerId};
-use fret_data::{DataStore, UiValue, parse_blueprint, schema::EngineRegistryPins};
+use fret_data::{DataStore, PathPrivacy, UiValue, parse_blueprint};
 use fret_test::{TapeDelta, TapeError, TapeRecorder};
 
 #[test]
-fn binary_tape_replays_public_input_and_extern_deltas_and_strips_secrets() {
+fn compiled_tape_replays_public_input_and_extern_deltas_and_strips_secrets() {
     let source = r#"@fret(1)
-extern secret password: String = "user.secret"
+
+extern password: Secret<String> = "user.secret"
+
 extern title: String = "project.title"
-export template Tape {
-    col {
-        width: 120px
-        height: 64px
-        bg: #182838
-        text_input { key: "credential"; secret: true; width: 120px; height: 24px }
-        text_input { key: "public"; value <=> title; width: 120px; height: 24px }
+
+export component Tape() {
+    col(w: 120px, h: 64px, bg: #182838) {
+        text_input(key: "credential", value <=> password, secret: true, w: 120px, h: 24px)
+        text_input(key: "public", value <=> title, w: 120px, h: 24px)
     }
 }
 "#;
     let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
-    let digest = "0".repeat(64);
-    let manifest = module
-        .engine_schema_manifest(
-            1,
-            EngineRegistryPins {
-                intrinsics: digest.clone(),
-                codecs: digest.clone(),
-                directives: digest.clone(),
-                capabilities: digest.clone(),
-                reflection: digest,
-            },
-        )
-        .unwrap();
-    let asset = module
-        .compiled_ir()
-        .unwrap()
-        .0
-        .to_fretb(&manifest, &[])
-        .unwrap();
+    assert!(module.fretb_bytes().is_some());
     let mut store = DataStore::new();
     let password = store.path("user.secret");
     let title = store.path("project.title");
+    assert!(store.set_privacy(password, PathPrivacy::Secret));
     assert!(store.set(password, UiValue::Str("sensitive-seed".into())));
     assert!(store.set(title, UiValue::Str("public-seed".into())));
-    let mut recorder =
-        TapeRecorder::new(asset, &manifest, &[], "Tape", (120.0, 64.0), store).unwrap();
+    let mut recorder = TapeRecorder::new(module, "Tape", (120.0, 64.0), store).unwrap();
     let store = &recorder.tester().store;
     let password = store.find_path("user.secret").unwrap();
     assert!(store.is_diagnostic_redacted(password));
@@ -146,7 +128,7 @@ export template Tape {
         |entry| matches!(&entry.delta, TapeDelta::Extern { path, .. } if path == "project.title")
             && entry.at == Duration::from_millis(11)
     ));
-    let replay = tape.replay(&manifest, &[]).unwrap();
+    let replay = tape.replay().unwrap();
     assert_eq!(replay.frames, 3);
     assert_eq!(replay.final_image, Some(expected));
 }

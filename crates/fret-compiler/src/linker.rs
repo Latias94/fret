@@ -107,6 +107,17 @@ impl LinkedProgram {
         self.lookup(module, name, Some(self.modules.get(module)?.package), true)
     }
 
+    /// Returns the namespace alias bound in `from` that directly imports `target`, if any.
+    pub(crate) fn namespace_alias(&self, from: usize, target: usize) -> Option<&str> {
+        self.scopes
+            .get(from)?
+            .iter()
+            .find_map(|(name, binding)| match binding.value {
+                BindingValue::Namespace(module) if module == target => Some(name.as_str()),
+                _ => None,
+            })
+    }
+
     /// Returns the explicitly exposed module for `.` or a `./subpath` manifest key.
     pub(crate) fn exported_module(&self, package: usize, subpath: &str) -> Option<usize> {
         self.facades.get(package)?.get(subpath).copied()

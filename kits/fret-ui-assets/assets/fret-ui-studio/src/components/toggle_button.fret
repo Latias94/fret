@@ -1,0 +1,52 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioIconButtonSkin } from "./icon_button.fret"
+
+skin ToggleSkin {
+    ...StudioIconButtonSkin
+    when .checked {
+        bg: $StudioTokens.accent.subtle
+        border_color: $StudioTokens.accent.primary
+        when .pressed && !.disabled {
+            bg: $StudioTokens.surface.selected_secondary
+            @transition(prop: .bg, duration: 0ms, curve: .linear)
+        }
+    }
+    when .focus_visible { border_color: $StudioTokens.border.focus }
+}
+
+export component ToggleButton(
+    label: String,
+    icon: AssetRef<Icon>,
+    inout checked: Bool = false,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Toggle {
+    event activate()
+    event change(checked: Bool)
+
+    row &trigger(
+        skin: ToggleSkin,
+        align_x: .center,
+        align_y: .center,
+        ...root,
+        value <=>? checked,
+        disabled: disabled,
+        a11y_label: label,
+    ) as export part trigger: Skin<Paint> {
+        on click => emit self::activate()
+        on change(value) => emit self::change(value)
+        slot {
+            Icon(
+                glyph: icon,
+                size: 16px,
+                color: disabled ? $StudioTokens.text.disabled : checked ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
+                a11y: .decorative,
+                hit: .none,
+            ) as export part icon = root: Skin<Paint>
+        }
+    }
+}

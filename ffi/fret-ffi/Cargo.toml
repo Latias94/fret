@@ -20,14 +20,15 @@ fret-base = { path = "../../crates/fret-base" }
 fret-core = { path = "../../crates/fret-core" }
 fret-data = { path = "../../crates/fret-data", default-features = false }
 fret-loader = { path = "../../crates/fret-loader" }
-fret-render = { path = "../../crates/fret-render", features = ["raster"] }
+fret-render = { path = "../../crates/fret-render", features = ["raster-png"] }
 simdutf8 = "0.1"
-swash = { version = "0.2", default-features = false, features = ["std", "render"] }
 
 [build-dependencies]
 naga = { version = "30.0.2", features = ["wgsl-in", "hlsl-out", "spv-out", "msl-out"] }
 
 [dev-dependencies]
 allocation-counter = "0.8"
+font-test-data = "0.10"
 fret-compiler = { path = "../../crates/fret-compiler" }
 fret-data = { path = "../../crates/fret-data", features = ["source"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }

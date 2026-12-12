@@ -458,7 +458,7 @@ impl Project {
                     && embedded.list(path).next().is_none()
             },
         );
-        compile_project(&fs, package, |path| {
+        compile_project(&self.catalog.package_files(&fs, package), package, |path| {
             embedded
                 .uri(path)
                 .cloned()

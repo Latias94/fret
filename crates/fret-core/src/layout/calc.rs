@@ -441,19 +441,27 @@ impl Expression {
                     _ => return 0.0,
                 },
                 Op::Scalar(value) => value,
-                Op::Operator(Negate) => -stack.pop().expect("compiled operand"),
+                Op::Operator(Negate) => {
+                    let Some(operand) = stack.pop() else {
+                        return 0.0;
+                    };
+                    -operand
+                }
                 Op::Operator(Clamp) => {
-                    let upper = stack.pop().expect("compiled upper bound");
-                    let preferred = stack.pop().expect("compiled preferred value");
-                    let lower = stack.pop().expect("compiled lower bound");
+                    let (Some(upper), Some(preferred), Some(lower)) =
+                        (stack.pop(), stack.pop(), stack.pop())
+                    else {
+                        return 0.0;
+                    };
                     if lower > upper {
                         return 0.0;
                     }
                     preferred.clamp(lower, upper)
                 }
                 Op::Operator(operator) => {
-                    let right = stack.pop().expect("compiled right operand");
-                    let left = stack.pop().expect("compiled left operand");
+                    let (Some(right), Some(left)) = (stack.pop(), stack.pop()) else {
+                        return 0.0;
+                    };
                     match operator {
                         Add => left + right,
                         Subtract => left - right,

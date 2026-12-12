@@ -66,9 +66,16 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
 fn load_calls(input: &Path, sources: &Sources) -> CliResult<BTreeSet<Call>> {
     let (mut files, path) = sources.resolve(input)?;
     let (uris, _) = files.project_uris(&path)?;
+    let root_package = uris
+        .first()
+        .and_then(|uri| uri.package_id())
+        .map(str::to_owned);
     let mut provider = files.into_provider()?;
     let mut calls = BTreeSet::new();
     for (uri, module) in load_modules(&mut *provider, uris)? {
+        if uri.package_id() != root_package.as_deref() {
+            continue;
+        }
         for call in module
             .syntax
             .syntax()

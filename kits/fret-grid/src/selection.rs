@@ -452,13 +452,16 @@ impl Grid {
         }) == Some(self.selected().len())
     }
 
-    pub(super) fn valid_selection_value(&self, value: &UiValue) -> bool {
+    pub(super) fn valid_selection_value(&self, value: &UiValue, list_port: bool) -> bool {
         let is_key =
             |value: &UiValue| matches!(value, UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_));
-        match (self.selected().mode(), value) {
+        match (list_port, value) {
             (_, UiValue::Null) => true,
-            (SelectionMode::Single, key) => is_key(key),
-            (SelectionMode::Multiple, UiValue::List(keys)) => keys.iter().all(is_key),
+            (false, key) => is_key(key),
+            (true, UiValue::List(keys)) => {
+                (keys.len() <= 1 || self.selected().mode() == SelectionMode::Multiple)
+                    && keys.iter().all(is_key)
+            }
             _ => false,
         }
     }

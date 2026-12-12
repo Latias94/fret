@@ -26,11 +26,14 @@ pub enum MarkerEvent {
 // Bound catch-up work across all active timelines, including very short infinite animations.
 const MARKER_BUDGET: usize = 1024;
 
+#[derive(Debug, Clone, Copy)]
 pub(super) struct MarkerBudget {
     remaining: usize,
     first: Option<NodeId>,
     cue_blocked: bool,
+    encountered_backpressure: bool,
     real_dt: f32,
+    real_start: f32,
 }
 
 impl Default for MarkerBudget {
@@ -45,17 +48,42 @@ impl MarkerBudget {
             remaining: MARKER_BUDGET,
             first: None,
             cue_blocked: false,
+            encountered_backpressure: false,
             real_dt,
+            real_start: 0.0,
         }
+    }
+
+    pub(super) fn sample_interval(&mut self, real_start: f32, real_dt: f32) {
+        self.real_start = real_start;
+        self.real_dt = real_dt;
+    }
+
+    pub(super) fn record_external(&mut self, emitted: bool) {
+        if emitted {
+            self.remaining -= 1;
+        } else {
+            self.block_cues();
+        }
+    }
+
+    fn block_cues(&mut self) {
+        self.cue_blocked = true;
+        self.encountered_backpressure = true;
     }
 
     pub(super) fn saturated(&self) -> bool {
         self.remaining == 0 || self.cue_blocked
     }
 
+    pub(super) fn resume_cues(&mut self) {
+        self.cue_blocked = false;
+    }
+
     pub(super) fn rotate_after(&self) -> Option<NodeId> {
         // Move the first contender to the end after a saturated frame.
-        self.first.filter(|_| self.saturated())
+        self.first
+            .filter(|_| self.remaining == 0 || self.encountered_backpressure)
     }
 }
 
@@ -74,11 +102,16 @@ impl MarkerWindow {
         }
     }
 
-    fn subframe_offset_s(&self, crossing: f64, real_dt: f32) -> f32 {
+    fn subframe_offset_s(&self, crossing: f64, budget: &MarkerBudget) -> f32 {
         if self.delta == 0.0 {
             return 0.0;
         }
-        ((crossing - self.before) / self.delta).clamp(0.0, 1.0) as f32 * real_dt
+        let fraction = (crossing - self.before) / self.delta;
+        if fraction < 0.0 {
+            0.0
+        } else {
+            budget.real_start + fraction.min(1.0) as f32 * budget.real_dt
+        }
     }
 }
 
@@ -136,6 +169,20 @@ impl MarkerCursor {
 }
 
 impl Animation {
+    pub(super) fn has_remaining_exit_markers(&self, cursor: &MarkerCursor) -> bool {
+        if cursor.pending() {
+            return true;
+        }
+        let last = self.iteration_count() - 1.0;
+        let backwards = self.direction.reversed(last);
+        let marker = if backwards {
+            self.markers.first()
+        } else {
+            self.markers.last()
+        };
+        marker.is_some_and(|marker| marker_time(last, backwards, marker) > cursor.through)
+    }
+
     pub(super) fn valid_markers(&self) -> bool {
         self.markers.iter().all(|m| (0.0..=1.0).contains(&m.offset))
             && self
@@ -266,7 +313,7 @@ impl Animation {
                             origin,
                             point,
                             cue,
-                            window.subframe_offset_s(crossing, budget.real_dt),
+                            window.subframe_offset_s(crossing, budget),
                         )
                     }
                     MarkerEvent::Emit(action) => {
@@ -275,7 +322,7 @@ impl Animation {
                     }
                 };
                 if !queued {
-                    budget.cue_blocked = true;
+                    budget.block_cues();
                     return first + index;
                 }
                 budget.remaining -= 1;

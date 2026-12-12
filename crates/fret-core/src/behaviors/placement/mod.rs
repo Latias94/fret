@@ -12,12 +12,16 @@ use crate::{
     tree::LayerProjection,
 };
 use geometry::ReferenceClipping;
+use pipeline::Projection;
 
 pub use geometry::{
     FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacementOutcome, PlacementStatus,
     PlacementVisibility,
 };
-pub use pipeline::{FallbackStrategy, PlacementConfigError, PlacementPipeline, PlacementStep};
+pub use pipeline::{
+    BehindPolicy, FallbackStrategy, OffscreenPolicy, PlacementConfigError, PlacementPipeline,
+    PlacementStep,
+};
 
 /// Reference geometry used to place an independently presented layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -424,8 +428,27 @@ impl UiTree {
             input.collision_to_surface = panel_projection;
         }
         let mut clipping = ReferenceClipping::default();
+        let mut hidden = false;
         let reference = if let PlacementTarget::Anchor(anchor) = target {
-            self.floating_anchor_geometry(&mut input, anchor, &mut clipping)
+            if !self.anchor_presents_on(surface, anchor) || !self.is_available(anchor) {
+                None
+            } else {
+                let policy = entry
+                    .floating
+                    .map_or(Projection::empty(), |spec| spec.pipeline.projection);
+                match self.project_anchor(anchor, surface_view, policy) {
+                    AnchorProjection::Natural => {
+                        self.floating_anchor_geometry(&mut input, anchor, &mut clipping)
+                    }
+                    AnchorProjection::Clamped(point) => {
+                        self.clamped_anchor_geometry(&mut input, anchor, point, &mut clipping)
+                    }
+                    AnchorProjection::Hidden => {
+                        hidden = true;
+                        None
+                    }
+                }
+            }
         } else if let Some(hit) = domain {
             hit.panel_rect().and_then(|rect| {
                 let bounds = if overlay {
@@ -477,6 +500,7 @@ impl UiTree {
             allow_fit,
             projectable,
             clipping,
+            hidden,
             panel_rtl: panel.is_some_and(|panel| self.resolved_layout_direction(panel).is_rtl()),
         })
     }
@@ -492,9 +516,6 @@ impl UiTree {
         anchor: NodeId,
         clipping: &mut ReferenceClipping,
     ) -> Option<(Rect, bool)> {
-        if !self.anchor_presents_on(input.surface, anchor) || !self.is_available(anchor) {
-            return None;
-        }
         let rtl = self.resolved_layout_direction(anchor).is_rtl();
         if let Some(panel) = input.collision_to_surface {
             let bounds = self.local_bounds(anchor)?;
@@ -525,6 +546,69 @@ impl UiTree {
         Some((bounds, rtl))
     }
 
+    fn clamped_anchor_geometry(
+        &self,
+        input: &mut GeometryInput,
+        anchor: NodeId,
+        point: [f32; 2],
+        clipping: &mut ReferenceClipping,
+    ) -> Option<(Rect, bool)> {
+        let [x, y] = match input.collision_to_surface {
+            Some(panel) => panel.unproject(point)?,
+            None => point,
+        };
+        let bounds = Rect::new(x, y, 0.0, 0.0);
+        input.reference_clip =
+            self.clip_in_plane(anchor, input.viewport, input.collision_to_surface);
+        input.visible_reference = input
+            .reference_clip
+            .and_then(|clip| geometry::overlap(bounds, clip));
+        clipping.empty = input.reference_clip.is_none();
+        clipping.hidden = input.visible_reference.is_none();
+        Some((bounds, self.resolved_layout_direction(anchor).is_rtl()))
+    }
+
+    fn project_anchor(
+        &self,
+        anchor: NodeId,
+        viewport: Rect,
+        policy: Projection,
+    ) -> AnchorProjection {
+        use AnchorProjection::{Clamped, Hidden, Natural};
+        if policy.is_empty() || viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return Natural;
+        }
+        let Some((local, transform)) = self.local_bounds(anchor).zip(self.world_homography(anchor))
+        else {
+            return Natural;
+        };
+        let local = Rect::new(0.0, 0.0, local.width, local.height);
+        let [cx, cy] = rect_center(viewport);
+        let ellipse = policy.contains(Projection::CLAMP_ELLIPSE);
+        if let Some(bounds) = transform.bounds(local) {
+            if policy.contains(Projection::HIDE_OFFSCREEN)
+                && geometry::overlap(bounds, viewport).is_none()
+            {
+                return Hidden;
+            }
+            if !policy.intersects(Projection::CLAMP_RECT | Projection::CLAMP_ELLIPSE) {
+                return Natural;
+            }
+            let [x, y] = rect_center(bounds);
+            return clamp_anchor(viewport, [x - cx, y - cy], ellipse, false)
+                .map_or(Natural, Clamped);
+        }
+        if policy.contains(Projection::HIDE_BEHIND) {
+            return Hidden;
+        }
+        // Work in homogeneous space to keep the screen-side ray behind the camera.
+        let [[xx, xy, xw], [yx, yy, yw], [tx, ty, tw]] = transform.0.map(|v| v.map(f64::from));
+        let [x, y] = rect_center(local);
+        let w = xw * x + yw * y + tw;
+        let ray = [xx * x + yx * y + tx - cx * w, xy * x + yy * y + ty - cy * w];
+        clamp_anchor(viewport, ray, ellipse, true).map_or(Natural, Clamped)
+    }
+
     pub(crate) fn settle_layer_geometry(
         &mut self,
         root: NodeId,
@@ -539,7 +623,12 @@ impl UiTree {
         if let Some(placed) = placed {
             return self.publish_overlay_placement(root, placed, placed.projection(bounds));
         }
-        self.clear_overlay_placement(root, PlacementStatus::Unprojectable)
+        let status = if geometry.is_some_and(|geometry| geometry.hidden) {
+            PlacementStatus::Hidden
+        } else {
+            PlacementStatus::Unprojectable
+        };
+        self.clear_overlay_placement(root, status)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -622,7 +711,9 @@ impl UiTree {
             self.set_state_attr(root, AttrChannel::PLACEMENT, "data-side", None);
             self.set_state_attr(root, AttrChannel::PLACEMENT, "data-align", None);
             self.mark_dirty(root, DirtyFlags::PAINT | DirtyFlags::HIT | DirtyFlags::A11Y);
-            if !modal && status == PlacementStatus::Unprojectable {
+            if status == PlacementStatus::Hidden
+                || !modal && status == PlacementStatus::Unprojectable
+            {
                 if self.layer_presentation_is_live(root) {
                     self.revoke_layer_dismissal(root, crate::tree::next_identity());
                 }
@@ -651,6 +742,40 @@ impl UiTree {
         self.layers.is_positioned(root)
             && self.placement_status(root) == Some(PlacementStatus::Pending)
     }
+}
+
+enum AnchorProjection {
+    Natural,
+    Clamped([f32; 2]),
+    Hidden,
+}
+
+fn clamp_anchor(
+    viewport: Rect,
+    [dx, dy]: [f64; 2],
+    ellipse: bool,
+    force: bool,
+) -> Option<[f32; 2]> {
+    let [cx, cy] = rect_center(viewport);
+    let x = dx / (f64::from(viewport.width) * 0.5);
+    let y = dy / (f64::from(viewport.height) * 0.5);
+    let length = if ellipse {
+        x.hypot(y)
+    } else {
+        x.abs().max(y.abs())
+    };
+    if !length.is_finite() || length == 0.0 || length <= 1.0 && !force {
+        return None;
+    }
+    let point = [(cx + dx / length) as f32, (cy + dy / length) as f32];
+    point.into_iter().all(f32::is_finite).then_some(point)
+}
+
+fn rect_center(rect: Rect) -> [f64; 2] {
+    [
+        f64::from(rect.x) + f64::from(rect.width) * 0.5,
+        f64::from(rect.y) + f64::from(rect.height) * 0.5,
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -685,6 +810,7 @@ pub(crate) struct LayerGeometry {
     allow_fit: bool,
     projectable: bool,
     clipping: ReferenceClipping,
+    hidden: bool,
     panel_rtl: bool,
 }
 

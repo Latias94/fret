@@ -9,6 +9,145 @@ use fret_core::{
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
+#[test]
+fn seats_edit_independent_documents_and_blink_on_one_surface() {
+    use fret_core::{InputDeviceId, PointerDispatchOptions, SeatId};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let second = SeatId(1);
+    let device = InputDeviceId(2);
+    let mut editors = Vec::new();
+    for (seat, initial) in [(SeatId::PRIMARY, "a"), (second, "b")] {
+        let node = tree
+            .spawn_child(
+                root,
+                NodeKind::Text(initial.into()),
+                NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+            )
+            .unwrap();
+        tree.set_text_input(
+            node,
+            Some(TextEditConfig::default().with(|config| {
+                config.caret_blink_interval_ms = Some(500);
+            })),
+        );
+        assert!(tree.set_focus_for_seat(root, seat, node));
+        editors.push(node);
+    }
+    tree.set_pointer_device_seat(device, second);
+    let dispatch = |tree: &mut UiTree, device, event| {
+        tree.dispatch_with_pointer_options(
+            root,
+            event,
+            Default::default(),
+            PointerDispatchOptions {
+                device,
+                ..Default::default()
+            },
+        )
+        .consumed
+    };
+    assert!(dispatch(
+        &mut tree,
+        None,
+        InputEvent::ImePreedit {
+            text: "仮".into(),
+            selection_utf16: None
+        }
+    ));
+    assert!(dispatch(
+        &mut tree,
+        Some(device),
+        InputEvent::TextCommit("2".into())
+    ));
+    assert_eq!(tree.text_edit(editors[0]).unwrap().draft(), "a仮");
+    assert_eq!(tree.text_edit(editors[1]).unwrap().draft(), "b2");
+    assert!(dispatch(
+        &mut tree,
+        None,
+        InputEvent::TextCommit("1".into())
+    ));
+    assert_eq!(tree.text_edit(editors[0]).unwrap().draft(), "a1");
+    assert!(tree.tick_caret(0.6));
+    assert!(dispatch(
+        &mut tree,
+        Some(device),
+        InputEvent::TextCommit("!".into())
+    ));
+    assert!((tree.caret_redraw_after(root).unwrap() - 0.4).abs() < 0.001);
+    tree.clear_focus_for_seat(SeatId::PRIMARY);
+    assert_eq!(tree.caret_redraw_after(root), Some(0.5));
+    assert!(!tree.is_text_editing(editors[0]));
+    assert_eq!(tree.text_edit(editors[1]).unwrap().draft(), "b2!");
+}
+
+#[test]
+fn same_editor_keeps_its_first_seats_draft_until_blur_and_routes_ime_and_clipboard() {
+    use fret_core::{InputDeviceId, PointerDispatchOptions, SeatId};
+
+    let [primary, second, third] = [SeatId::PRIMARY, SeatId(1), SeatId(2)];
+    for (owner, waiting) in [(primary, second), (second, third)] {
+        let mut tree = UiTree::new();
+        let id = editor(&mut tree, "a", false, 180.0, 30.0);
+        tree.clear_focus_for_seat(primary);
+        tree.set_pointer_device_seat(InputDeviceId(2), second);
+        tree.set_pointer_device_seat(InputDeviceId(3), third);
+        tree.set_shortcut_platform(ShortcutPlatform::Control);
+        assert!(tree.set_focus_for_seat(id, owner, id));
+        assert!(tree.set_focus_for_seat(id, waiting, id));
+        assert!(tree.is_text_editing(id));
+        let dispatch = |tree: &mut UiTree, seat, event| {
+            tree.dispatch_with_pointer_options(
+                id,
+                event,
+                Default::default(),
+                PointerDispatchOptions {
+                    device: match seat {
+                        seat if seat == second => Some(InputDeviceId(2)),
+                        seat if seat == third => Some(InputDeviceId(3)),
+                        _ => None,
+                    },
+                    ..Default::default()
+                },
+            )
+        };
+        let preedit = |text: &str| InputEvent::ImePreedit {
+            text: text.into(),
+            selection_utf16: None,
+        };
+        let key = |letter: &str| InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Character(letter.into()),
+                ShortcutPlatform::Control.primary_modifiers(),
+            ),
+            repeat: false,
+        };
+        assert_eq!(dispatch(&mut tree, owner, preedit("仮")).seat, owner);
+        let mark = tree.marked_range_utf16(id).unwrap();
+        let _ = dispatch(&mut tree, waiting, preedit("stale"));
+        let _ = dispatch(&mut tree, waiting, InputEvent::TextCommit("wrong".into()));
+        let _ = dispatch(&mut tree, waiting, key("a"));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "a仮");
+        assert_eq!(tree.marked_range_utf16(id), Some(mark));
+
+        assert!(dispatch(&mut tree, owner, InputEvent::TextCommit("字".into())).consumed);
+        assert!(dispatch(&mut tree, owner, key("a")).consumed);
+        let copy = dispatch(&mut tree, owner, key("c")).clipboard.unwrap();
+        assert_eq!(tree.clipboard_text(copy), Some("a字"));
+        assert!(dispatch(&mut tree, waiting, key("v")).clipboard.is_none());
+        let stale = dispatch(&mut tree, owner, key("v")).clipboard.unwrap();
+        tree.clear_focus_for_seat(owner);
+        assert_eq!(tree.focused_for_seat(waiting), Some(id));
+        assert!(!tree.apply_clipboard_paste(stale, "wrong"));
+
+        let _ = dispatch(&mut tree, waiting, InputEvent::TextCommit("!".into()));
+        let paste = dispatch(&mut tree, waiting, key("v")).clipboard.unwrap();
+        assert!(tree.apply_clipboard_paste(paste, "?"));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "a字!?");
+    }
+}
+
 fn editor(tree: &mut UiTree, value: &str, multiline: bool, width: f32, height: f32) -> NodeId {
     let id = tree.spawn(
         NodeKind::Text(value.into()),
@@ -48,6 +187,67 @@ fn caret(tree: &UiTree, id: NodeId, text: &mut TextLayoutCache) -> Rect {
     let byte = tree.text_edit(id).unwrap().caret_utf16();
     tree.bounds_for_range_utf16(id, Utf16Range::new(byte, byte), text)
         .unwrap()
+}
+
+#[test]
+fn redraw_editor_paints_and_clicks_the_same_unscaled_ime_caret() {
+    use fret_core::{
+        PointerButton, PointerId,
+        behaviors::{Curve, TransitionSpec},
+    };
+
+    let mut tree = UiTree::new();
+    let id = editor(&mut tree, "MMMMMMM", false, 40.0, 30.0);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    solve(&mut tree, &mut text);
+    tree.set_layout_transition(
+        id,
+        Some(TransitionSpec {
+            duration: 1.0,
+            curve: Curve::Linear,
+        }),
+    );
+    tree.node_mut(id)
+        .unwrap()
+        .edit_style(|style| style.width = Length::Px(120.0))
+        .unwrap();
+    solve(&mut tree, &mut text);
+    assert!(tree.tick_animations(0.5));
+    assert!(tree.set_text_selection_utf16(id, [5, 5]));
+    let area = tree.ime_query(id, &mut text).unwrap().cursor_area;
+    let position = caret(&tree, id, &mut text);
+    assert!((45.0..80.0).contains(&position.x), "{position:?}");
+    assert_eq!(area.x, position.x);
+    let point = [area.x, area.y + area.height * 0.5];
+    assert_eq!(
+        tree.char_index_for_point_utf16(id, point, &mut text),
+        Some(5)
+    );
+    let mut out = DrawList::new();
+    extract_draw_list(&tree, id, &mut text, &mut PaintCache::new(), 1.0, &mut out);
+    assert!(out.commands().iter().any(|cmd| {
+        matches!(cmd, DrawCmd::SdfQuad { bounds, .. } if (bounds.x - area.x).abs() < 1.0 && bounds.width <= 1.0)
+    }));
+    let _ = tree.dispatch(
+        id,
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        id,
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        },
+        Default::default(),
+    );
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(5, 5)));
 }
 
 #[test]

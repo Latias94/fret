@@ -1,6 +1,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
-use fret_tooling::Severity;
+use fret_data::asset::AssetProvider;
+use fret_tooling::{Severity, check_error_with_file_uris};
 
 use crate::{CliResult, files::Sources, next, set_once, source_option, transaction};
 
@@ -41,14 +42,29 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let project = files
         .compile_target(uri.as_slice(), &Default::default())?
         .ok_or("build requires a package with a fret.toml manifest")?;
-    for diagnostic in &project.diagnostics {
+    let catalog = files.catalog();
+    let mut diagnostics =
+        crate::check::project_diagnostics(&project, files.package_roots(), catalog);
+    let has_errors = |items: &[fret_tooling::Diagnostic]| {
+        items.iter().any(|item| item.severity == Severity::Error)
+    };
+    if !has_errors(&diagnostics)
+        && let Err(error) = project.blueprint().and_then(|blueprint| {
+            blueprint
+                .map(|blueprint| blueprint.compile(catalog.tags()))
+                .transpose()
+        })
+    {
+        diagnostics.extend(check_error_with_file_uris(
+            &error,
+            "fret.toml",
+            &project.source_uris(),
+        ));
+    }
+    for diagnostic in &diagnostics {
         eprintln!("{diagnostic}");
     }
-    if project
-        .diagnostics
-        .iter()
-        .any(|item| item.severity == Severity::Error)
-    {
+    if has_errors(&diagnostics) {
         return Ok(false);
     }
     if let Some(uri) = &uri

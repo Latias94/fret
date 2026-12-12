@@ -12,8 +12,8 @@ use crate::{
     NineSliceStyle, PaintPayloadBuffer, PixelSnap, QuadDecoration, QuadDecorationView,
     SpriteRadialFill,
     types::{
-        BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
-        TextureFit, TextureId, UvRect,
+        BorderColors, BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph,
+        Rect, TextureFit, TextureId, TextureSampling, UvRect,
     },
     visual::GradientData,
 };
@@ -110,6 +110,7 @@ struct QuadDecorationRecord {
     shadows: SideRange,
     gradient: Option<GradientData<SideRange>>,
     border_style: BorderStyle,
+    border_colors: Option<BorderColors>,
     background_clip: BackgroundClip,
 }
 
@@ -134,7 +135,7 @@ struct QuadPaintRecord {
     gradient: Option<GradientPayloadIndex>,
 }
 
-/// Optional texture clipping and sprite source insets.
+/// Optional texture clipping, filtering, and sprite source insets.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TexturePaint {
     /// Corner radii of the destination rectangle in logical pixels.
@@ -145,6 +146,8 @@ pub struct TexturePaint {
     pub nine_slice_style: NineSliceStyle,
     /// Optional restriction to a radial sweep of the sprite.
     pub radial_fill: Option<SpriteRadialFill>,
+    /// Per-draw texture filtering.
+    pub sampling: TextureSampling,
 }
 
 /// Frame-local reference to texture paint and fitting mode in the same [`DrawList`].
@@ -183,6 +186,29 @@ pub struct MaterialPayload {
 /// Matrix index inside its draw list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransformId(u32);
+
+/// Screen pixel placement for drawing commands inside a transform scope.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SnapMode {
+    /// Use automatic pixel snapping where the transform supports it.
+    #[default]
+    Pixel,
+    /// Preserve supplied edges and glyph run translations. Inherited by nested scopes.
+    Preserve,
+}
+
+impl SnapMode {
+    /// Composes the policy of a nested scope with its parent's policy.
+    pub fn inherit(self, local: Self) -> Self {
+        if self == Self::Preserve { self } else { local }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransformRecord {
+    matrix: [[f32; 4]; 4],
+    snap: SnapMode,
+}
 
 /// Single command inside a flat [`DrawList`].
 #[derive(Debug, Clone, PartialEq)]
@@ -315,11 +341,12 @@ pub struct DrawList {
     texture_paint: Vec<TexturePaintRecord>,
     clip_polygons: Vec<ClipPolygon>,
     material_bytes: Vec<u8>,
-    transforms: Vec<[[f32; 4]; 4]>,
+    transforms: Vec<TransformRecord>,
     themed_paint: Option<Box<ThemedPaint>>,
     id: u64,
     revision_base: u64,
     font_scope: FontScope,
+    pixel_origin: [f32; 2],
     capacity_window: crate::capacity::CapacityWindow<13>,
     reserved_commands: usize,
     reserved_glyphs: usize,
@@ -387,6 +414,7 @@ impl Clone for DrawList {
             id: next_id(&DRAW_LIST_IDS),
             revision_base: self.revision_base,
             font_scope: self.font_scope,
+            pixel_origin: self.pixel_origin,
             capacity_window: Default::default(),
             reserved_commands: self.reserved_commands,
             reserved_glyphs: self.reserved_glyphs,
@@ -420,6 +448,7 @@ impl DrawList {
             id: next_id(&DRAW_LIST_IDS),
             revision_base: 0,
             font_scope: FontScope::new(next_font_namespace(), 0),
+            pixel_origin: [0.0; 2],
             capacity_window: Default::default(),
             reserved_commands: 0,
             reserved_glyphs: 0,
@@ -480,6 +509,7 @@ impl DrawList {
                 .as_ref()
                 .map(|gradient| gradient.map_stops(|range| range.get(&self.gradient_stops))),
             border_style: record.border_style,
+            border_colors: record.border_colors,
             background_clip: record.background_clip,
         })
     }
@@ -500,6 +530,7 @@ impl DrawList {
                 gradient.map_stops(|stops| SideRange::append(&mut self.gradient_stops, stops))
             }),
             border_style: view.border_style,
+            border_colors: view.border_colors,
             background_clip: view.background_clip,
         };
         let id = push_side_record(&mut self.decorations, record);
@@ -598,13 +629,22 @@ impl DrawList {
 
     /// Returns the column-major matrix referenced by a transform command.
     pub fn transform(&self, id: TransformId) -> Option<&[[f32; 4]; 4]> {
-        self.transforms.get(id.0 as usize)
+        self.transforms
+            .get(id.0 as usize)
+            .map(|record| &record.matrix)
+    }
+
+    /// Returns the pixel placement policy attached to a transform command.
+    pub fn transform_snap(&self, id: TransformId) -> Option<SnapMode> {
+        self.transforms.get(id.0 as usize).map(|record| record.snap)
     }
 
     /// Borrows a frame-local matrix for editing and invalidates the current revision.
     pub fn transform_mut(&mut self, id: TransformId) -> Option<&mut [[f32; 4]; 4]> {
         self.bump_revision();
-        self.transforms.get_mut(id.0 as usize)
+        self.transforms
+            .get_mut(id.0 as usize)
+            .map(|record| &mut record.matrix)
     }
 
     /// Records a quad and stores non-default paint in the frame's side table.
@@ -747,13 +787,28 @@ impl DrawList {
         tint: Color,
         corners: Corners,
     ) {
-        let paint = self.store_texture_paint(
+        self.push_external_texture_paint(
+            bounds,
+            texture,
+            uv,
+            tint,
             TexturePaint {
                 corners,
                 ..Default::default()
             },
-            TextureFit::Fill,
         );
+    }
+
+    /// Records an external texture using the supplied corner radii and filtering.
+    pub fn push_external_texture_paint(
+        &mut self,
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+        paint: TexturePaint,
+    ) {
+        let paint = self.store_texture_paint(paint, TextureFit::Fill);
         self.push(DrawCmd::ExternalTexture {
             bounds,
             texture,
@@ -805,9 +860,16 @@ impl DrawList {
 
     /// Pushes a column-major transform for subsequent draws.
     pub fn push_transform(&mut self, matrix: [[f32; 4]; 4]) {
-        let id =
-            TransformId(u32::try_from(self.transforms.len()).expect("transform space exhausted"));
-        self.transforms.push(matrix);
+        self.push_transform_with_snap(matrix, SnapMode::Pixel);
+    }
+
+    /// Pushes a transform and an explicit pixel placement policy for subsequent draws.
+    pub fn push_transform_with_snap(&mut self, matrix: [[f32; 4]; 4], snap: SnapMode) {
+        let Ok(index) = u32::try_from(self.transforms.len()) else {
+            return;
+        };
+        let id = TransformId(index);
+        self.transforms.push(TransformRecord { matrix, snap });
         self.push(DrawCmd::PushTransform(id));
     }
 
@@ -872,6 +934,19 @@ impl DrawList {
             .expect("DrawList revisions exhausted");
     }
 
+    /// Sets the physical pixel grid origin for screen geometry in this frame.
+    pub fn set_pixel_origin(&mut self, origin: [f32; 2]) {
+        if origin != self.pixel_origin && origin.into_iter().all(f32::is_finite) {
+            self.pixel_origin = origin;
+            self.bump_revision();
+        }
+    }
+
+    /// Returns the physical pixel grid origin for screen geometry in this frame.
+    pub fn pixel_origin(&self) -> [f32; 2] {
+        self.pixel_origin
+    }
+
     /// Clears the frame payload while retaining its capacities and font scope.
     pub fn clear(&mut self) {
         self.revision_base = self.revision();
@@ -889,6 +964,7 @@ impl DrawList {
         self.clip_polygons.clear();
         self.material_bytes.clear();
         self.transforms.clear();
+        self.pixel_origin = [0.0; 2];
         if let Some(paint) = &mut self.themed_paint {
             paint.active = false;
             paint.payloads.begin_frame();
@@ -934,6 +1010,7 @@ impl DrawList {
     /// Intended for comparing frames within a build.
     pub fn fingerprint(&self) -> u64 {
         let mut hash = DefaultHasher::new();
+        self.pixel_origin.map(f32::to_bits).hash(&mut hash);
         self.commands.len().hash(&mut hash);
         for command in &self.commands {
             self.hash_command_impl(command, &mut hash, false);
@@ -1018,6 +1095,7 @@ impl DrawList {
                     .hash(hash);
                 if let Some(paint) = paint.and_then(|id| self.texture_paint(id)) {
                     hash.write(bytemuck::bytes_of(&paint.corners));
+                    paint.sampling.hash(hash);
                     paint.nine_slice.is_some().hash(hash);
                     if let Some(insets) = paint.nine_slice {
                         hash.write(bytemuck::bytes_of(&insets));
@@ -1112,6 +1190,7 @@ impl DrawList {
             DrawCmd::PushTransform(id) => {
                 if let Some(matrix) = self.transform(*id) {
                     hash.write(bytemuck::bytes_of(matrix));
+                    self.transform_snap(*id).hash(hash);
                 }
             }
             DrawCmd::BackdropBlur {
@@ -1309,6 +1388,10 @@ fn hash_decoration(hash: &mut impl Hasher, decoration: QuadDecorationView<'_>) {
     decoration.ring_width.to_bits().hash(hash);
     decoration.ring_offset.to_bits().hash(hash);
     decoration.border_style.hash(hash);
+    decoration.border_colors.is_some().hash(hash);
+    if let Some(colors) = decoration.border_colors {
+        hash.write(bytemuck::bytes_of(&colors.to_array()));
+    }
     decoration.background_clip.hash(hash);
     decoration.shadows.len().hash(hash);
     for shadow in decoration.shadows {
@@ -1577,6 +1660,10 @@ mod tests {
             )
         };
         let decoration = QuadDecoration {
+            border_colors: Some(BorderColors {
+                left: Color::BLACK,
+                ..BorderColors::uniform(Color::WHITE)
+            }),
             shadows: smallvec::smallvec![
                 BoxShadow {
                     offset: [0.0, 1.0],
@@ -1618,9 +1705,13 @@ mod tests {
         }
         let padding_box = QuadDecoration {
             background_clip: BackgroundClip::PaddingBox,
+            ..decoration.clone()
+        };
+        let border_colors = QuadDecoration {
+            border_colors: Some(BorderColors::uniform(Color::BLACK)),
             ..decoration
         };
-        for variant in [reordered, outer, gradient, padding_box] {
+        for variant in [reordered, outer, gradient, padding_box, border_colors] {
             list.clear();
             let now = list.push_decoration(&variant);
             assert_eq!(id, now);
@@ -1628,6 +1719,74 @@ mod tests {
             assert_eq!(old.commands(), list.commands());
             assert_ne!(old.fingerprint(), list.fingerprint());
         }
+    }
+
+    #[test]
+    fn border_colors_report_uniformity_and_visible_sides() {
+        let clear = BorderColors::default();
+        assert_eq!(clear, BorderColors::uniform(Color::TRANSPARENT));
+        assert!(clear.is_uniform());
+        assert!(!clear.any_visible());
+        let one_side = BorderColors {
+            bottom: Color::BLACK,
+            ..clear
+        };
+        assert!(!one_side.is_uniform());
+        assert!(one_side.any_visible());
+        assert_eq!(
+            one_side.to_array(),
+            [
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+                Color::BLACK
+            ]
+        );
+        assert_eq!(size_of::<QuadPaint>(), 36);
+    }
+
+    #[test]
+    fn texture_sampling_affects_sprite_and_external_hashes_with_identical_commands() {
+        for push in [DrawList::push_sprite, DrawList::push_external_texture_paint] {
+            let make = |sampling| {
+                let mut list = DrawList::new();
+                push(
+                    &mut list,
+                    Rect::new(0.0, 0.0, 16.0, 8.0),
+                    TextureId(1),
+                    UvRect::FULL,
+                    Color::WHITE,
+                    TexturePaint {
+                        corners: Corners::all(1.0),
+                        sampling,
+                        ..TexturePaint::default()
+                    },
+                );
+                list
+            };
+            let linear = make(TextureSampling::Linear);
+            let nearest = make(TextureSampling::Nearest);
+            assert_eq!(linear.commands(), nearest.commands());
+            let hash = |list: &DrawList| {
+                let mut hash = DefaultHasher::new();
+                list.hash_command(&list.commands()[0], &mut hash);
+                hash.finish()
+            };
+            assert_ne!(hash(&linear), hash(&nearest));
+        }
+
+        let mut list = DrawList::new();
+        list.push_external_texture(
+            Rect::new(0.0, 0.0, 16.0, 8.0),
+            TextureId(1),
+            UvRect::FULL,
+            Color::WHITE,
+            Corners::default(),
+        );
+        assert!(matches!(
+            list.commands(),
+            [DrawCmd::ExternalTexture { paint: None, .. }]
+        ));
     }
 
     #[test]

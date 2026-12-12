@@ -42,7 +42,6 @@ pub(crate) struct PointerLease {
     pub(crate) owner: OccupantId,
     pub(crate) capture_token: Option<TransactionId>,
     pub(crate) gesture: Option<GestureId>,
-    plain_capture: bool,
 }
 
 impl PointerLease {
@@ -65,7 +64,6 @@ impl PointerLease {
             owner: tree.occupant_id(owner)?,
             capture_token: None,
             gesture: tree.pointer_gesture_for_device(input.surface, device, pointer, button),
-            plain_capture: false,
         };
         lease.is_live(tree).then_some(lease)
     }
@@ -86,7 +84,6 @@ impl PointerLease {
             owner: tree.occupant_id(owner)?,
             capture_token: None,
             gesture: tree.pointer_gesture_for_device(input.surface, device, pointer, button),
-            plain_capture: false,
         };
         lease.is_pointer_live(tree).then_some(lease)
     }
@@ -166,7 +163,6 @@ impl PointerLease {
             && tree.controller_capture_token_for_device(self.device(), self.pointer())
                 == self.capture_token
             && (self.capture_token.is_some()
-                || self.plain_capture
                 || self.gesture.is_some_and(|gesture| {
                     tree.pointer_gesture_for_device(
                         self.surface,
@@ -198,7 +194,6 @@ impl PointerLease {
             })
             && input.capture_token_before == self.capture_token
             && (self.capture_token.is_some()
-                || self.plain_capture
                 || self.gesture.is_some() && input.gesture_before == self.gesture)
     }
 
@@ -283,7 +278,6 @@ impl PointerLease {
             tree.capture_controller_edit_pointer_for_device(self.device(), spec, cursor)
         };
         if captured {
-            self.plain_capture = false;
             self.capture_token =
                 tree.controller_capture_token_for_device(self.device(), self.pointer());
         }
@@ -299,10 +293,10 @@ impl PointerLease {
             pointer_lock: false,
             cancel_on_escape,
         };
-        if tree.capture_pointer_for_device(self.device(), spec) {
-            self.capture_token = None;
-            self.plain_capture = true;
-            true
+        if tree.capture_controller_pointer_for_device(self.device(), spec) {
+            self.capture_token =
+                tree.controller_capture_token_for_device(self.device(), self.pointer());
+            self.capture_token.is_some()
         } else {
             false
         }
@@ -310,7 +304,7 @@ impl PointerLease {
 
     /// A pending gesture borrows the press capture. Only a capture claimed by this lease can release it.
     pub(crate) fn release(self, tree: &mut UiTree) {
-        if (self.capture_token.is_some() || self.plain_capture) && self.has_capture(tree) {
+        if self.capture_token.is_some() && self.has_capture(tree) {
             let _ = tree.release_pointer_capture_for_device(
                 self.device(),
                 self.pointer(),

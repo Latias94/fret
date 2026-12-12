@@ -1,6 +1,8 @@
 use fret_base::WriteRejection;
 use fret_core::{
-    NodeId, NodeKind, PathId, PseudoState, UiAction, UiTree, layout::Length,
+    NodeId, NodeKind, PathId, PseudoState, UiAction, UiTree,
+    layout::Length,
+    paint::{FullDamageReason, ScrollPaintFallback, SubtreeMissReason},
     semantics::SemanticsFlags,
 };
 use fret_data::{
@@ -13,8 +15,9 @@ use smol_str::SmolStr;
 use std::iter::successors;
 
 use crate::{
-    ActionKind, EventRecord, EventTrace, FrameCounters, InputDiagnostic, Invalidation, LayoutBlame,
-    NodeDependencyTrace, PerfHistory, ReactiveEdgeDiagnostic, ReactivePath, Session,
+    ActionKind, EventRecord, EventTrace, FastPathAttribution, FrameCounters, InputDiagnostic,
+    Invalidation, LayoutBlame, NodeDependencyTrace, PerfHistory, ReactiveEdgeDiagnostic,
+    ReactivePath, RendererPrepareFallback, Session,
     elements::{ElementRow, node_label},
     skin::{count, list, object},
 };
@@ -314,6 +317,7 @@ pub(crate) fn perf(history: &PerfHistory, counters: Option<FrameCounters>) -> Ui
     object([
         ("available", history.is_available().into()),
         ("frames", count(history.frames().len())),
+        ("fast_paths", fast_paths(history.attribution())),
         (
             "series",
             list(history.series().into_iter().map(|series| {
@@ -350,6 +354,116 @@ pub(crate) fn perf(history: &PerfHistory, counters: Option<FrameCounters>) -> Ui
             }),
         ),
     ])
+}
+
+fn fast_paths(stats: &FastPathAttribution) -> UiValue {
+    let paint = stats.paint_sampled().then_some(stats);
+    let renderer = stats.renderer_prepare_sampled().then_some(stats);
+    object([
+        (
+            "subtree_hits",
+            paint.map_or(UiValue::Null, |stats| count(stats.subtree_hits)),
+        ),
+        (
+            "subtree_misses",
+            paint.map_or(UiValue::Null, |stats| {
+                reasons(SubtreeMissReason::ALL, |reason| {
+                    stats.subtree_misses(reason)
+                })
+            }),
+        ),
+        (
+            "scroll_hits",
+            paint.map_or(UiValue::Null, |stats| count(stats.scroll_hits)),
+        ),
+        (
+            "scroll_rebuilds",
+            paint.map_or(UiValue::Null, |stats| count(stats.scroll_rebuilds)),
+        ),
+        (
+            "scroll_visible",
+            paint.map_or(UiValue::Null, |stats| count(stats.scroll_visible)),
+        ),
+        (
+            "scroll_fallbacks",
+            paint.map_or(UiValue::Null, |stats| {
+                reasons(ScrollPaintFallback::ALL, |reason| {
+                    stats.scroll_fallbacks(reason)
+                })
+            }),
+        ),
+        (
+            "damage_incremental",
+            paint.map_or(UiValue::Null, |stats| count(stats.damage_incremental)),
+        ),
+        (
+            "damage_full",
+            paint.map_or(UiValue::Null, |stats| {
+                reasons(FullDamageReason::ALL, |reason| stats.damage_full(reason))
+            }),
+        ),
+        (
+            "renderer_prepare_hits",
+            renderer.map_or(UiValue::Null, |stats| count(stats.renderer_prepare_hits)),
+        ),
+        (
+            "renderer_prepare_fallbacks",
+            renderer.map_or(UiValue::Null, |stats| {
+                reasons(RendererPrepareFallback::ALL, |reason| {
+                    stats.renderer_prepare_fallbacks(reason)
+                })
+            }),
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use fret_core::paint::PaintExtractionStats;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn unsampled_fast_paths_are_distinct_from_measured_zero_hits() {
+        let mut history = PerfHistory::new(NonZeroUsize::MIN);
+        let paths =
+            |history: &PerfHistory| perf(history, None).as_object().unwrap()["fast_paths"].clone();
+        let view = paths(&history);
+        assert!(
+            view.as_object()
+                .unwrap()
+                .values()
+                .all(|value| *value == UiValue::Null)
+        );
+
+        history
+            .attribution_mut()
+            .record_paint(PaintExtractionStats::default());
+        let view = paths(&history);
+        let view = view.as_object().unwrap();
+        assert_eq!(view["subtree_hits"], count(0));
+        assert_eq!(view["renderer_prepare_hits"], UiValue::Null);
+
+        history
+            .attribution_mut()
+            .record_renderer_prepare(Err(RendererPrepareFallback::FirstFrame));
+        let view = paths(&history);
+        let view = view.as_object().unwrap();
+        assert_eq!(view["renderer_prepare_hits"], count(0));
+        assert_ne!(view["renderer_prepare_fallbacks"], UiValue::Null);
+    }
+}
+
+fn reasons<Reason: std::fmt::Debug + Copy>(
+    reasons: impl IntoIterator<Item = Reason>,
+    missed: impl Fn(Reason) -> u64,
+) -> UiValue {
+    list(reasons.into_iter().map(|reason| {
+        object([
+            ("reason", enum_name(reason)),
+            ("count", count(missed(reason))),
+        ])
+    }))
 }
 
 #[derive(Default)]

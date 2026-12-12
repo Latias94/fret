@@ -23,7 +23,7 @@ struct AssetEntry {
     len: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ImageFootprint {
     decoded_bytes: u32,
     max_dimension: u32,
@@ -147,6 +147,24 @@ impl ModArchive {
         let record = self.entries.get(find_index(&self.entries, kind, digest)?)?;
         SafeBytes(&self.bundle.0.bytes).slice(record.offset, record.len)
     }
+
+    /// Iterates verified icon payloads (`kind == 1`) paired with their BLAKE3-128 digests.
+    pub fn icons(&self) -> impl Iterator<Item = ([u8; 16], &[u8])> + '_ {
+        self.assets_by_kind(1)
+    }
+
+    /// Iterates verified cursor payloads (`kind == 5`) paired with their BLAKE3-128 digests.
+    pub fn cursors(&self) -> impl Iterator<Item = ([u8; 16], &[u8])> + '_ {
+        self.assets_by_kind(5)
+    }
+
+    fn assets_by_kind(&self, kind: u8) -> impl Iterator<Item = ([u8; 16], &[u8])> + '_ {
+        let raw = SafeBytes(&self.bundle.0.bytes);
+        self.entries
+            .iter()
+            .filter(move |entry| entry.kind == kind)
+            .filter_map(move |entry| Some((entry.digest, raw.slice(entry.offset, entry.len)?)))
+    }
 }
 
 fn verify_assets(bytes: &[u8], bundle: Range<usize>) -> Result<Vec<AssetEntry>, LoadError> {
@@ -196,11 +214,32 @@ fn image_footprint(bytes: &[u8]) -> Option<ImageFootprint> {
         (read_be_u32(raw, 16)?, read_be_u32(raw, 20)?)
     } else if bytes.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n") {
         (raw.u32_le(20)?, raw.u32_le(24)?)
-    } else if bytes.starts_with(b"RIFF") && raw.slice(8, 8)? == b"WEBPVP8X" {
-        (
-            (raw.u32_le(24)? & 0xff_ffff) + 1,
-            (raw.u32_le(26)? >> 8) + 1,
-        )
+    } else if bytes.starts_with(b"RIFF") && raw.slice(8, 4)? == b"WEBP" {
+        match raw.slice(12, 4)? {
+            b"VP8X" => (
+                (raw.u32_le(24)? & 0xff_ffff) + 1,
+                (raw.u32_le(26)? >> 8) + 1,
+            ),
+            b"VP8 " => {
+                if (raw.u8_at(20)? & 1) != 0 || raw.slice(23, 3)? != [0x9d, 0x01, 0x2a] {
+                    return None;
+                }
+                (
+                    u32::from(raw.u16_le(26)? & 0x3fff),
+                    u32::from(raw.u16_le(28)? & 0x3fff),
+                )
+            }
+            b"VP8L" => {
+                if raw.u8_at(20)? != 0x2f {
+                    return None;
+                }
+                let bits = raw.u32_le(21)?;
+                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+            }
+            _ => return None,
+        }
+    } else if bytes.starts_with(&[0x00, 0x00, 0x02, 0x00]) {
+        cur_extent(raw)?
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         jpeg_extent(raw)?
     } else if std::str::from_utf8(bytes).ok()?.contains("<svg") {
@@ -247,4 +286,101 @@ fn jpeg_extent(raw: SafeBytes<'_>) -> Option<(u32, u32)> {
         offset = offset.checked_add(len + 2)?;
     }
     None
+}
+
+fn cur_extent(raw: SafeBytes<'_>) -> Option<(u32, u32)> {
+    let count = usize::from(raw.u16_le(4)?);
+    if count == 0 {
+        return None;
+    }
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    for i in 0..count {
+        let entry = 6usize.checked_add(i.checked_mul(16)?)?;
+        let w = match raw.u8_at(entry)? {
+            0 => 256,
+            n => u32::from(n),
+        };
+        let h = match raw.u8_at(entry + 1)? {
+            0 => 256,
+            n => u32::from(n),
+        };
+        let size = usize::try_from(raw.u32_le(entry + 8)?).ok()?;
+        let offset = usize::try_from(raw.u32_le(entry + 12)?).ok()?;
+        raw.slice(offset, size)?;
+        max_w = max_w.max(w);
+        max_h = max_h.max(h);
+    }
+    Some((max_w, max_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImageFootprint, image_footprint};
+
+    #[test]
+    fn image_footprint_parses_vp8_vp8l_and_cur_headers() {
+        let build_vp8 = |frame_tag0: u8| {
+            let mut bytes = Vec::with_capacity(30);
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&22u32.to_le_bytes());
+            bytes.extend_from_slice(b"WEBPVP8 ");
+            bytes.extend_from_slice(&10u32.to_le_bytes());
+            bytes.extend_from_slice(&[frame_tag0, 0x00, 0x00, 0x9d, 0x01, 0x2a]);
+            bytes.extend_from_slice(&320u16.to_le_bytes());
+            bytes.extend_from_slice(&240u16.to_le_bytes());
+            bytes
+        };
+        assert_eq!(
+            image_footprint(&build_vp8(0x00)),
+            Some(ImageFootprint {
+                decoded_bytes: 320 * 240 * 4,
+                max_dimension: 320,
+            })
+        );
+        // Non-keyframe VP8 must be rejected.
+        assert_eq!(image_footprint(&build_vp8(0x01)), None);
+
+        // Minimal WebP VP8L lossless: 64x32 ((w-1) | ((h-1) << 14)).
+        let mut vp8l = Vec::with_capacity(25);
+        vp8l.extend_from_slice(b"RIFF");
+        vp8l.extend_from_slice(&17u32.to_le_bytes());
+        vp8l.extend_from_slice(b"WEBPVP8L");
+        vp8l.extend_from_slice(&5u32.to_le_bytes());
+        vp8l.push(0x2f);
+        let bits = (64u32 - 1) | ((32u32 - 1) << 14);
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(
+            image_footprint(&vp8l),
+            Some(ImageFootprint {
+                decoded_bytes: 64 * 32 * 4,
+                max_dimension: 64,
+            })
+        );
+
+        let build_cur = |second_offset: u32| {
+            let mut bytes = Vec::with_capacity(46);
+            bytes.extend_from_slice(&[0x00, 0x00, 0x02, 0x00]);
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            // Entry 0: 32x32, 4 bytes @ offset 38
+            bytes.extend_from_slice(&[32, 32, 0, 0, 0, 0, 0, 0]);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&38u32.to_le_bytes());
+            // Entry 1: 0x0 => 256x256, 4 bytes @ second_offset
+            bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&second_offset.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 8]);
+            bytes
+        };
+        assert_eq!(
+            image_footprint(&build_cur(42)),
+            Some(ImageFootprint {
+                decoded_bytes: 256 * 256 * 4,
+                max_dimension: 256,
+            })
+        );
+        // Out-of-bounds entry payload offset must be rejected.
+        assert_eq!(image_footprint(&build_cur(999)), None);
+    }
 }

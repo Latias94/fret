@@ -26,21 +26,31 @@ struct MountedGrid {
 
 impl MountedGrid {
     fn new(props: &str, picked: UiValue) -> Self {
+        let selection_type = if matches!(picked, UiValue::List(_)) {
+            "List<RowKey>?"
+        } else {
+            "RowKey?"
+        };
         let source = format!(
             r#"@fret(1)
-extern picked: Value?
-extern allow_many: Bool
-action choice(Value?) = "choice"
-template Main {{
-    data_grid {{
-        width: 120px
-        height: 24px
-        tile-width: 40px
-        tile-height: 24px
-        focusable: true
+extern picked: {selection_type}
+extern readonly allow_many: Bool
+action choice() = "choice"
+component GridViewport() wraps headless::DataGrid {{
+    scroll_view(
+        w: 120px,
+        h: 24px,
+        tile_width: 40px,
+        tile_height: 24px,
+        axis: .y,
+        focusable: true,
         {props}
-        on select(value) => emit choice(value)
+    ) {{
+        on select => emit choice()
     }}
+}}
+export component Main() {{
+    GridViewport()
 }}
 "#
         );
@@ -79,7 +89,7 @@ template Main {{
         let grid = fixture.grids.get_mut(node).unwrap();
         grid.set_viewport([120.0, 24.0]).unwrap();
         grid.set_sections(vec![GridSection {
-            items: [RowKey::Int(7), RowKey::from("7"), RowKey::Uint(7)]
+            items: [RowKey::Uint(1), RowKey::Uint(4), RowKey::Uint(7)]
                 .map(|key| GridItem {
                     value: key.to_value(),
                     key,
@@ -177,7 +187,7 @@ template Main {{
         let grid = self.grids.get(self.node).unwrap();
         assert_eq!(grid.selected().len(), keys.len());
         assert!(keys.iter().all(|key| grid.selected().contains(key)));
-        for key in [RowKey::Int(7), RowKey::from("7"), RowKey::Uint(7)] {
+        for key in [RowKey::Uint(1), RowKey::Uint(4), RowKey::Uint(7)] {
             let slot = grid.node(&GridSlot::Item(key.clone())).unwrap();
             assert_eq!(
                 self.tree
@@ -199,21 +209,21 @@ fn omitted_and_false_multiple_are_single_select_for_mouse_and_keyboard() {
     for props in ["", "multiple: false"] {
         let mut grid = MountedGrid::new(props, UiValue::Null);
         assert!(!grid.tree.semantic_node(grid.node).unwrap().multiselectable);
-        grid.click(RowKey::Int(7), Modifiers::default());
-        grid.assert_selection(&[RowKey::Int(7)]);
+        grid.click(RowKey::Uint(1), Modifiers::default());
+        grid.assert_selection(&[RowKey::Uint(1)]);
         grid.click(
-            RowKey::from("7"),
+            RowKey::Uint(4),
             Modifiers {
                 ctrl: true,
                 ..Default::default()
             },
         );
-        grid.assert_selection(&[RowKey::from("7")]);
+        grid.assert_selection(&[RowKey::Uint(4)]);
         grid.right(Modifiers {
             shift: true,
             ..Default::default()
         });
-        grid.assert_selection(&[RowKey::from("7")]);
+        grid.assert_selection(&[RowKey::Uint(4)]);
         grid.space();
         grid.assert_selection(&[RowKey::Uint(7)]);
         assert!(grid.publish().is_empty());
@@ -222,21 +232,21 @@ fn omitted_and_false_multiple_are_single_select_for_mouse_and_keyboard() {
 
 #[test]
 fn one_way_multiple_selection_sends_one_typed_request_without_optimistic_membership() {
-    let initial = UiValue::List([UiValue::from("7")].into());
-    let mut grid = MountedGrid::new("multiple: true\nselection: picked", initial);
+    let initial = UiValue::List([UiValue::U64(4)].into());
+    let mut grid = MountedGrid::new("multiple: true,\nselection: picked", initial);
     assert!(grid.tree.semantic_node(grid.node).unwrap().multiselectable);
-    grid.assert_selection(&[RowKey::from("7")]);
-    grid.click(RowKey::Int(7), Modifiers::default());
-    grid.assert_selection(&[RowKey::from("7")]);
+    grid.assert_selection(&[RowKey::Uint(4)]);
+    grid.click(RowKey::Uint(1), Modifiers::default());
+    grid.assert_selection(&[RowKey::Uint(4)]);
 
-    let expected = UiValue::List([UiValue::I64(7), UiValue::from("7")].into());
+    let expected = UiValue::List([UiValue::U64(1), UiValue::U64(4)].into());
     let events = grid.publish();
     let [
         PublishedAction {
             action:
                 UiAction::Trigger {
                     action,
-                    payload: Some(payload),
+                    payload: None,
                     tx,
                     ..
                 },
@@ -251,7 +261,6 @@ fn one_way_multiple_selection_sends_one_typed_request_without_optimistic_members
         grid.store.action_interner().resolve(*action),
         Some("choice")
     );
-    assert_eq!(payload, &expected);
     assert_eq!(
         (edit.tx, edit.phase, &edit.mode),
         (
@@ -261,7 +270,7 @@ fn one_way_multiple_selection_sends_one_typed_request_without_optimistic_members
         )
     );
     grid.update(expected);
-    grid.assert_selection(&[RowKey::Int(7), RowKey::from("7")]);
+    grid.assert_selection(&[RowKey::Uint(1), RowKey::Uint(4)]);
     grid.update(UiValue::List([UiValue::U64(7)].into()));
     grid.assert_selection(&[RowKey::Uint(7)]);
 }
@@ -269,35 +278,31 @@ fn one_way_multiple_selection_sends_one_typed_request_without_optimistic_members
 #[test]
 fn store_readback_reproposes_the_latest_intent_even_if_it_matched_the_old_value() {
     let mut grid = MountedGrid::new("selection: picked", UiValue::U64(7));
-    grid.click(RowKey::Int(7), Modifiers::default());
+    grid.click(RowKey::Uint(1), Modifiers::default());
     let first = grid.publish();
     assert!(matches!(
         first.as_slice(),
         [PublishedAction {
-            action: UiAction::Trigger {
-                payload: Some(UiValue::I64(7)),
-                ..
-            },
+            action: UiAction::Trigger { .. },
+            edit: Some(edit),
             ..
-        }]
+        }] if edit.mode == EditMode::Absolute(UiValue::U64(1))
     ));
 
-    grid.click(RowKey::from("7"), Modifiers::default());
+    grid.click(RowKey::Uint(4), Modifiers::default());
     grid.click(RowKey::Uint(7), Modifiers::default());
     assert!(grid.publish().is_empty());
     grid.assert_selection(&[RowKey::Uint(7)]);
-    grid.update(UiValue::I64(7));
-    grid.assert_selection(&[RowKey::Int(7)]);
+    grid.update(UiValue::U64(1));
+    grid.assert_selection(&[RowKey::Uint(1)]);
     let second = grid.publish();
     assert!(matches!(
         second.as_slice(),
         [PublishedAction {
-            action: UiAction::Trigger {
-                payload: Some(UiValue::U64(7)),
-                ..
-            },
+            action: UiAction::Trigger { .. },
+            edit: Some(edit),
             ..
-        }]
+        }] if edit.mode == EditMode::Absolute(UiValue::U64(7))
     ));
     grid.update(UiValue::U64(7));
     grid.assert_selection(&[RowKey::Uint(7)]);
@@ -307,13 +312,13 @@ fn store_readback_reproposes_the_latest_intent_even_if_it_matched_the_old_value(
 #[test]
 fn rejecting_a_controlled_selection_submits_the_latest_queued_intent() {
     let mut grid = MountedGrid::new("selection <=> picked", UiValue::U64(7));
-    grid.click(RowKey::Int(7), Modifiers::default());
+    grid.click(RowKey::Uint(1), Modifiers::default());
     let events = grid.publish();
     let [_, commit] = events.as_slice() else {
         panic!("{events:?}")
     };
     let edit = grid.grids.selection_edit_key(&commit.action).unwrap();
-    grid.click(RowKey::from("7"), Modifiers::default());
+    grid.click(RowKey::Uint(4), Modifiers::default());
     assert!(grid.publish().is_empty());
 
     assert!(grid.grids.acknowledge_selection_write_with_store(
@@ -332,7 +337,7 @@ fn rejecting_a_controlled_selection_submits_the_latest_queued_intent() {
         panic!("{events:?}")
     };
     assert!(
-        matches!(next.action, UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(ref next), .. } if next.as_str() == Some("7"))
+        matches!(next.action, UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(ref next), .. } if *next == UiValue::U64(4))
     );
     assert_ne!(grid.grids.selection_edit_key(&next.action).unwrap(), edit);
 }
@@ -340,7 +345,7 @@ fn rejecting_a_controlled_selection_submits_the_latest_queued_intent() {
 #[test]
 fn native_click_and_gamepad_confirmation_toggle_like_mouse_activation() {
     let mut grid = MountedGrid::new("multiple: true", UiValue::Null);
-    let first = RowKey::Int(7);
+    let first = RowKey::Uint(1);
     let last = RowKey::Uint(7);
     let surface = grid.mount.root();
     grid.click(first.clone(), Modifiers::default());
@@ -379,9 +384,9 @@ fn native_click_and_gamepad_confirmation_toggle_like_mouse_activation() {
 
 #[test]
 fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_receipt() {
-    let mut grid = MountedGrid::new("multiple: false\nselection <=> picked", UiValue::U64(7));
+    let mut grid = MountedGrid::new("multiple: false,\nselection <=> picked", UiValue::U64(7));
     grid.assert_selection(&[RowKey::Uint(7)]);
-    grid.click(RowKey::Int(7), Modifiers::default());
+    grid.click(RowKey::Uint(1), Modifiers::default());
     grid.assert_selection(&[RowKey::Uint(7)]);
     let events = grid.publish();
     let [begin, commit] = events.as_slice() else {
@@ -390,7 +395,7 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
     let key = grid.grids.selection_edit_key(&commit.action).unwrap();
     for (event, phase, value) in [
         (begin, EditPhase::Begin, UiValue::U64(7)),
-        (commit, EditPhase::Commit, UiValue::I64(7)),
+        (commit, EditPhase::Commit, UiValue::U64(1)),
     ] {
         assert!(matches!(
             event.action,
@@ -398,10 +403,10 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
                 if source == grid.node && path == grid.picked && actual == phase && *next == value && tx.0 == key.tx
         ));
     }
-    grid.update(UiValue::I64(7));
+    grid.update(UiValue::U64(1));
     grid.assert_selection(&[RowKey::Uint(7)]);
     let outcome = WriteOutcome::Accepted {
-        canonical: UiValue::I64(7),
+        canonical: UiValue::U64(1),
         revision: grid.store.revision(grid.picked).unwrap(),
     };
     assert!(grid.grids.acknowledge_selection_write(
@@ -415,7 +420,7 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
             .grids
             .acknowledge_selection_write(&mut grid.tree, grid.node, key, outcome)
     );
-    grid.assert_selection(&[RowKey::Int(7)]);
+    grid.assert_selection(&[RowKey::Uint(1)]);
     grid.right(Modifiers::default());
     assert!(grid.publish().is_empty());
     grid.space();
@@ -426,7 +431,7 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
     assert!(matches!(
         commit.action,
         UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(ref value), .. }
-            if value.as_str() == Some("7")
+            if *value == UiValue::U64(4)
     ));
     let key = grid.grids.selection_edit_key(&commit.action).unwrap();
     assert!(grid.grids.acknowledge_selection_write(
@@ -438,8 +443,8 @@ fn two_way_single_selection_uses_only_one_host_transaction_and_requires_its_rece
             message: "Not selected".into()
         })
     ));
-    grid.assert_selection(&[RowKey::Int(7)]);
-    grid.click(RowKey::from("7"), Modifiers::default());
+    grid.assert_selection(&[RowKey::Uint(1)]);
+    grid.click(RowKey::Uint(4), Modifiers::default());
     assert_eq!(grid.publish().len(), 2);
 }
 
@@ -451,7 +456,7 @@ fn native_item_activation_settles_one_write_and_rejects_a_recycled_target() {
         .grids
         .get(grid.node)
         .unwrap()
-        .node(&GridSlot::Item(RowKey::Int(7)))
+        .node(&GridSlot::Item(RowKey::Uint(1)))
         .unwrap();
     let action = SemanticActionRequest::new(&grid.tree, target, SemanticsActions::ACTIVATE, None);
     assert!(
@@ -474,29 +479,29 @@ fn native_item_activation_settles_one_write_and_rejects_a_recycled_target() {
         commit.action,
         UiAction::SetPath {
             phase: EditPhase::Commit,
-            mode: EditMode::Absolute(UiValue::I64(7)),
+            mode: EditMode::Absolute(UiValue::U64(1)),
             ..
         }
     ));
     let key = grid.grids.selection_edit_key(&commit.action).unwrap();
-    grid.update(UiValue::I64(7));
+    grid.update(UiValue::U64(1));
     let revision = grid.store.revision(grid.picked).unwrap();
     assert!(grid.grids.acknowledge_selection_write(
         &mut grid.tree,
         grid.node,
         key,
         WriteOutcome::Accepted {
-            canonical: UiValue::I64(7),
+            canonical: UiValue::U64(1),
             revision,
         }
     ));
-    grid.assert_selection(&[RowKey::Int(7)]);
+    grid.assert_selection(&[RowKey::Uint(1)]);
 
     let model = grid.grids.get_mut(grid.node).unwrap();
-    let replacement = RowKey::from("replacement");
+    let replacement = RowKey::Uint(10);
     model
         .set_sections(vec![GridSection {
-            items: [replacement.clone(), RowKey::from("7"), RowKey::Uint(7)]
+            items: [replacement.clone(), RowKey::Uint(4), RowKey::Uint(7)]
                 .map(|key| GridItem {
                     value: key.to_value(),
                     key,
@@ -524,15 +529,15 @@ fn native_item_activation_settles_one_write_and_rejects_a_recycled_target() {
 
 #[test]
 fn canonical_selection_receipts_settle_typed_membership_and_range_anchor() {
-    let first = RowKey::Int(7);
-    let middle = RowKey::from("7");
+    let first = RowKey::Uint(1);
+    let middle = RowKey::Uint(4);
     let last = RowKey::Uint(7);
     for (canonical, expected_anchor) in [
         (vec![last.to_value(), first.to_value()], &last),
         (vec![middle.to_value(), first.to_value()], &middle),
     ] {
         let mut fixture = MountedGrid::new(
-            "multiple: true\nselection <=> picked",
+            "multiple: true,\nselection <=> picked",
             UiValue::List([first.to_value()].into()),
         );
         fixture.click(
@@ -568,40 +573,41 @@ fn canonical_selection_receipts_settle_typed_membership_and_range_anchor() {
 
 #[test]
 fn changing_multiple_retires_the_pending_write_and_limits_host_readback() {
-    let initial = UiValue::List([UiValue::I64(7), UiValue::from("7")].into());
-    let mut grid = MountedGrid::new("multiple: allow_many\nselection <=> picked", initial);
+    let initial = UiValue::List([UiValue::U64(1), UiValue::U64(4)].into());
+    let mut grid = MountedGrid::new("multiple: allow_many,\nselection <=> picked", initial);
     grid.click(RowKey::Uint(7), Modifiers::default());
     let events = grid.publish();
     let [_, commit] = events.as_slice() else {
         panic!("expected a multiple-selection transaction, got {events:?}");
     };
     assert!(grid.grids.selection_edit_key(&commit.action).is_some());
-    grid.click(RowKey::from("7"), Modifiers::default());
+    grid.click(RowKey::Uint(4), Modifiers::default());
     assert!(grid.publish().is_empty());
     let multiple = grid.store.path("allow_many");
     assert!(grid.store.set(multiple, false.into()));
     assert!(grid.publish().is_empty());
-    grid.assert_selection(&[RowKey::Int(7)]);
+    grid.assert_selection(&[RowKey::Uint(1)]);
     assert!(grid.grids.selection_edit_key(&commit.action).is_none());
 
     grid.click(RowKey::Uint(7), Modifiers::default());
     let events = grid.publish();
     assert!(matches!(events.as_slice(), [_, commit] if matches!(
         commit.action,
-        UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::U64(7)), .. }
+        UiAction::SetPath { phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::List(ref keys)), .. }
+            if keys.as_ref() == [UiValue::U64(7)]
     )));
 }
 
 #[test]
 fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
     let mut fixture = MountedGrid::new(
-        "multiple: true\nselection <=> picked\noverscan: 0",
-        UiValue::List([UiValue::I64(7)].into()),
+        "multiple: true,\nselection <=> picked,\noverscan: 0",
+        UiValue::List([UiValue::U64(7)].into()),
     );
     let items = (0..12)
         .map(|key| GridItem {
-            key: RowKey::Int(key),
-            value: UiValue::I64(key),
+            key: RowKey::Uint(key),
+            value: UiValue::U64(key),
         })
         .collect();
     let grid = fixture.grids.get_mut(fixture.node).unwrap();
@@ -612,9 +618,9 @@ fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
     .unwrap();
     grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
         .unwrap();
-    assert!(grid.node(&GridSlot::Item(RowKey::Int(9))).is_none());
+    assert!(grid.node(&GridSlot::Item(RowKey::Uint(9))).is_none());
 
-    let expected = UiValue::List([1, 4, 7, 10].map(UiValue::I64).into());
+    let expected = UiValue::List([1, 4, 7, 10].map(UiValue::U64).into());
     assert!(fixture.grids.select_marquee(
         &mut fixture.tree,
         &mut fixture.store,
@@ -624,7 +630,7 @@ fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
         false,
     ));
     let selected = fixture.grids.get(fixture.node).unwrap().selected();
-    assert!(selected.contains(&RowKey::Int(7)));
+    assert!(selected.contains(&RowKey::Uint(7)));
     assert_eq!(selected.len(), 1);
     let actions = fixture.publish();
     let [begin, commit] = actions.as_slice() else {
@@ -635,7 +641,7 @@ fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
         (
             begin,
             EditPhase::Begin,
-            UiValue::List([UiValue::I64(7)].into()),
+            UiValue::List([UiValue::U64(7)].into()),
         ),
         (commit, EditPhase::Commit, expected.clone()),
     ] {
@@ -659,18 +665,18 @@ fn bound_marquee_commits_offscreen_keys_and_settles_host_readback() {
     assert!(
         [1, 4, 7, 10]
             .iter()
-            .all(|key| selected.contains(&RowKey::Int(*key)))
+            .all(|key| selected.contains(&RowKey::Uint(*key)))
     );
     assert_eq!(
         selected.cursor(SeatId::PRIMARY).unwrap().range_head,
-        Some(RowKey::Int(10))
+        Some(RowKey::Uint(10))
     );
 }
 
 #[test]
 fn pointer_marquee_ignores_another_mouse_and_another_seats_cancel() {
-    let initial = UiValue::List([UiValue::I64(7)].into());
-    let mut fixture = MountedGrid::new("multiple: true\nselection <=> picked", initial);
+    let initial = UiValue::List([UiValue::U64(1)].into());
+    let mut fixture = MountedGrid::new("multiple: true,\nselection <=> picked", initial);
     let grid = fixture.grids.get_mut(fixture.node).unwrap();
     grid.set_drag_payload_mapper(|_| None);
     grid.sync_nodes(&mut fixture.tree, fixture.node, &[], |_, _| {})
@@ -733,8 +739,8 @@ fn pointer_marquee_ignores_another_mouse_and_another_seats_cancel() {
 #[test]
 fn retired_seats_late_marquee_release_does_not_commit_selection() {
     let mut fixture = MountedGrid::new(
-        "multiple: true\nselection <=> picked",
-        UiValue::List([UiValue::I64(7)].into()),
+        "multiple: true,\nselection <=> picked",
+        UiValue::List([UiValue::U64(1)].into()),
     );
     let grid = fixture.grids.get_mut(fixture.node).unwrap();
     grid.set_drag_payload_mapper(|_| None);
@@ -759,7 +765,7 @@ fn retired_seats_late_marquee_release_does_not_commit_selection() {
         .grids
         .get(fixture.node)
         .unwrap()
-        .node(&GridSlot::Item(RowKey::from("7")))
+        .node(&GridSlot::Item(RowKey::Uint(4)))
         .unwrap();
     assert!(
         fixture
@@ -773,7 +779,7 @@ fn retired_seats_late_marquee_release_does_not_commit_selection() {
     fixture.tree.set_pointer_device_seat(device, seat);
     assert!(fixture.send_on(device, PointerPhase::Up(button).at(id, [82.0, 22.0])));
     assert!(fixture.publish().is_empty());
-    fixture.assert_selection(&[RowKey::Int(7)]);
+    fixture.assert_selection(&[RowKey::Uint(1)]);
     assert!(
         !fixture
             .tree
@@ -849,8 +855,8 @@ fn bound_pointer_marquee_cancels_without_a_host_write() {
         },
     ] {
         let mut fixture = MountedGrid::new(
-            "multiple: true\nselection <=> picked",
-            UiValue::List([UiValue::I64(7)].into()),
+            "multiple: true,\nselection <=> picked",
+            UiValue::List([UiValue::U64(1)].into()),
         );
         let grid = fixture.grids.get_mut(fixture.node).unwrap();
         grid.set_drag_payload_mapper(|_| None);
@@ -863,7 +869,7 @@ fn bound_pointer_marquee_cancels_without_a_host_write() {
             .grids
             .get(fixture.node)
             .unwrap()
-            .node(&GridSlot::Item(RowKey::from("7")))
+            .node(&GridSlot::Item(RowKey::Uint(4)))
             .unwrap();
         assert!(
             !fixture
@@ -887,6 +893,6 @@ fn bound_pointer_marquee_cancels_without_a_host_write() {
         );
         fixture.send(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, [82.0, 22.0]));
         assert!(fixture.publish().is_empty());
-        fixture.assert_selection(&[RowKey::Int(7)]);
+        fixture.assert_selection(&[RowKey::Uint(1)]);
     }
 }

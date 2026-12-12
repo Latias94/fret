@@ -201,6 +201,20 @@ fn option_aria(label: String, chosen: Bool) -> String {
     chosen ? f"{label} (selected)" : label
 }
 
+export component OptionStackDemo() {
+    state active_key: RowKey = 1u64
+    state draft: AccountDraft = { username: "ada", api_token: "tok-demo" }
+    OptionStack(
+        items: [
+            { id: 1u64, label: "Primary", disabled: false },
+            { id: 2u64, label: "Archive", disabled: true },
+        ],
+        draft: draft,
+        active_key <=> active_key,
+        tone: .Accent,
+    )
+}
+
 export component OptionStack(
     items: List<OptionItem>,
     draft: AccountDraft,

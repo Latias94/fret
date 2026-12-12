@@ -1,0 +1,61 @@
+@fret(1)
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+export enum StatusTone { Neutral, Info, Success, Warning, Danger }
+
+skin StatusBarSkin(tone: StatusTone = .Neutral) {
+    h: clamp($StudioDensityTokens.density.status, .fit, 56dp)
+    gap: $StudioTokens.space.md
+    pad_start: $StudioTokens.space.md
+    pad_end: $StudioTokens.space.md
+    bg: $StudioTokens.surface.frame
+    border_top_width: 1px
+    border_color: $StudioTokens.border.hairline
+    color: $StudioTokens.text.secondary
+    text_style: $StudioTokens.font.body
+    font_size: $StudioTokens.font.size_sm
+    when tone == .Info { color: $StudioTokens.status.info }
+    when tone == .Success { color: $StudioTokens.status.success }
+    when tone == .Warning { color: $StudioTokens.status.warning }
+    when tone == .Danger { color: $StudioTokens.status.danger }
+}
+
+export component StatusBar(
+    label: String = "Ready",
+    metric: String = "",
+    frame: Number? = null,
+    fps: Number? = null,
+    tone: StatusTone = .Neutral,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    row &status_bar(w: 100%, skin: StatusBarSkin(tone: tone), align_y: .center, ...root)
+        as export part status: Skin<Paint, Typography> {
+        text(
+            label,
+            w: 1fr,
+            truncate: true,
+            selectable: true,
+            a11y_role: .status,
+            a11y_live: .polite,
+        ) as export part label: Skin<Paint, Typography>
+        if frame != null {
+            text(
+                f"Frame {frame ?? 0.0:.0}",
+                font_numeric: .tabular,
+                direction: .ltr,
+                selectable: true,
+            ) as export part frame: Skin<Paint, Typography>
+        }
+        if fps != null {
+            text(f"{fps ?? 0.0:.1} fps", font_numeric: .tabular, direction: .ltr, selectable: true)
+                as export part fps: Skin<Paint, Typography>
+        }
+        if metric != "" {
+            text(metric, font_numeric: .tabular, direction: .ltr, selectable: true)
+                as export part metric: Skin<Paint, Typography>
+        }
+        slot trailing
+    }
+}

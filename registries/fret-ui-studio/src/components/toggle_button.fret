@@ -1,5 +1,5 @@
 @fret(1)
-import { Icons } from "@fret_ui/icons"
+import { Icon, Icons } from "@fret_ui/icons"
 
 import { StudioTokens } from "../themes/dark.fret"
 
@@ -37,16 +37,16 @@ export component ToggleButton(
         disabled: disabled,
         a11y_label: label,
     ) as export part trigger: Skin<Paint> {
-        on press => emit self::activate()
-        on change => emit self::change(checked)
+        on click => emit self::activate()
+        on change(value) => emit self::change(value)
         slot {
-            icon(
-                icon,
-                size: 16dp,
+            Icon(
+                glyph: icon,
+                size: 16px,
                 color: disabled ? $StudioTokens.text.disabled : checked ? $StudioTokens.accent.text : $StudioTokens.text.secondary,
                 a11y: .decorative,
                 hit: .none,
-            ) as export part icon: Skin<Paint>
+            ) as export part icon = root: Skin<Paint>
         }
     }
 }

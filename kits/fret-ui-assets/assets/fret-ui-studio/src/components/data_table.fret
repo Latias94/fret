@@ -1,0 +1,174 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioAction } from "./icon_button.fret"
+
+export enum StudioDataTableVariant { Default, Embedded }
+
+export struct StudioDataTableColumn {
+    id: RowKey
+    label: String
+    width: Size = 1fr
+    numeric: Bool = false
+    sortable: Bool = false
+}
+
+export struct StudioDataTableRow {
+    id: RowKey
+    cells: List<StudioDataTableColumn>
+}
+
+skin TableCellSkin(numeric: Bool = false) {
+    pad_x: $StudioTokens.space.md
+    when numeric {
+        direction: .ltr
+        font_family: $StudioTokens.font.mono
+        font_numeric: .tabular
+        text_align: .end
+    }
+}
+
+component TableWindowViewport(height: Size, row_height: Length, label: String) wraps headless::DataTable {
+    col(
+        w: 1fr,
+        h: height,
+        key: "studio_data_table_viewport",
+        row_height: row_height,
+        overflow: .clip,
+        a11y_role: .box,
+        a11y_label: label,
+    ) as export part viewport: Skin<Layout, Paint> {
+        slot row
+    }
+}
+
+export component DataTable(
+    label: String = "Studio data table",
+    variant: StudioDataTableVariant = .Default,
+    row_height: Length = $StudioDensityTokens.density.row,
+    viewport_height: Size = 120dp,
+    columns: List<StudioDataTableColumn> = [],
+    rows: List<StudioDataTableRow>? = null,
+    selected: RowKey? = null,
+    empty: Bool = false,
+    empty_label: String = "No entries",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event sort(column: RowKey)
+
+    col(
+        w: 1fr,
+        overflow: .clip,
+        bg: variant == .Embedded ? $StudioTokens.surface.input : $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        key: "studio_data_table",
+        a11y_role: .table,
+        a11y_label: label,
+    ) as export part table: Skin<Paint> {
+        slot header
+        if len(columns) > 0 {
+            row(
+                w: 1fr,
+                h: clamp(row_height, .fit, 60dp),
+                align_y: .center,
+                bg: $StudioTokens.surface.section,
+                key: "studio_data_table_columns",
+                border_bottom_width: 1px,
+                border_bottom_color: $StudioTokens.border.separator,
+                a11y_role: .row,
+            ) as export part columns: Skin<Paint> {
+                slot columns {
+                    for column in columns key column.id {
+                        frame(
+                            w: column.width,
+                            overflow: .clip,
+                            key: column.id,
+                            a11y_role: .column_header,
+                        ) as part column {
+                            if column.sortable {
+                                StudioAction(label: column.label, icon: $Icons.sort, w: 1fr) {
+                                    on activate => emit self::sort(column.id)
+                                }
+                            } else {
+                                text(
+                                    column.label,
+                                    w: 1fr,
+                                    font_weight: 600,
+                                    skin: TableCellSkin(numeric: column.numeric),
+                                    truncate: true,
+                                    selectable: false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let inline_rows = rows {
+            scroll_view(w: 1fr, h: viewport_height, axis: .y, a11y_label: label)
+                as export part viewport: Skin<Layout, Paint> {
+                col(w: 1fr) {
+                    slot rows {
+                        if empty || len(inline_rows) == 0 {
+                            slot empty {
+                                TableEmpty(label: empty_label)
+                            }
+                        }
+                        for item in inline_rows key item.id {
+                            row(
+                                w: 1fr,
+                                h: clamp(row_height, .fit, 72dp),
+                                align_y: .center,
+                                bg: item.id == selected ? $StudioTokens.accent.subtle : #0000,
+                                a11y_role: .row,
+                                border_bottom_width: 1px,
+                                border_bottom_color: $StudioTokens.border.hairline,
+                            ) as export part row: Skin<Paint> {
+                                slot cell(row: item) {
+                                    for cell in item.cells key cell.id {
+                                        text(
+                                            cell.label,
+                                            w: cell.width,
+                                            skin: TableCellSkin(numeric: cell.numeric),
+                                            truncate: true,
+                                            selectable: true,
+                                            a11y_role: .cell,
+                                        ) as export part cell: Skin<Paint, Typography>
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            TableWindowViewport(height: viewport_height, row_height: row_height, label: label)
+                as export part viewport = viewport: Skin<Layout, Paint> {
+                fill row {
+                    slot row
+                    if empty {
+                        slot empty {
+                            TableEmpty(label: empty_label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component TableEmpty(label: String) {
+    text(
+        label,
+        w: 1fr,
+        pad: $StudioTokens.space.md,
+        color: $StudioTokens.text.secondary,
+        selectable: false,
+    )
+}

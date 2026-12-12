@@ -1,8 +1,8 @@
 use std::sync::OnceLock;
 
 use fret_render::{
-    BgImagePaint, Color, GpuBgImagePayload, Rect, TextureFit, TexturePaint, UvRect,
-    map_bg_image_local_to_uv, map_sprite_local_to_uv,
+    BgImagePaint, Color, GpuBgImagePayload, Rect, TextureFit, TexturePaint, TextureSampling,
+    UvRect, map_bg_image_local_to_uv, map_sprite_local_to_uv,
 };
 
 use crate::CpuRenderError;
@@ -177,7 +177,29 @@ impl Sprite<'_> {
         if !uv.into_iter().all(f32::is_finite) {
             return [0.0; 4];
         }
-        let texel = self.texture.sample(uv, self.texture.sampler);
+        let mut sampler = self.texture.sampler;
+        let uv = if self.paint.sampling == TextureSampling::Nearest {
+            sampler.filter = CpuTextureFilter::Nearest;
+            let edges = [[self.uv.u0, self.uv.u1], [self.uv.v0, self.uv.v1]];
+            std::array::from_fn(|axis| {
+                let [a, b] = edges[axis];
+                let (lo, hi) = (a.min(b), a.max(b));
+                let size = size[axis];
+                // Clamp partial atlas axes to their occupied texels. Full and tiled axes
+                // retain the address mode of the registered sampler.
+                if lo >= 0.0 && hi <= 1.0 && hi - lo < 1.0 {
+                    let first = (lo * size).floor();
+                    let last = ((hi * size).ceil() - 1.0).max(first);
+                    let range = |texel: f32| (texel.clamp(0.0, size - 1.0) + 0.5) / size;
+                    uv[axis].clamp(range(first), range(last))
+                } else {
+                    uv[axis]
+                }
+            })
+        } else {
+            uv
+        };
+        let texel = self.texture.sample(uv, sampler);
         let tint = premultiply(self.tint);
         std::array::from_fn(|i| texel[i] * tint[i])
     }

@@ -174,6 +174,13 @@ component NativeNode(...root: Props<Layout>) { slider(...root) }
 export component App() { col { meter(unit: "kg"); Relay(unit: "kg", width: "host"); NativeNode() } }
 "#;
     clean(&package("app", source));
+    for (node, property) in [
+        ("render_slot(vertex_count: 7)", "vertex_count"),
+        ("icon(icon_path: \"M0 0H4\")", "icon_path"),
+    ] {
+        let output = package("app", &format!("export component App() {{ {node} }}"));
+        rejects(&output, "E205", property);
+    }
     for node in [
         "slider(typo: 1)",
         "NativeNode(typo: 1)",
@@ -565,7 +572,10 @@ export component App() {
         ("Transfer", "from", 0),
         ("Transfer", "to", 1),
     ] {
-        assert!(binders.contains(&(owner, name, ordinal)), "{binders:?}");
+        assert!(
+            binders.contains(&(owner, Some(name), ordinal)),
+            "{binders:?}"
+        );
     }
     for (from, to) in [
         ("close(tab)", "close(unknown: tab)"),
@@ -656,7 +666,7 @@ export component App(can_clear: Bool, current: Number?) {
         "sources", "target", "zone", "external", "kind", "handles", "text", "expanded",
     ] {
         assert!(
-            fields.iter().any(|(_, field, _)| *field == name),
+            fields.iter().any(|(_, field, _)| *field == Some(name)),
             "{fields:?}"
         );
     }
@@ -852,7 +862,7 @@ export component App(integer: Bool, clear: Bool) { Editor(integer: true, allow_e
     ));
 }
 
-fn rom_event_fields<'a>(bundle: &Bundle<'a>) -> Vec<(&'a str, &'a str, u32)> {
+fn rom_event_fields<'a>(bundle: &Bundle<'a>) -> Vec<(&'a str, Option<&'a str>, u32)> {
     let strings = SafeBytes(bundle.require_section(SectionKind::StringAndSymPool));
     let strings_start = 32 + strings.u32_le(0).unwrap() as usize * 8;
     let string = |id: u32| {
@@ -874,7 +884,8 @@ fn rom_event_fields<'a>(bundle: &Bundle<'a>) -> Vec<(&'a str, &'a str, u32)> {
             let words = usize::from(rom.u16_le(offset + 18).unwrap());
             if rom.u16_le(offset) == Some(SyntaxKind::BindField as u16) && words != 0 {
                 assert_eq!(words, 2);
-                let name = string(rom.u32_le(offset + 8).unwrap());
+                let symbol = rom.u32_le(offset + 8).unwrap();
+                let name = (symbol != u32::MAX).then(|| string(symbol));
                 let ordinal = rom.u32_le(offset + 20 + refs * 4).unwrap();
                 fields.push((owner, name, ordinal));
             }
@@ -1184,5 +1195,117 @@ skin RtlPaint { when .rtl { bg: #888 } }
         ".focus_visible",
     ] {
         rejects(&exceeded, "E416", axis);
+    }
+}
+
+const KNOB: &str = r#"{
+    "schema": 1, "package": "studio", "key": "Knob", "positional": "gain",
+    "properties": [
+        {"key":"gain","type":"Number","nullable":false,"required":true,"modes":["fixed","read","write"],"aliases":["dial-gain"]},
+        {"key":"instant","type":"Duration","nullable":false,"modes":["fixed"]},
+        {"key":"rotation","type":"Angle","nullable":false,"modes":["fixed","read"]},
+        {"key":"mode","type":"KnobMode","nullable":false,"modes":["fixed","read"]}
+    ],
+    "property_coercions": [{"property":"instant","runtime":"duration_ms","conversion":"duration-to-ms"}],
+    "parts": [{"id":"dial","min":1,"max":1,"placement":"child"}],
+    "events": [
+        {"key":"change","payload":{"kind":"value","type":"Number","nullable":false}},
+        {"key":"commit","payload":{"kind":"fields","fields":[
+            {"name":"amount","type":"Number","nullable":false},
+            {"name":"from_drag","type":"Bool","nullable":false}
+        ]}}
+    ],
+    "outputs": [
+        {"key":"value","type":"Number","visibility":"public","use":"value"},
+        {"key":"active","type":"Bool","visibility":"public","use":"paint"}
+    ],
+    "variants": [{"id":"KnobMode","cases":[{"name":"fine"}]}],
+    "types": []
+}"#;
+
+#[test]
+fn custom_catalog_types_values_and_emits_native_event_field_names() {
+    let source = r#"
+export component App(duration: Duration = 75ms) {
+    event updated(Number)
+    event committed(amount: Number, drag: Bool)
+    out reading: Number = &knob.value
+    col {
+        Knob &knob(dial_gain: 0.25, instant: 75ms, rotation: 45deg, mode: .fine) {
+            on change(next) => emit self::updated(next)
+            on commit(next, drag) => emit self::committed(amount: next, drag: drag)
+            row as part dial
+        }
+    }
+}
+"#;
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "ui/fret.toml",
+        "[package]\nname='ui'\nversion='1.0.0'\nrole='app'\nentry='src/ui.fret'\n",
+    );
+    fs.insert_text("ui/src/ui.fret", format!("@fret(1)\n{source}"));
+    let catalog = fret_compiler::catalog::ControlCatalog::from_json(KNOB).unwrap();
+    let options = CompileOptions::default();
+    let override_output =
+        fret_compiler::compile_package_with_catalog(&fs, "ui", None, &options, &catalog);
+    assert!(
+        override_output.diagnostics.is_empty(),
+        "{:?}",
+        override_output.diagnostics
+    );
+    fs.insert_text("ui/fret.toml", "[package]\nname='ui'\nversion='1.0.0'\nrole='app'\nentry='src/ui.fret'\n[controls]\ncatalog='schemas/controls.fret-controls.json'\n");
+    fs.insert_text("ui/schemas/controls.fret-controls.json", KNOB);
+    let output = compile_package(&fs, "ui", None, &options);
+    clean(&output);
+    let bundle = Bundle::verify(output.fretb.as_deref().unwrap(), BundleRole::App, None);
+    assert_eq!(
+        rom_event_fields(&bundle),
+        [
+            ("App", None, 0),
+            ("App", Some("amount"), 0),
+            ("App", Some("from_drag"), 1),
+        ]
+    );
+    assert_eq!(output.fretb, override_output.fretb);
+
+    for (before, after, message) in [
+        ("dial_gain: 0.25", r#"dial_gain: "high""#, "expression type"),
+        ("dial_gain: 0.25", "speed: 1.0", "unknown property `speed`"),
+        ("dial_gain: 0.25, ", "", "requires property `gain`"),
+        ("row as part dial", "row", "requires part `dial`"),
+        ("&knob.value", "&knob.active", "unknown output `active`"),
+        (
+            "commit(next, drag)",
+            "commit(moved: drag)",
+            "unknown event payload field",
+        ),
+        (
+            "event updated(Number)",
+            "event updated(Bool)",
+            "expression type",
+        ),
+        ("mode: .fine", "mode: .coarse", "unknown `KnobMode` case"),
+        ("instant: 75ms", "instant: -75ms", "expects Duration"),
+        (
+            "instant: 75ms",
+            "instant: duration",
+            "requires a fixed value",
+        ),
+    ] {
+        fs.insert_text(
+            "ui/src/ui.fret",
+            format!("@fret(1)\n{}", source.replace(before, after)),
+        );
+        let result = compile_package(&fs, "ui", None, &options);
+        assert!(result.fretb.is_none());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|issue| issue.severity == Severity::Error && issue.message.contains(message)),
+            "{after}\n{:?}",
+            result.diagnostics
+        );
     }
 }

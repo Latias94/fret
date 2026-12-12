@@ -200,6 +200,8 @@ export component Main() {
         Default::default(),
     );
     assert!(tree.drain_actions().all(|action| !matches!(action, UiAction::Trigger { source, .. } if source == hold || source == trigger)));
+    layout(&mut tree);
+    assert_eq!(tree.scroll_limit(viewport)[1], 40.0);
 }
 
 #[test]
@@ -385,4 +387,65 @@ export component Main() {
         assert_eq!(tree.layer_surface(popup), (frame > 1).then_some(root));
         assert!(tree.take_spring_load(root).is_none());
     }
+}
+
+#[test]
+fn authored_virtual_recycled_row_restores_visibility_and_settles_pending_reveal() {
+    let (mut runtime, mut tree, mut store, mut mount) = mount_virtual(
+        r#"@fret(1)
+extern readonly rows: VirtualAdapter<u64>
+export component Main() {
+    listbox(key: "list", w: 140px, h: 120px) {
+        scroll_view(w: 140px, h: 120px) as export part content {
+            for item in @virtual(rows, extent: 40px, capacity: 2, overscan: 0) {
+                row(item_key: item, w: 120px, h: 32px) as export part option
+            }
+        }
+    }
+}"#,
+    );
+    let root = mount.root();
+    let list = tree.find_by_key(root, "list").unwrap();
+    let id = runtime.control(list).unwrap();
+    let make_items = |keys: &[u64]| {
+        keys.iter()
+            .map(|&key| CollectionItem::new_typed(key, key.to_string()))
+            .collect()
+    };
+    assert!(runtime.set_collection_items_by_key(&mut tree, id, make_items(&[7, 8, 9])));
+    layout(&mut tree);
+    assert!(tree.set_focus_in(root, list));
+
+    // Filter out key 7 so its authored virtual row is hidden while still owned by the control.
+    assert!(runtime.set_collection_items_by_key(&mut tree, id, make_items(&[8, 9])));
+    assert!(runtime.focus_collection_item_by_key(
+        &mut tree,
+        root,
+        id,
+        &9_u64.into(),
+        SeatId::PRIMARY
+    ));
+    assert_eq!(
+        runtime.collection(id).unwrap().pending_focus_index(&tree),
+        Some(1)
+    );
+
+    // Reconcile the virtual window so the retired hidden slot is recycled in-place for key 9.
+    mount
+        .set_virtual_adapter("rows", window(2, 1..3, 1..3))
+        .unwrap();
+    runtime.flush(&mut tree, &mut store, &mut mount).unwrap();
+    layout(&mut tree);
+
+    assert_eq!(
+        runtime.collection(id).unwrap().pending_focus_index(&tree),
+        None
+    );
+    let active = tree
+        .semantic_node(list)
+        .and_then(|node| node.active_descendant)
+        .expect("recycled row settled as active descendant");
+    assert!(tree.is_available(active));
+    assert!(runtime.part_owner(active).is_some());
+    assert_eq!(runtime.collection(id).unwrap().active_index(), Some(1));
 }

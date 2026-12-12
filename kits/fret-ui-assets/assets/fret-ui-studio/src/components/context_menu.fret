@@ -1,0 +1,487 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioButtonSkin, StudioSelectionSkin } from "./icon_button.fret"
+
+import { StudioPopupSkin } from "./asset_picker_popover.fret"
+
+export enum MenuEntryKind { Command, Checkbox, Radio, Heading }
+
+export struct MenuOption {
+    id: RowKey
+    label: String = ""
+    icon: AssetRef<Icon>? = null
+    shortcut: String? = null
+    disabled: Bool = false
+    separator: Bool = false
+    destructive: Bool = false
+    kind: MenuEntryKind = .Command
+    group: String = ""
+    checked: Bool? = null
+    default_checked: Bool = false
+    close_on_select: Bool? = null
+}
+
+export struct MenuEntry {
+    id: RowKey
+    label: String = ""
+    icon: AssetRef<Icon>? = null
+    shortcut: String? = null
+    disabled: Bool = false
+    separator: Bool = false
+    destructive: Bool = false
+    kind: MenuEntryKind = .Command
+    group: String = ""
+    checked: Bool? = null
+    default_checked: Bool = false
+    close_on_select: Bool? = null
+    items: List<MenuOption> = []
+}
+
+export struct MenuItem {
+    id: RowKey
+    label: String
+    icon: AssetRef<Icon>? = null
+    shortcut: String? = null
+    disabled: Bool = false
+    close_on_select: Bool? = null
+    items: List<MenuEntry> = []
+}
+
+export struct MenuCheckRequest {
+    key: RowKey
+    checked: Bool
+}
+
+keyframes context_menu_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+
+skin MenuTriggerSkin {
+    ...StudioButtonSkin
+    when .open && !.disabled {
+        bg: $StudioTokens.accent.subtle
+        border_color: $StudioTokens.accent.text
+    }
+}
+
+skin MenuRowSkin(destructive: Bool = false) {
+    ...StudioSelectionSkin
+    when destructive && .hover && !.pressed && !.disabled { bg: $StudioTokens.status.danger_tint }
+}
+
+skin MenuCheckSkin {
+    opacity: 0
+    when .checked { opacity: 1 }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+component MenuCaption(
+    label: String,
+    glyph: AssetRef<Icon>? = null,
+    shortcut: String? = null,
+    nested: Bool = false,
+    fit: Bool = false,
+    ink: Color = $StudioTokens.text.primary,
+) {
+    row(w: fit ? .fit : 1fr, align_y: .center, gap: $StudioTokens.space.sm, hit: .none) {
+        if let icon = glyph {
+            Icon(glyph: icon, size: 14dp, a11y: .decorative)
+        }
+        text(label, w: fit ? .fit : 1fr, truncate: !fit, selectable: false, color: ink)
+            as export part label: Skin<Paint, Typography>
+        if let keys = shortcut {
+            text(
+                keys,
+                direction: .ltr,
+                font_numeric: .tabular,
+                font_family: $StudioTokens.font.mono,
+                color: $StudioTokens.text.secondary,
+                selectable: false,
+            ) as export part shortcut: Skin<Paint, Typography>
+        }
+        if nested {
+            icon($Icons.chevron_right, size: 14dp, mirror_rtl: true, a11y: .decorative)
+        }
+    }
+}
+
+component CheckMenuOption(
+    item: MenuOption,
+    close_on_select: Bool?,
+    inout checked: Bool = item.default_checked,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::MenuItemCheckbox {
+    event change(checked: Bool)
+    event select(key: RowKey)
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: MenuRowSkin(destructive: item.destructive),
+        ...root,
+        item_key: item.id,
+        value <=>? checked,
+        default_value: item.default_checked,
+        close_on_select: close_on_select,
+        a11y_label: item.label,
+        disabled: item.disabled,
+    ) {
+        on change(value) => emit self::change(value == true)
+        on click => emit self::select(item.id)
+        icon($Icons.check, size: 14dp, skin: MenuCheckSkin, a11y: .decorative) as part indicator
+        MenuCaption(label: item.label, glyph: item.icon, shortcut: item.shortcut)
+    }
+}
+
+component RadioMenuOption(
+    item: MenuOption,
+    close_on_select: Bool?,
+    inout checked: Bool = item.default_checked,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::MenuItemRadio {
+    event change(checked: Bool)
+    event select(key: RowKey)
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: MenuRowSkin(destructive: item.destructive),
+        ...root,
+        item_key: item.id,
+        value <=>? checked,
+        default_value: item.default_checked,
+        close_on_select: close_on_select,
+        a11y_label: item.label,
+        disabled: item.disabled,
+        group: item.group,
+        host_owned_group: item.checked != null,
+    ) {
+        on change(value) => emit self::change(value == true)
+        on click => emit self::select(item.id)
+        icon(
+            path: "M 12 7 A 5 5 0 1 0 12 17 A 5 5 0 1 0 12 7 Z",
+            view_box: (0.0, 0.0, 24.0, 24.0),
+            stroke_width: 0px,
+            color: $StudioTokens.accent.text,
+            size: 14dp,
+            skin: MenuCheckSkin,
+            a11y: .decorative,
+        ) as part indicator
+        MenuCaption(label: item.label, glyph: item.icon, shortcut: item.shortcut)
+    }
+}
+
+component CheckableMenuOption(
+    item: MenuOption,
+    close_on_select: Bool?,
+    inout checked: Bool = item.default_checked,
+) {
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+
+    if item.kind == .Radio {
+        RadioMenuOption(item: item, close_on_select: close_on_select, checked <=>? checked)
+            as part entry {
+            on change(next) => emit self::check({ key: item.id, checked: next })
+            on select(key) => emit self::select(key)
+        }
+    } else {
+        CheckMenuOption(item: item, close_on_select: close_on_select, checked <=>? checked)
+            as part entry {
+            on change(next) => emit self::check({ key: item.id, checked: next })
+            on select(key) => emit self::select(key)
+        }
+    }
+}
+
+component ActionMenuOption(
+    item: MenuOption,
+    close_on_select: Bool?,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::MenuItem {
+    event select(key: RowKey)
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: MenuRowSkin(destructive: item.destructive),
+        item_key: item.id,
+        ...root,
+        close_on_select: close_on_select,
+        a11y_label: item.label,
+        disabled: item.disabled,
+    ) {
+        on select => emit self::select(item.id)
+        MenuCaption(
+            label: item.label,
+            glyph: item.icon,
+            shortcut: item.shortcut,
+            ink: item.disabled ? $StudioTokens.text.disabled : item.destructive ? $StudioTokens.status.danger : $StudioTokens.text.primary,
+        )
+    }
+}
+
+component MenuLeaf(item: MenuOption, close_on_select: Bool? = null) {
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+    let close = item.close_on_select ?? close_on_select
+
+    if item.separator {
+        frame(
+            w: 1fr,
+            h: 1px,
+            margin_y: $StudioTokens.space.xs,
+            bg: $StudioTokens.border.separator,
+            a11y_role: .separator,
+        ) {}
+    } else if item.kind == .Heading {
+        text(
+            item.label,
+            w: 1fr,
+            pad: $StudioTokens.space.sm,
+            font_weight: 600,
+            color: $StudioTokens.text.secondary,
+            selectable: false,
+        )
+    } else if item.kind == .Checkbox || item.kind == .Radio {
+        if let checked = item.checked {
+            CheckableMenuOption(item: item, close_on_select: close, checked: checked) {
+                on select(key) => emit self::select(key)
+                on check(request) => emit self::check(request)
+            }
+        } else {
+            CheckableMenuOption(item: item, close_on_select: close) {
+                on select(key) => emit self::select(key)
+                on check(request) => emit self::check(request)
+            }
+        }
+    } else {
+        ActionMenuOption(item: item, close_on_select: close) as part entry {
+            on select(key) => emit self::select(key)
+        }
+    }
+}
+
+component MenuFlyout(
+    label: String,
+    item_key: RowKey,
+    glyph: AssetRef<Icon>? = null,
+    shortcut: String? = null,
+    disabled: Bool = false,
+    menu_group: String? = null,
+    nested: Bool = false,
+    inout open: Bool,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Menu {
+    event open()
+    event dismiss()
+
+    col(w: .fit, ...root, open <=>? open, disabled: disabled, menu_group: menu_group) {
+        row(
+            w: nested ? 1fr : .fit,
+            align_y: .center,
+            skin: MenuTriggerSkin,
+            item_key: item_key,
+            a11y_label: label,
+            disabled: disabled,
+        ) as export part trigger: Skin<Paint> {
+            on press => emit self::open()
+            slot trigger {
+                MenuCaption(
+                    label: label,
+                    glyph: glyph,
+                    shortcut: shortcut,
+                    nested: nested,
+                    fit: !nested,
+                )
+            }
+        }
+        scroll_view(
+            w: clamp(176dp, .fit, 320dp),
+            h: clamp(0dp, .fit, 296dp),
+            axis: .y,
+            skin: StudioPopupSkin,
+            a11y_label: label,
+        ) as export part content: Skin<Paint> {
+            on dismiss => emit self::dismiss()
+            slot items
+        }
+    }
+}
+
+fn leaf(entry: MenuEntry) -> MenuOption {
+    {
+        id: entry.id,
+        label: entry.label,
+        icon: entry.icon,
+        shortcut: entry.shortcut,
+        disabled: entry.disabled,
+        separator: entry.separator,
+        destructive: entry.destructive,
+        kind: entry.kind,
+        group: entry.group,
+        checked: entry.checked,
+        default_checked: entry.default_checked,
+        close_on_select: entry.close_on_select,
+    }
+}
+
+component MenuItems(items: List<MenuEntry>, close_on_select: Bool? = null) {
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+
+    for entry in items key entry.id {
+        if len(entry.items) > 0 {
+            MenuFlyout(
+                label: entry.label,
+                item_key: entry.id,
+                glyph: entry.icon,
+                shortcut: entry.shortcut,
+                disabled: entry.disabled,
+                nested: true,
+                w: 1fr,
+            ) as part entry {
+                fill items {
+                    for option in entry.items key option.id {
+                        MenuLeaf(
+                            item: option,
+                            close_on_select: entry.close_on_select ?? close_on_select,
+                        ) {
+                            on select(key) => emit self::select(key)
+                            on check(request) => emit self::check(request)
+                        }
+                    }
+                }
+            }
+        } else {
+            MenuLeaf(item: leaf(entry), close_on_select: close_on_select) {
+                on select(key) => emit self::select(key)
+                on check(request) => emit self::check(request)
+            }
+        }
+    }
+}
+
+export component Submenu(
+    item: MenuItem,
+    close_on_select: Bool? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+
+    MenuFlyout(
+        label: item.label,
+        item_key: item.id,
+        glyph: item.icon,
+        shortcut: item.shortcut,
+        disabled: item.disabled,
+        nested: true,
+        ...root,
+    ) as export part panel = content: Skin<Paint> {
+        fill trigger {
+            slot trigger {
+                MenuCaption(
+                    label: item.label,
+                    glyph: item.icon,
+                    shortcut: item.shortcut,
+                    nested: true,
+                )
+            }
+        }
+        fill items {
+            slot items {
+                MenuItems(
+                    items: item.items,
+                    close_on_select: item.close_on_select ?? close_on_select,
+                ) {
+                    on select(key) => emit self::select(key)
+                    on check(request) => emit self::check(request)
+                }
+            }
+        }
+    }
+}
+
+export component ContextMenu(
+    label: String = "Context menu",
+    menu_group: String? = null,
+    disabled: Bool = false,
+    inout open: Bool,
+    items: List<MenuEntry> = [],
+    close_on_select: Bool? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::ContextMenu {
+    event open()
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+    event dismiss()
+
+    col(w: .fit, ...root, open <=>? open, disabled: disabled, menu_group: menu_group) {
+        row(skin: StudioButtonSkin, align_y: .center, a11y_label: label, disabled: disabled)
+            as export part trigger: Skin<Paint> {
+            on context_menu => {
+                if !disabled {
+                    emit self::open()
+                }
+            }
+            slot target {
+                text(label, color: $StudioTokens.text.primary, selectable: false) {
+                    when .disabled { color: $StudioTokens.text.disabled }
+                }
+            }
+        }
+        scroll_view(
+            key: "context_panel",
+            w: clamp(176dp, .fit, 320dp),
+            h: clamp(0dp, .fit, 296dp),
+            axis: .y,
+            focusable: false,
+            skin: StudioPopupSkin,
+            a11y_label: label,
+        )
+            as export part content: Skin<Paint>
+            @animation(
+                frames: context_menu_exit,
+                duration: 100ms,
+                track: "studio.context_menu.exit",
+                curve: .ease_in,
+                phase: .exit,
+            ) {
+            on dismiss => emit self::dismiss()
+            slot items {
+                MenuItems(items: items, close_on_select: close_on_select) {
+                    on select(key) => emit self::select(key)
+                    on check(request) => emit self::check(request)
+                }
+            }
+        }
+    }
+}
+
+export(package) component StudioBarMenu(
+    item: MenuItem,
+    menu_group: String,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event select(key: RowKey)
+    event check(request: MenuCheckRequest)
+
+    MenuFlyout(
+        label: item.label,
+        item_key: item.id,
+        glyph: item.icon,
+        shortcut: item.shortcut,
+        disabled: item.disabled,
+        menu_group: menu_group,
+        ...root,
+    ) as part entry {
+        fill items {
+            MenuItems(items: item.items, close_on_select: item.close_on_select) {
+                on select(key) => emit self::select(key)
+                on check(request) => emit self::check(request)
+            }
+        }
+    }
+}

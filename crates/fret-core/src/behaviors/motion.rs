@@ -7,7 +7,7 @@ use std::{
 };
 
 use fret_render::{BoxShadow, Color, QuadDecoration};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -15,7 +15,7 @@ use thiserror::Error;
 use super::finite;
 use crate::{
     ChangeSource, ClockDomain, DirtyFlags, EventKind, NodeId, NodeStyle, OccupantId, PseudoState,
-    SeatId, Transform2d, UiTree, UiValue,
+    SeatId, Transform2d, UiTree, UiValue, WakeDemand,
     motion_api::MotionSampleLease,
     tree::{
         accessors, records,
@@ -27,6 +27,8 @@ use crate::{
     value::update,
 };
 
+mod curve;
+use curve::CurveTrack;
 mod flip;
 pub use flip::FlipState;
 mod marker;
@@ -50,7 +52,7 @@ mod material {
                         .timelines
                         .iter()
                         .filter_map(super::AnimationSlot::playing)
-                        .chain(self.exit.as_ref())
+                        .chain(&self.exits)
                         .any(|timeline| {
                             timeline.animation.tracks.iter().any(|track| {
                                 matches!(track.property, MotionProperty::MaterialParam(_))
@@ -102,6 +104,7 @@ pub use marker::{AnimationMarker, MarkerEvent};
 use marker::{MarkerBudget, MarkerCursor, MarkerWindow};
 pub use material::MaterialParam;
 use material::MaterialPlayback;
+use spring::Epsilon;
 pub use spring::SpringState;
 
 records! {
@@ -199,7 +202,7 @@ records! {
         occupant: OccupantId,
         property: MotionProperty,
         spec: TransitionSpec,
-        running: Option<RunningTransition>,
+        running: Option<CurveTrack>,
         remove_shadow_on_end: bool,
         retained_for_reopen: bool,
         temporary: bool,
@@ -210,7 +213,7 @@ records! {
         occupant: Option<OccupantId>,
         resume_from: Option<ResumeSamples>,
         origin: MotionOrigin, started: bool, settled: bool, rate: f32, paused: bool,
-        hold_delay: bool, awaiting_placement: bool,
+        hold_delay: bool, awaiting_placement: bool, delay_deadline: Option<u64>,
     }
     #[derive(Clone, Copy)]
     struct MotionOrigin {
@@ -245,7 +248,7 @@ records! {
     }
     #[derive(Default)]
     struct AnimationPlayer {
-        timelines: SmallVec<[AnimationSlot; 1]>, exit: Option<Timeline>, marker_next: usize,
+        timelines: SmallVec<[AnimationSlot; 1]>, exits: Vec<Timeline>, marker_next: usize,
         manual: SmallVec<[MotionOverride; 4]>,
         animation: ComposedAnimation, sampled: Option<()>,
         base_shadow_absent: [bool; 2], material: Option<Box<MaterialPlayback>>,
@@ -255,23 +258,38 @@ records! {
         AwaitingStyles,
         Animating,
     }
+    #[derive()]
+    struct ExitRegistration {
+        name: Option<SmolStr>, animation: Arc<Animation>,
+    }
     #[derive(Default)]
     struct NodeMotion {
         transitions: SmallVec<[TransitionTrack; 2]>, player: Option<Box<AnimationPlayer>>,
-        exit: Option<Arc<Animation>>, exit_phase: Option<ExitPhase>,
+        exit: Option<Box<SmallVec<[ExitRegistration; 1]>>>, exit_phase: Option<ExitPhase>,
         exit_transition: bool, transitions_suspended: bool,
         frozen: bool, clock: ClockDomain,
     }
     #[derive(Default)]
     pub(crate) struct MotionState {
         reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId>,
-        frame_epoch: Option<u64>,
+        frame_epoch: Option<u64>, catch_up_epoch: Option<u64>, frame_ns: Option<u64>,
+        catching_up: bool, marker_budget: Option<MarkerBudget>, tick_count: u64,
         elapsed: [Duration; 2], frame_start: [Duration; 2], real_dt: f32,
+        invisible_exits: Vec<NodeId>,
+        exit_ancestors: FxHashMap<NodeId, ExitAncestor>,
+        exit_blockers: FxHashSet<NodeId>, exit_walk: Vec<NodeId>,
         pub(crate) transition_epochs: FxHashMap<NodeId, u64>,
         marker_after: Option<NodeId>, starting: BTreeSet<NodeId>,
         pub(crate) text_effect_time: Duration,
         pub(crate) flips: flip::LayoutTransitions,
+        pub(crate) glide_starts: FxHashMap<NodeId, crate::spatial::GlideStart>,
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExitAncestor {
+    opacity: Option<f32>,
+    active: bool,
 }
 
 impl Default for Animation {
@@ -358,7 +376,20 @@ impl Curve {
             Self::Linear => 1.0,
             Self::CubicBezier(x1, y1, x2, y2) => {
                 let [x1, x2] = [x1, x2].map(|x| x.clamp(0.0, 1.0));
-                let t = cubic_parameter(progress, x1, x2).max(f32::EPSILON);
+                if progress == 0.0 {
+                    return if x1 != 0.0 {
+                        y1 / x1
+                    } else if y1 != 0.0 {
+                        f32::INFINITY.copysign(y1)
+                    } else if x2 != 0.0 {
+                        y2 / x2
+                    } else if y2 != 0.0 {
+                        f32::INFINITY.copysign(y2)
+                    } else {
+                        1.0
+                    };
+                }
+                let t = cubic_parameter(progress, x1, x2);
                 let slope = |a, b| {
                     let u = 1.0 - t;
                     u * u * a + 2.0 * u * t * (b - a) + t * t * (1.0 - b)
@@ -366,6 +397,14 @@ impl Curve {
                 finite(slope(y1, y2) / slope(x1, x2))
             }
             _ => 0.0,
+        }
+    }
+
+    fn monotone(self) -> bool {
+        match self {
+            Self::Linear | Self::Steps(..) => true,
+            Self::CubicBezier(_, y1, _, y2) => 0.0 <= y1 && y1 <= y2 && y2 <= 1.0,
+            Self::Spring { damping, .. } => damping >= 1.0,
         }
     }
 }
@@ -433,6 +472,29 @@ fn cubic_parameter(progress: f32, x1: f32, x2: f32) -> f32 {
 type Sample = [f32; 4];
 type ResumeSamples = Box<[(MotionProperty, Sample)]>;
 
+struct KeyframeSegment {
+    start: f32,
+    end: f32,
+    from: Sample,
+    to: Sample,
+    curve: Curve,
+}
+
+impl KeyframeSegment {
+    fn sample(&self, at: f32, duration: f32) -> Sample {
+        if at <= self.start || self.start == self.end {
+            return self.from;
+        }
+        let span = self.end - self.start;
+        mix(
+            self.from,
+            self.to,
+            self.curve
+                .sample_with_duration((at - self.start) / span, duration * span),
+        )
+    }
+}
+
 enum Channel<'a> {
     Color(&'a mut Color),
     Number(&'a mut f32),
@@ -471,13 +533,19 @@ impl Channel<'_> {
                 shadow_channel(&mut shadow, property.field).read()
             }
         }
+        .map(finite)
     }
     fn write(self, [r, g, b, a]: Sample) -> bool {
         match self {
             Self::Color(slot) => update(
                 slot,
                 if a > 1e-6 {
-                    Color::from_linear(r / a, g / a, b / a, a.clamp(0.0, 1.0))
+                    Color::from_linear(
+                        finite(r / a),
+                        finite(g / a),
+                        finite(b / a),
+                        a.clamp(0.0, 1.0),
+                    )
                 } else {
                     Color::TRANSPARENT
                 },
@@ -500,9 +568,18 @@ impl Channel<'_> {
     }
 }
 
+fn finite_color(color: Color) -> Color {
+    let [r, g, b, a] = color.to_array().map(finite);
+    Color::from_linear(r, g, b, a)
+}
+
 accessors! {
     fn scalar(number: f32) -> Sample = [number, 0.0, 0.0, 0.0];
-    fn premultiplied(color: Color) -> Sample = [color.r * color.a, color.g * color.a, color.b * color.a, color.a];
+    fn premultiplied(color: Color) -> Sample = {
+        let Color { r, g, b, a } = finite_color(color);
+        let a = a.clamp(0.0, 1.0);
+        [r * a, g * a, b * a, a]
+    };
     fn mix(from: Sample, to: Sample, t: f32) -> Sample = std::array::from_fn(|i| {
         let delta = to[i] - from[i];
         if delta.is_finite() {
@@ -706,9 +783,10 @@ impl MotionProperty {
                 if MaterialParam::vec4(param.byte_offset()) == Some(param) =>
             {
                 for (index, value) in value.into_iter().enumerate() {
-                    let lane = MaterialParam::float(param.byte_offset() + index as u8 * 4)
-                        .expect("aligned material channel");
-                    visit(Self::MaterialParam(lane), scalar(value));
+                    if let Some(lane) = MaterialParam::float(param.byte_offset() + index as u8 * 4)
+                    {
+                        visit(Self::MaterialParam(lane), scalar(value));
+                    }
                 }
             }
             _ => visit(self, value),
@@ -735,21 +813,39 @@ impl MotionProperty {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum RunningTransition {
-    Timed {
-        from: Sample,
-        to: Sample,
-        elapsed: f32,
-    },
-    Spring([SpringState; 4]),
-}
-
-impl RunningTransition {
-    fn target(self) -> Sample {
+impl MotionProperty {
+    fn convergence(self) -> Epsilon {
         match self {
-            Self::Timed { to, .. } => to,
-            Self::Spring(states) => states.map(|state| state.target),
+            Self::TranslateX
+            | Self::TranslateY
+            | Self::TranslateZ
+            | Self::Perspective
+            | Self::ShadowOffset
+            | Self::ShadowOffsetX
+            | Self::ShadowOffsetY
+            | Self::ShadowBlur
+            | Self::ShadowSpread
+            | Self::InsetShadowOffsetX
+            | Self::InsetShadowOffsetY
+            | Self::InsetShadowBlur
+            | Self::InsetShadowSpread => Epsilon::PIXELS,
+            Self::ScaleX
+            | Self::ScaleY
+            | Self::RotateX
+            | Self::RotateY
+            | Self::Rotation
+            | Self::SkewX
+            | Self::SkewY
+            | Self::OriginX
+            | Self::OriginY => Epsilon::TRANSFORM,
+            Self::Opacity
+            | Self::Background
+            | Self::BorderColor
+            | Self::TextColor
+            | Self::Tint
+            | Self::ShadowColor
+            | Self::InsetShadowColor => Epsilon::COLOR,
+            Self::MaterialParam(_) => Epsilon::VALUE,
         }
     }
 }
@@ -767,63 +863,52 @@ impl TransitionTrack {
             self.running = None;
             return false;
         }
-        let to = self.property.clamp(to);
+        let to = self.property.clamp(to.map(finite));
         if self.running.is_some_and(|track| track.target() == to) {
             return true;
         }
-        let spring = matches!(self.spec.curve, Curve::Spring { .. });
-        self.running = if spring {
-            match self.running {
-                Some(RunningTransition::Spring(mut states)) => {
-                    for (state, target) in states.iter_mut().zip(to) {
-                        state.target = target;
-                    }
-                    (!states.into_iter().all(SpringState::settled))
-                        .then_some(RunningTransition::Spring(states))
-                }
-                _ if from != to => Some(RunningTransition::Spring(std::array::from_fn(|index| {
-                    SpringState::new(from[index], to[index])
-                }))),
-                _ => None,
-            }
-        } else {
-            (from != to).then_some(RunningTransition::Timed {
-                from,
-                to,
-                elapsed: 0.0,
-            })
-        };
+        let mut previous = self.running;
+        if self.temporary
+            && std::mem::take(&mut self.retained_for_reopen)
+            && !matches!(self.spec.curve, Curve::Spring { .. })
+        {
+            // An ending-only declaration supplies the timing for a fresh reopen.
+            previous = None;
+        }
+        self.running = CurveTrack::new(self.spec, from, to, previous, self.property.convergence());
         self.running.is_some()
     }
+
     fn tick(&mut self, dt: f32, reduced: bool) -> Option<Sample> {
-        if reduced {
-            return self.running.take().map(RunningTransition::target);
+        let mut track = self.running?;
+        if reduced || !track.advance(dt) {
+            self.running = None;
+            Some(track.target())
+        } else {
+            self.running = Some(track);
+            Some(track.sample().position)
         }
-        match self.running? {
-            RunningTransition::Spring(mut states) => {
-                let Curve::Spring { response, damping } = self.spec.curve else {
-                    return self.running.take().map(RunningTransition::target);
-                };
-                for state in &mut states {
-                    state.advance(dt, response, damping);
-                }
-                if states.into_iter().all(SpringState::settled) {
-                    self.running = None;
-                    Some(states.map(|state| state.target))
-                } else {
-                    self.running = Some(RunningTransition::Spring(states));
-                    Some(states.map(|state| state.pos))
-                }
-            }
-            RunningTransition::Timed { from, to, elapsed } => {
-                let elapsed = elapsed + dt;
-                let duration = self.spec.duration;
-                self.running =
-                    (elapsed < duration).then_some(RunningTransition::Timed { from, to, elapsed });
-                Some(self.running.map_or(to, |_| {
-                    mix(from, to, self.spec.curve.sample(elapsed / duration))
-                }))
-            }
+    }
+}
+
+impl NodeMotion {
+    fn exit_opacity_transition(&self) -> Option<CurveTrack> {
+        if self.player.as_ref().is_some_and(|player| {
+            player.timelines.iter().any(AnimationSlot::has_playback)
+                || !player.exits.is_empty()
+                || !player.manual.is_empty()
+        }) {
+            return None;
+        }
+        let mut running = self
+            .transitions
+            .iter()
+            .filter(|track| track.running.is_some());
+        let track = running.next()?;
+        if track.property == MotionProperty::Opacity && running.next().is_none() {
+            track.running
+        } else {
+            None
         }
     }
 }
@@ -918,6 +1003,7 @@ impl Timeline {
             paused: false,
             hold_delay: false,
             awaiting_placement: false,
+            delay_deadline: None,
         }
     }
 
@@ -942,6 +1028,38 @@ impl Timeline {
             && (self.snaps(reduced)
                 || self.markers.pending()
                 || !self.held(reduced) && !self.paused && self.rate != 0.0)
+    }
+
+    fn delay_ns(&self) -> Option<u64> {
+        (self.elapsed < 0.0 && self.rate > 0.0)
+            .then(|| (-self.elapsed / f64::from(self.rate) * 1e9).ceil() as u64)
+    }
+
+    fn anchor_delay(&mut self, now: Option<u64>) {
+        self.delay_deadline = now
+            .filter(|_| !self.paused && !self.awaiting_placement && !self.settled)
+            .zip(self.delay_ns())
+            .map(|(now, delay)| now.saturating_add(delay));
+    }
+
+    fn wake(&self, tree: &UiTree, clock: ClockDomain, now: u64) -> WakeDemand {
+        if !self.needs_tick(tree.motion.reduced) {
+            return WakeDemand::Parked;
+        }
+        // Simulation can pause and run at any speed. It has no wall-clock deadline.
+        if clock == ClockDomain::Real
+            && !self.snaps(tree.motion.reduced)
+            && !self.markers.pending()
+            && let Some(delay) = self.delay_ns()
+        {
+            let deadline_ns = self
+                .delay_deadline
+                .unwrap_or_else(|| now.saturating_add(delay));
+            if now < deadline_ns {
+                return WakeDemand::OneShotDeadline { deadline_ns };
+            }
+        }
+        WakeDemand::ContinuousFrame
     }
 
     fn has_interruption_sample(&self, reduced: bool) -> bool {
@@ -1017,6 +1135,11 @@ impl Timeline {
                 elapsed.min(total)
             };
         }
+        if held || self.elapsed >= 0.0 {
+            self.delay_deadline = None;
+        } else if self.delay_deadline.is_none() {
+            self.anchor_delay(Some(tree.frame_monotonic_ns()));
+        }
         if !self.started && !held && (advance || snap) && self.elapsed >= 0.0 {
             self.started = true;
             if origin_current {
@@ -1057,18 +1180,8 @@ impl Timeline {
                 };
         self.settled = reached_edge && !self.markers.pending();
         let changed = self.update_sample(tree.motion.reduced, exit, reached_edge);
-        if self.settled && !reopening && origin_current {
-            if exit && let Some(epoch) = tree.transition_epoch(id) {
-                tree.trigger_transition_completion(
-                    id,
-                    &EventKind::AnimationEnd,
-                    self.origin.source,
-                    self.origin.seat,
-                    epoch,
-                );
-            } else {
-                self.event(tree, id, EventKind::AnimationEnd);
-            }
+        if self.settled && !exit && origin_current {
+            self.event(tree, id, EventKind::AnimationEnd);
         }
         changed || self.settled
     }
@@ -1118,36 +1231,124 @@ impl Timeline {
             return;
         };
         for track in &self.animation.tracks {
-            let initial = if blend {
-                self.resume_from.as_deref().and_then(|values| {
-                    values.iter().find_map(|&(property, sample)| {
-                        (property == track.property).then_some(sample)
-                    })
-                })
-            } else {
-                None
-            };
-            let timing = TransitionSpec {
-                duration: self.animation.duration,
-                curve: self.animation.curve,
-            };
-            let value = match initial {
-                Some(initial) if self.elapsed < 0.0 => Some(initial),
-                Some(initial) if self.animation.direction.reversed(0.0) => {
-                    track.sample_from_end(at, timing, initial)
-                }
-                _ => track.sample(at, timing, initial),
-            };
-            if let Some(value) = value {
+            if let Some(value) = self.sample_track(track, at, blend, self.elapsed < 0.0) {
                 track.property.channels(value, &mut visit);
             }
+        }
+    }
+
+    fn sample_track(
+        &self,
+        track: &KeyframeTrack,
+        at: f32,
+        blend: bool,
+        delayed: bool,
+    ) -> Option<Sample> {
+        let initial = self.resume_sample(track.property, blend);
+        let timing = TransitionSpec {
+            duration: self.animation.duration,
+            curve: self.animation.curve,
+        };
+        match initial {
+            Some(initial) if delayed => Some(initial),
+            Some(initial) if self.animation.direction.reversed(0.0) => {
+                track.sample_from_end(at, timing, initial)
+            }
+            _ => track.sample(at, timing, initial),
+        }
+    }
+
+    fn resume_sample(&self, property: MotionProperty, blend: bool) -> Option<Sample> {
+        self.resume_from
+            .as_deref()
+            .filter(|_| blend)?
+            .iter()
+            .find_map(|&(channel, sample)| (channel == property).then_some(sample))
+    }
+
+    fn translation_endpoints(&self, track: &KeyframeTrack) -> Option<[f32; 2]> {
+        if !self.started || self.settled {
+            return None;
+        }
+        let iteration = self
+            .animation
+            .normalized_time(self.elapsed)
+            .floor()
+            .min(self.animation.iteration_count() - 1.0);
+        let direction = self.animation.direction;
+        let start = self.sample_track(
+            track,
+            direction.progress(iteration, 0.0),
+            iteration == 0.0,
+            false,
+        )?;
+        let rest = self.sample_track(track, direction.progress(iteration, 1.0), false, false)?;
+        Some(if self.rate < 0.0 {
+            [rest[0], start[0]]
+        } else {
+            [start[0], rest[0]]
+        })
+    }
+
+    fn can_retire_exit(&self) -> bool {
+        self.rate > 0.0
+            && !self.paused
+            && self.started
+            && !self.animation.has_remaining_exit_markers(&self.markers)
+    }
+
+    fn opacity_stays_below(&self, track: &KeyframeTrack, ancestor_opacity: f32) -> bool {
+        let Some((at, blending)) = self.sampled else {
+            return false;
+        };
+        let elapsed = self.animation.normalized_time(self.elapsed);
+        let iteration = elapsed.floor();
+        if iteration + 1.0 < self.animation.iteration_count() {
+            return false;
+        }
+        let backwards = self.animation.direction.reversed(iteration);
+        if backwards && blending && self.resume_from.is_some() {
+            // An interrupted reverse exit can have a synthetic segment near its start.
+            return false;
+        }
+        let within = |sample: Sample| {
+            track.property.clamp(sample)[0] * ancestor_opacity < UiTree::EXIT_ALPHA_FLOOR
+        };
+        let fallback = self.animation.curve;
+        if backwards {
+            return track
+                .frames
+                .iter()
+                .enumerate()
+                .all(|(index, (offset, sample))| {
+                    *offset >= at
+                        || track.property.value(sample).is_some_and(within)
+                            && track.stop_curve(index, fallback).monotone()
+                });
+        }
+        let initial = self.resume_sample(track.property, blending);
+        let mut at = at;
+        loop {
+            let Some(segment) = track.segment(at, fallback, initial) else {
+                return false;
+            };
+            if !within(segment.to) || segment.end > at && !segment.curve.monotone() {
+                return false;
+            }
+            if segment.end <= at || segment.end == 1.0 {
+                return true;
+            }
+            at = segment.end;
         }
     }
 }
 
 impl AnimationSlot {
     fn has_playback(&self) -> bool {
-        self.timeline.is_some() || matches!(self.registration, AnimationRegistration::Entrance(_))
+        self.timeline
+            .as_ref()
+            .is_some_and(|timeline| !timeline.settled)
+            || self.awaiting_placement()
     }
 
     fn playing(&self) -> Option<&Timeline> {
@@ -1178,17 +1379,29 @@ impl AnimationPlayer {
             .position(|slot| slot.name.as_deref() == name)
     }
 
+    fn anchor_delays(&mut self, now: Option<u64>) {
+        for timeline in self
+            .timelines
+            .iter_mut()
+            .filter_map(AnimationSlot::playing_mut)
+            .chain(&mut self.exits)
+        {
+            timeline.anchor_delay(now);
+        }
+    }
+
     fn waking_timelines<'a>(
         &'a self,
         tree: &'a UiTree,
         id: NodeId,
-    ) -> impl Iterator<Item = &'a Timeline> {
+    ) -> impl Iterator<Item = (&'a Timeline, bool)> {
         let mut painted = None;
         self.timelines
             .iter()
             .filter_map(AnimationSlot::playing)
-            .chain(self.exit.as_ref())
-            .filter(move |timeline| {
+            .map(|timeline| (timeline, false))
+            .chain(self.exits.iter().map(|timeline| (timeline, true)))
+            .filter(move |(timeline, _)| {
                 timeline.needs_tick(tree.motion.reduced)
                     && timeline.paint_eligible(tree, id, &mut painted)
             })
@@ -1196,7 +1409,7 @@ impl AnimationPlayer {
 
     fn has_timeline(&self) -> bool {
         self.timelines.iter().any(|slot| slot.playing().is_some())
-            || self.exit.as_ref().is_some_and(|exit| !exit.settled)
+            || self.exits.iter().any(|exit| !exit.settled)
     }
 
     fn owns(&self, property: MotionProperty) -> bool {
@@ -1204,6 +1417,39 @@ impl AnimationPlayer {
             .tracks
             .iter()
             .any(|track| track.property == property)
+    }
+
+    fn translation_endpoints(&self, property: MotionProperty) -> Option<[f32; 2]> {
+        if self
+            .manual
+            .iter()
+            .any(|entry| entry.property == property && entry.sample.is_some())
+        {
+            return None;
+        }
+        // Follow the same write priority as compose(), from the last writer back.
+        let exits = self.exits.iter().rev();
+        let (timeline, track) = exits
+            .clone()
+            .filter(|exit| exit.rate >= 0.0)
+            .chain(
+                self.timelines
+                    .iter()
+                    .rev()
+                    .filter_map(AnimationSlot::playing),
+            )
+            .chain(exits.filter(|exit| exit.rate < 0.0))
+            .filter(|timeline| timeline.sampled.is_some())
+            .find_map(|timeline| {
+                let track = timeline
+                    .animation
+                    .tracks
+                    .iter()
+                    .rev()
+                    .find(|track| track.property == property)?;
+                Some((timeline, track))
+            })?;
+        timeline.translation_endpoints(track)
     }
 
     fn record_base(&mut self, property: MotionProperty, value: Sample) -> bool {
@@ -1236,25 +1482,84 @@ impl AnimationPlayer {
         let first = self.marker_next;
         for offset in 0..count {
             let index = (first + offset) % count;
-            if let Some(timeline) = self.timelines[index].playing_mut()
-                && timeline.paint_eligible(tree, id, &mut painted)
-            {
+            if let Some(timeline) = self.timelines[index].playing_mut() {
+                if !timeline.paint_eligible(tree, id, &mut painted) {
+                    timeline.anchor_delay(None);
+                    continue;
+                }
                 let saturated = budget.saturated();
                 changed |= timeline.tick(tree, id, dt, false, budget);
-                busy = busy || timeline.needs_tick(tree.motion.reduced);
+                busy |= timeline.needs_tick(tree.motion.reduced);
                 if !saturated && budget.saturated() {
                     self.marker_next = (index + 1) % count;
                 }
             }
         }
-        if let Some(exit) = &mut self.exit {
+        let (exits_changed, exits_busy) = self.tick_exits(tree, id, dt, budget);
+        (changed || exits_changed, busy || exits_busy)
+    }
+
+    fn exit_running(&self) -> bool {
+        self.exits
+            .iter()
+            .any(|exit| !exit.settled && exit.rate >= 0.0)
+    }
+
+    fn tick_exits(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        dt: f32,
+        budget: &mut MarkerBudget,
+    ) -> (bool, bool) {
+        let origin = self
+            .exits
+            .iter()
+            .find(|exit| !exit.settled && exit.rate >= 0.0)
+            .map(|exit| exit.origin);
+        let mut changed = false;
+        let mut busy = false;
+        for exit in &mut self.exits {
             changed |= exit.tick(tree, id, dt, true, budget);
-            busy = busy || exit.needs_tick(tree.motion.reduced);
-            if exit.settled && exit.rate < 0.0 {
-                self.exit = None;
-            }
+            busy |= exit.needs_tick(tree.motion.reduced);
+        }
+        self.exits.retain(|exit| !exit.settled || exit.rate >= 0.0);
+        if !self.exit_running()
+            && let Some(origin) = origin
+        {
+            tree.complete_exit_animation(id, origin);
         }
         (changed, busy)
+    }
+
+    fn exit_can_retire(&self) -> bool {
+        !self.timelines.iter().any(AnimationSlot::has_playback)
+            && self.manual.is_empty()
+            && self
+                .exits
+                .iter()
+                .filter(|exit| !exit.settled)
+                .all(Timeline::can_retire_exit)
+    }
+
+    fn invisible_exit_origin(&self, ancestor_opacity: f32) -> Option<MotionOrigin> {
+        let active = || self.exits.iter().filter(|exit| !exit.settled);
+        let origin = active().next()?.origin;
+        let (exit, track) = self.exits.iter().rev().find_map(|exit| {
+            let track = exit
+                .animation
+                .tracks
+                .iter()
+                .rev()
+                .find(|t| t.property == MotionProperty::Opacity)?;
+            Some((exit, track))
+        })?;
+        // The fading writer must still own this tail. Other named exit tracks keep
+        // their authored lifetime when the fade has already completed.
+        if exit.settled || !exit.opacity_stays_below(track, ancestor_opacity) {
+            return None;
+        }
+        Some(origin)
     }
 
     fn compose(&mut self, tree: &mut UiTree, id: NodeId, transitions: &[TransitionTrack]) -> bool {
@@ -1274,6 +1579,7 @@ impl AnimationPlayer {
         // A restart keeps its priority while another slot on the node can still play.
         self.timelines.retain(|slot| {
             slot.has_playback()
+                || matches!(slot.registration, AnimationRegistration::Entrance(_))
                 || has_playback && matches!(slot.registration, AnimationRegistration::Restart)
         });
         let channels = &mut self.animation.tracks;
@@ -1310,7 +1616,7 @@ impl AnimationPlayer {
                 next: Some(value),
             });
         };
-        if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate < 0.0) {
+        for exit in self.exits.iter().filter(|exit| exit.rate < 0.0) {
             exit.samples(&mut compose);
         }
         for slot in &self.timelines {
@@ -1318,6 +1624,7 @@ impl AnimationPlayer {
                 timeline.samples(&mut compose);
             } else if let AnimationRegistration::Entrance(entrance) = &slot.registration
                 && entrance.pending_origin.is_some()
+                && !entrance.resume
                 && matches!(
                     entrance.animation.fill,
                     AnimationFill::Backwards | AnimationFill::Both
@@ -1336,7 +1643,7 @@ impl AnimationPlayer {
                 }
             }
         }
-        if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate >= 0.0) {
+        for exit in self.exits.iter().filter(|exit| exit.rate >= 0.0) {
             exit.samples(&mut compose);
         }
         for entry in &self.manual {
@@ -1419,7 +1726,7 @@ impl AnimationPlayer {
     }
 
     fn empty(&self) -> bool {
-        self.timelines.is_empty() && self.exit.is_none() && self.manual.is_empty()
+        self.timelines.is_empty() && self.exits.is_empty() && self.manual.is_empty()
     }
 }
 
@@ -1469,6 +1776,15 @@ impl MotionState {
         replace: bool,
     ) {
         new.opacity = finite(new.opacity).clamp(0.0, 1.0);
+        new.background = finite_color(new.background);
+        new.text_color = finite_color(new.text_color);
+        new.border_color = finite_color(new.border_color);
+        new.tint = finite_color(new.tint);
+        if let Some(decoration) = &mut new.decoration {
+            for shadow in &mut decoration.shadows {
+                shadow.color = finite_color(shadow.color);
+            }
+        }
         let old_shadows = styles
             .decorations
             .get(id)
@@ -1560,6 +1876,7 @@ impl MotionState {
             self.retarget_all(id, |property| Some(property.transform(&mut old)?.read()), new, MotionProperty::transform, false, None);
         pub(crate) fn remove(&mut self, id: NodeId) -> () = {
             self.nodes.remove(&id); self.active.remove(&id); self.starting.remove(&id); self.flips.remove(id);
+            self.glide_starts.remove(&id);
         };
     }
 }
@@ -1582,10 +1899,10 @@ impl NodeMotion {
                 .any(|track| track.property.overlaps(property))
         };
         self.transitions.iter().any(|track| track.property.overlaps(property))
-            || self.exit.as_deref().is_some_and(writes)
+            || self.exit.as_deref().is_some_and(|slots| slots.iter().any(|slot| writes(&slot.animation)))
             || self.player.as_ref().is_some_and(|player| {
                 player.manual.iter().any(|entry| entry.property.overlaps(property))
-                    || player.exit.as_ref().is_some_and(|exit| writes(&exit.animation))
+                    || player.exits.iter().any(|exit| writes(&exit.animation))
                     || player.timelines.iter().any(|slot| {
                         slot.timeline.as_ref().is_some_and(|timeline| writes(&timeline.animation))
                             || matches!(&slot.registration, AnimationRegistration::Entrance(entrance)
@@ -1601,6 +1918,20 @@ impl NodeMotion {
                 .player
                 .as_ref()
                 .is_some_and(|player| player.has_timeline())
+    }
+
+    fn exit_needs_frame(&self) -> bool {
+        self.exit_phase == Some(ExitPhase::AwaitingStyles)
+            || self.exit_phase.is_some()
+                && !self.transitions_running()
+                && self
+                    .player
+                    .as_ref()
+                    .is_none_or(|player| !player.exit_running())
+    }
+
+    fn transitions_need_frame(&self) -> bool {
+        self.transitions_running() || self.exit_phase.is_none() && self.transitions_need_tick()
     }
 
     fn transitions_running(&self) -> bool {
@@ -1634,6 +1965,16 @@ impl NodeMotion {
         }
         changed
     }
+
+    fn settle_exit(&mut self, occupant: Option<OccupantId>) {
+        self.exit_phase = None;
+        for track in &mut self.transitions {
+            track.retained_for_reopen = false;
+            if let Some(occupant) = occupant {
+                track.occupant = occupant;
+            }
+        }
+    }
 }
 
 impl UiTree {
@@ -1665,7 +2006,7 @@ impl UiTree {
                 add(Exit, Some(id));
             }
             if let Some(player) = &node.player {
-                for timeline in player.waking_timelines(self, id) {
+                for (timeline, _) in player.waking_timelines(self, id) {
                     let kind = if timeline.repeats_forever() {
                         RepeatingAnimation
                     } else {
@@ -1682,7 +2023,7 @@ impl UiTree {
             for id in self.node_ids().filter(|&id| on_surface(id)) {
                 if self
                     .bounds(id)
-                    .is_some_and(|bounds| self.motion.flips.affine(id, bounds).is_some())
+                    .is_some_and(|bounds| self.motion.flips.projection(id, bounds).is_some())
                 {
                     add(LayoutTransition, Some(id));
                 }
@@ -1734,30 +2075,52 @@ impl UiTree {
         pub fn text_effect_time(&self) -> f32 = self.motion.text_effect_time.as_secs_f32();
         /// Changes when the runtime's reduced-motion preference changes.
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
-        /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
-        /// Infinite animations only wake while their branch is eligible for paint.
-        pub fn has_active_animations(&self) -> bool = self.scroll_motion.running()
-            || self.has_edge_scroll_work()
-            || self.has_gamepad_work()
-            || self.keymap_needs_frame()
-            || self.has_text_effect_work()
-            || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
-            || self.motion.flips.running() || !self.motion.starting.is_empty() || self.motion.active.iter().any(|&id| {
-            let node = &self.motion.nodes[&id];
-            !node.frozen && (node.exit_phase.is_some() || node.transitions_need_tick()
-                || node.player.as_ref().is_some_and(|player| player.waking_timelines(self, id).next().is_some()))
+        /// Reports retained work that needs continuous frame ticks or caller-driven input timeouts.
+        /// Use [`Self::surface_wake_demand`] to include delayed real-time timelines.
+        pub fn has_active_animations(&self) -> bool = self.has_motion_work(|timeline, clock| {
+            timeline.wake(self, clock, self.frame_monotonic_ns()) == WakeDemand::ContinuousFrame
         });
         /// Applies the host's reduced-motion preference and resamples motion at the current clock time.
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
                 self.motion.preference_revision = crate::tree::next_identity();
-                if let Some(id) = self.focused() { self.reset_caret_blink(id); }
+                let mut after = None;
+                while let Some((seat, id)) = self.next_focused_seat(after) {
+                    after = Some(seat);
+                    self.reset_caret_blink(id);
+                }
                 self.invalidate_visible_text_effects(false);
-                let _ = self.tick_animations(0.0);
+                let _ = self.tick_scroll_motion(0.0);
+                let _ = self.tick_retained_motion([0.0; 2]);
+                let _ = self.tick_text_effects(0.0);
             }
         };
         pub(crate) fn animate_property(&mut self, id: NodeId, prop: MotionProperty, value: &UiValue) -> bool =
             prop.value(value).is_some_and(|value| self.apply_motion(id, prop, value, true));
+    }
+
+    fn has_motion_work(&self, timeline_is_active: impl Fn(&Timeline, ClockDomain) -> bool) -> bool {
+        self.scroll_motion.running()
+            || self.has_edge_scroll_work()
+            || self.has_gamepad_work()
+            || self.keymap_needs_frame()
+            || self.has_text_effect_work()
+            || self
+                .focus_surface(SeatId::PRIMARY)
+                .is_some_and(|root| self.text_selection_scroll_active(root))
+            || self.motion.flips.running()
+            || !self.motion.starting.is_empty()
+            || self.motion.active.iter().any(|&id| {
+                let node = &self.motion.nodes[&id];
+                !node.frozen
+                    && (node.exit_needs_frame()
+                        || node.transitions_need_frame()
+                        || node.player.as_ref().is_some_and(|player| {
+                            player
+                                .waking_timelines(self, id)
+                                .any(|(timeline, _)| timeline_is_active(timeline, node.clock))
+                        }))
+            })
     }
 
     /// Returns the accumulated caller-supplied time for a motion domain.
@@ -1784,12 +2147,76 @@ impl UiTree {
             .map_or(ClockDomain::Real, |node| node.clock)
     }
 
+    pub(crate) fn has_translation_motion(&self) -> bool {
+        self.motion
+            .active
+            .iter()
+            .any(|&id| self.translation_motion_endpoints(id).is_some())
+    }
+
+    pub(crate) fn interrupts_translation(&self, id: NodeId, target: [Option<f32>; 2]) -> bool {
+        let Some(node) = self.motion.nodes.get(&id) else {
+            return false;
+        };
+        [MotionProperty::TranslateX, MotionProperty::TranslateY]
+            .into_iter()
+            .zip(target)
+            .any(|(property, target)| {
+                target.is_some_and(|target| {
+                    node.player
+                        .as_ref()
+                        .is_none_or(|player| !player.owns(property))
+                        && node.transitions.iter().any(|transition| {
+                            transition.property == property
+                                && transition
+                                    .running
+                                    .is_some_and(|track| track.target()[0] != target)
+                        })
+                })
+            })
+    }
+
+    pub(crate) fn translation_motion_endpoints(&self, id: NodeId) -> Option<[[f32; 2]; 2]> {
+        let node = self.motion.nodes.get(&id)?;
+        let mut endpoints = [[0.0; 2]; 2];
+        let mut moving = false;
+        let current = self.transform(id).unwrap_or_default().translate;
+        for (axis, property) in [MotionProperty::TranslateX, MotionProperty::TranslateY]
+            .into_iter()
+            .enumerate()
+        {
+            let poses =
+                if let Some(player) = node.player.as_ref().filter(|player| player.owns(property)) {
+                    player.translation_endpoints(property)
+                } else {
+                    node.transitions
+                        .iter()
+                        .find(|track| track.property == property)
+                        .and_then(|track| track.running)
+                        .map(|track| [track.start().position[0], track.target()[0]])
+                };
+            if let Some([start, rest]) = poses {
+                endpoints[0][axis] = start - current[axis];
+                endpoints[1][axis] = rest - current[axis];
+                moving = true;
+            }
+        }
+        moving.then_some(endpoints)
+    }
+
     /// Selects the delta applied to this node on future ticks. Children own their own domain.
     pub fn set_motion_clock_domain(&mut self, id: NodeId, clock: ClockDomain) {
         if self.kind(id).is_none() || clock == self.motion_clock_domain(id) {
             return;
         }
-        self.motion.nodes.entry(id).or_default().clock = clock;
+        let now = self.frame_monotonic_ns();
+        let node = self.motion.nodes.entry(id).or_default();
+        node.clock = clock;
+        if clock == ClockDomain::Real
+            && let Some(player) = &mut node.player
+        {
+            player.anchor_delays((!node.frozen).then_some(now));
+        }
         self.motion.prune_idle(id);
     }
 
@@ -2067,8 +2494,10 @@ impl UiTree {
             return;
         }
         self.with_node_motion(id, |tree, node| {
-            let player = node.player.as_mut().expect("queued placement animation");
-            let mut budget = MarkerBudget::default();
+            let Some(player) = node.player.as_mut() else {
+                return;
+            };
+            let mut budget = tree.frame_marker_budget();
             for slot in &mut player.timelines {
                 if let Some(timeline) = &mut slot.timeline
                     && timeline.awaiting_placement
@@ -2095,6 +2524,7 @@ impl UiTree {
                 timeline.tick(tree, id, 0.0, false, &mut budget);
                 slot.timeline = Some(timeline);
             }
+            tree.restore_frame_marker_budget(budget);
             node.update_player(tree, id);
         });
     }
@@ -2205,7 +2635,9 @@ impl UiTree {
                 timeline.awaiting_placement = deferred;
                 timeline.hold_delay = hold_delay;
                 if !deferred {
-                    timeline.tick(tree, id, 0.0, false, &mut MarkerBudget::default());
+                    let mut budget = tree.frame_marker_budget();
+                    timeline.tick(tree, id, 0.0, false, &mut budget);
+                    tree.restore_frame_marker_budget(budget);
                 }
                 slot.timeline = Some(timeline);
             }
@@ -2267,7 +2699,7 @@ impl UiTree {
         {
             return None;
         }
-        let serial = NonZeroU64::new(crate::tree::next_identity()).expect("nonzero identity");
+        let serial = NonZeroU64::new(crate::tree::next_identity())?;
         let player = self
             .motion
             .nodes
@@ -2327,7 +2759,9 @@ impl UiTree {
             return false;
         }
         self.with_node_motion(lease.owner.node, |tree, node| {
-            let player = node.player.as_mut().expect("live sample lease");
+            let Some(player) = node.player.as_mut() else {
+                return;
+            };
             player
                 .manual
                 .retain(|entry| entry.lease != Some(lease.serial));
@@ -2397,13 +2831,21 @@ impl UiTree {
 
     /// Leaves the current native animation samples in place for a visually retiring node.
     pub fn freeze_motion_samples(&mut self, id: NodeId) {
-        self.with_node_motion(id, |_, node| node.frozen = true);
+        self.with_node_motion(id, |_, node| {
+            node.frozen = true;
+            if let Some(player) = &mut node.player {
+                player.anchor_delays(None);
+            }
+        });
     }
 
     /// Resumes native animation sampling when a retained exit reopens.
     pub fn resume_motion_samples(&mut self, id: NodeId) {
         self.with_node_motion(id, |tree, node| {
             node.frozen = false;
+            if let Some(player) = &mut node.player {
+                player.anchor_delays(Some(tree.frame_monotonic_ns()));
+            }
             node.update_player(tree, id);
         });
     }
@@ -2464,7 +2906,15 @@ impl UiTree {
         marker: &MarkerEvent,
         subframe_offset_s: f32,
     ) -> bool {
-        match marker {
+        if self
+            .motion
+            .marker_budget
+            .as_ref()
+            .is_some_and(MarkerBudget::saturated)
+        {
+            return false;
+        }
+        let emitted = match marker {
             MarkerEvent::Cue(cue) => self.try_emit_cue_spec(
                 id,
                 crate::input::CueTrigger::AnimationMarker,
@@ -2477,6 +2927,30 @@ impl UiTree {
                 self.emit_trigger(id, *action, None, origin.0, origin.1);
                 true
             }
+        };
+        if let Some(budget) = &mut self.motion.marker_budget {
+            budget.record_external(emitted);
+        }
+        emitted
+    }
+
+    pub(crate) fn resume_motion_cues(&mut self) {
+        if let Some(budget) = &mut self.motion.marker_budget {
+            budget.resume_cues();
+        }
+    }
+
+    fn translation_glide_state(&self, id: NodeId) -> TranslationGlideState {
+        TranslationGlideState {
+            endpoints: self
+                .translation_motion_endpoints(id)
+                .map(|[start, rest]| [start.map(f32::to_bits), rest.map(f32::to_bits)]),
+            glide: self
+                .motion
+                .glide_starts
+                .get(&id)
+                .copied()
+                .map(crate::spatial::GlideStart::bits),
         }
     }
 
@@ -2485,6 +2959,7 @@ impl UiTree {
         id: NodeId,
         run: impl FnOnce(&mut Self, &mut NodeMotion) -> T,
     ) -> T {
+        let before = self.translation_glide_state(id);
         let mut node = self.motion.nodes.remove(&id).unwrap_or_default();
         self.motion.active.remove(&id);
         let result = run(self, &mut node);
@@ -2493,6 +2968,9 @@ impl UiTree {
                 self.motion.active.insert(id);
             }
             self.motion.nodes.insert(id, node);
+        }
+        if self.translation_glide_state(id) != before {
+            self.mark_dirty(id, DirtyFlags::PAINT);
         }
         result
     }
@@ -2503,12 +2981,13 @@ impl UiTree {
         track: Option<&str>,
         control: impl FnOnce(&mut Timeline),
     ) -> bool {
-        let Some(player) = self
-            .motion
-            .nodes
-            .get_mut(&id)
-            .and_then(|node| node.player.as_mut())
-        else {
+        let before = self.translation_glide_state(id);
+        let now = self.frame_monotonic_ns();
+        let painted = self.is_painted(id);
+        let Some(node) = self.motion.nodes.get_mut(&id) else {
+            return false;
+        };
+        let Some(player) = &mut node.player else {
             return false;
         };
         let Some(index) = player.index(track) else {
@@ -2518,6 +2997,12 @@ impl UiTree {
             return false;
         };
         control(timeline);
+        timeline.anchor_delay(
+            (!node.frozen && (!timeline.repeats_forever() || painted)).then_some(now),
+        );
+        if self.translation_glide_state(id) != before {
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
         true
     }
 
@@ -2566,8 +3051,12 @@ impl UiTree {
             return false;
         }
         self.with_node_motion(id, |tree, node| {
-            let player = node.player.as_mut().expect("selected timeline");
-            let index = player.index(track).expect("selected track");
+            let Some(player) = node.player.as_mut() else {
+                return;
+            };
+            let Some(index) = player.index(track) else {
+                return;
+            };
             if let Some(timeline) = &mut player.timelines[index].timeline {
                 timeline.update_sample(tree.motion.reduced, false, false);
             }
@@ -2592,11 +3081,10 @@ impl UiTree {
                         timeline.cancel(tree, id, Some(surface));
                     }
                 }
-                if let Some(exit) = player.exit.take()
-                    && !exit.settled
-                    && exit.rate >= 0.0
-                {
-                    exit.cancel(tree, id, Some(surface));
+                for exit in player.exits.drain(..) {
+                    if !exit.settled && exit.rate >= 0.0 {
+                        exit.cancel(tree, id, Some(surface));
+                    }
                 }
             }
             node.exit_phase = None;
@@ -2616,12 +3104,18 @@ impl UiTree {
         }
     }
 
-    pub(super) fn close_exiting_layer_for_reopen(&mut self, id: NodeId) {
-        self.reverse_exit(id);
-        self.with_node_motion(id, |tree, _| {
-            tree.layers.open_layer_mut(id).unwrap().layer.hide_on_close = false;
-            let _ = tree.close_layer(id);
-        });
+    fn complete_exit_animation(&mut self, id: NodeId, origin: MotionOrigin) {
+        if origin.is_current(self)
+            && let Some(epoch) = self.transition_epoch(id)
+        {
+            self.trigger_transition_completion(
+                id,
+                &EventKind::AnimationEnd,
+                origin.source,
+                origin.seat,
+                epoch,
+            );
+        }
     }
 
     /// Reports whether an exit or timeline remains active, including paused or delayed playback.
@@ -2644,10 +3138,37 @@ impl UiTree {
             .is_some_and(|node| node.exit.is_some() || node.exit_transition)
     }
 
-    /// Registers the finite exit timeline without starting it.
+    /// Registers the default finite exit timeline without starting it.
     pub fn set_exit_animation(&mut self, id: NodeId, animation: Option<Arc<Animation>>) {
+        self.set_exit_animation_slot(id, None, animation);
+    }
+
+    /// Sets or clears a named finite timeline for future exits. Later registered
+    /// slots have priority on shared properties. Replacing a slot preserves its priority.
+    pub fn set_named_exit_animation(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        animation: Option<Arc<Animation>>,
+    ) {
+        self.set_exit_animation_slot(id, Some(name), animation);
+    }
+
+    /// Clears all registered exit timelines. An exit already in progress can finish.
+    pub fn clear_exit_animations(&mut self, id: NodeId) {
+        if let Some(node) = self.motion.nodes.get_mut(&id) {
+            node.exit = None;
+            self.motion.prune_idle(id);
+        }
+    }
+
+    fn set_exit_animation_slot(
+        &mut self,
+        id: NodeId,
+        name: Option<&str>,
+        animation: Option<Arc<Animation>>,
+    ) {
         if self.kind(id).is_none()
-            || animation.is_none() && !self.motion.nodes.contains_key(&id)
             || animation.as_ref().is_some_and(|animation| {
                 animation
                     .tracks
@@ -2657,10 +3178,34 @@ impl UiTree {
         {
             return;
         }
-        self.motion.nodes.entry(id).or_default().exit = animation.filter(|animation| {
+        let valid = animation.filter(|animation| {
             animation.valid() && animation.iterations != AnimationIterations::Infinite
         });
-        self.motion.prune_idle(id);
+        if let Some(animation) = valid {
+            let slots = self
+                .motion
+                .nodes
+                .entry(id)
+                .or_default()
+                .exit
+                .get_or_insert_with(Box::default);
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.name.as_deref() == name) {
+                slot.animation = animation;
+            } else {
+                slots.push(ExitRegistration {
+                    name: name.map(SmolStr::new),
+                    animation,
+                });
+            }
+        } else if let Some(node) = self.motion.nodes.get_mut(&id)
+            && let Some(slots) = &mut node.exit
+        {
+            slots.retain(|slot| slot.name.as_deref() != name);
+            if slots.is_empty() {
+                node.exit = None;
+            }
+            self.motion.prune_idle(id);
+        }
     }
 
     /// Registers a node that can retain itself while `:ending` styles start paint transitions.
@@ -2674,7 +3219,7 @@ impl UiTree {
     }
 
     /// Releases the initial exit hold after resolving `:ending` styles.
-    /// Running transitions and the exit timeline continue to retain the node until they settle.
+    /// Running transitions and exit timelines continue to retain the node until they settle.
     pub fn finish_exit_transition(&mut self, id: NodeId) {
         if let Some(node) = self.motion.nodes.get_mut(&id)
             && node.exit_phase == Some(ExitPhase::AwaitingStyles)
@@ -2719,41 +3264,72 @@ impl UiTree {
         if self.pseudo_state(id).contains(PseudoState::EXITING) {
             return self.animation_running(id);
         }
-        let Some(node) = self.motion.nodes.get(&id) else {
-            return false;
-        };
-        let waits_for_styles =
-            node.exit_transition && !self.motion.reduced && !node.transitions_suspended;
-        if node.exit.is_none() && !waits_for_styles {
+        if !self.can_start_exit_motion(id) {
             return false;
         }
+        self.settle_layer_exit_edits(id);
+        let flags = PseudoState::ENDING | PseudoState::EXITING;
+        self.with_cue_origin((source_kind, seat), |tree| {
+            tree.set_pseudo_state(id, flags, true)
+        });
+        let running = self.start_exit_motion(id, source_kind, seat);
+        if !running && !branch {
+            self.set_pseudo_state(id, flags, false);
+        }
+        running
+    }
+
+    pub(super) fn can_start_exit_motion(&self, id: NodeId) -> bool {
+        self.motion
+            .nodes
+            .get(&id)
+            .is_some_and(|node| node.exit.is_some() || self.waits_for_exit_styles(node))
+    }
+
+    fn waits_for_exit_styles(&self, node: &NodeMotion) -> bool {
+        node.exit_transition && !self.motion.reduced && !node.transitions_suspended
+    }
+
+    pub(super) fn start_exit_motion(
+        &mut self,
+        id: NodeId,
+        source_kind: ChangeSource,
+        seat: SeatId,
+    ) -> bool {
         self.invalidate_exit(id);
         self.motion
             .transition_epochs
             .insert(id, crate::tree::next_identity());
-        let flags = PseudoState::ENDING | PseudoState::EXITING;
         if self.motion.starting.remove(&id) {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
         }
-        // EXITING retires interactive state immediately. Settle blur edits while still live.
-        self.settle_layer_exit_edits(id);
-        self.set_pseudo_state(id, flags, true);
         let origin = MotionOrigin::new(self, source_kind, seat);
-        let running = self.with_node_motion(id, |tree, node| {
+        self.with_node_motion(id, |tree, node| {
+            let waits_for_styles = tree.waits_for_exit_styles(node);
             for track in &mut node.transitions {
                 track.retained_for_reopen = track.running.is_some();
             }
-            if let Some(animation) = node.exit.clone() {
+            if let Some(slots) = &node.exit {
                 let from_live = tree.layers.contains(id)
                     || node
                         .player
                         .as_ref()
                         .is_some_and(|player| !player.animation.tracks.is_empty());
-                let resume_from = from_live.then(|| tree.live_animation_samples(id, &animation));
-                let mut exit = Timeline::new(animation, origin, resume_from, None);
-                exit.tick(tree, id, 0.0, true, &mut MarkerBudget::default());
-                node.player.get_or_insert_with(Box::default).exit =
-                    (!exit.settled || waits_for_styles).then_some(exit);
+                let player = node.player.get_or_insert_with(Box::default);
+                player.exits.clear();
+                player.exits.extend(slots.iter().map(|slot| {
+                    let resume_from =
+                        from_live.then(|| tree.live_animation_samples(id, &slot.animation));
+                    Timeline::new(Arc::clone(&slot.animation), origin, resume_from, None)
+                }));
+                let mut budget = tree.frame_marker_budget();
+                player.tick_exits(tree, id, 0.0, &mut budget);
+                tree.restore_frame_marker_budget(budget);
+                if !waits_for_styles && !player.exit_running() {
+                    player.exits.clear();
+                }
+            } else if let Some(player) = &mut node.player {
+                player.exits.clear();
             }
             if let Some(player) = &mut node.player {
                 for slot in &mut player.timelines {
@@ -2767,7 +3343,7 @@ impl UiTree {
             } else if node
                 .player
                 .as_ref()
-                .is_some_and(|player| player.exit.is_some())
+                .is_some_and(|player| player.exit_running())
             {
                 Some(ExitPhase::Animating)
             } else {
@@ -2775,16 +3351,13 @@ impl UiTree {
             };
             node.update_player(tree, id);
             node.exit_phase.is_some()
-        });
-        if !running && !branch {
-            self.set_pseudo_state(id, flags, false);
-        }
-        running
+        })
     }
 
     /// Cancels an exit and attempts to reopen a retiring layer. Closes a layer whose
     /// presentation can no longer be reopened.
     pub fn cancel_exit(&mut self, id: NodeId) {
+        self.retire_explicit_exit_ticket(id);
         if self.pseudo_state(id).contains(PseudoState::EXITING)
             && let Some(surface) = self.layer_surface(id)
             && let Some(layer) = self.layers.layer(id)
@@ -2804,14 +3377,14 @@ impl UiTree {
         }
         self.with_node_motion(id, |tree, node| {
             if let Some(player) = &mut node.player {
-                player.exit = None;
+                player.exits.clear();
             }
             node.update_player(tree, id);
         });
         self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
     }
 
-    fn reverse_exit(&mut self, id: NodeId) {
+    pub(super) fn reverse_exit(&mut self, id: NodeId) {
         self.invalidate_exit(id);
         if !self.pseudo_state(id).contains(PseudoState::EXITING) {
             return;
@@ -2830,14 +3403,9 @@ impl UiTree {
                 node.transitions
                     .retain(|track| !track.temporary || track.running.is_some());
             }
-            if let Some(player) = &mut node.player
-                && let Some(mut exit) = player.exit.take()
-            {
-                if !exit.settled {
-                    exit.cancel(tree, id, None);
-                }
-                let resume = exit.sampled.is_some();
-                if retained_layer {
+            if let Some(player) = &mut node.player {
+                let resume = player.exits.iter().any(|exit| exit.sampled.is_some());
+                if !player.exits.is_empty() && retained_layer {
                     for slot in &mut player.timelines {
                         if let AnimationRegistration::Entrance(entrance) = &mut slot.registration {
                             entrance.pending_origin.get_or_insert(origin);
@@ -2845,12 +3413,18 @@ impl UiTree {
                         }
                     }
                 }
-                if resume {
+                player.exits.retain_mut(|exit| {
+                    if !exit.settled {
+                        exit.cancel(tree, id, None);
+                    }
+                    if exit.sampled.is_none() {
+                        return false;
+                    }
                     exit.settled = false;
                     exit.rate = -1.0;
                     exit.markers.reposition(exit.elapsed, &exit.animation, true);
-                    player.exit = Some(exit);
-                }
+                    true
+                });
             }
             node.update_player(tree, id);
         });
@@ -2872,13 +3446,75 @@ impl UiTree {
         sim_dt: f32,
     ) -> bool {
         if self.motion.frame_epoch.is_some_and(|last| epoch <= last) {
-            return self.has_active_animations();
+            return self.has_motion_work(|_, _| true);
+        }
+        if self
+            .motion
+            .catch_up_epoch
+            .is_some_and(|pending| pending != epoch)
+        {
+            self.motion.catching_up = false;
         }
         self.motion.frame_epoch = Some(epoch);
-        self.tick_animations_domains(real_dt, sim_dt)
+        self.motion.catch_up_epoch = None;
+        self.tick_motion_frame(real_dt, sim_dt)
     }
 
-    /// Advances motion and input, and reports ongoing work or frame changes.
+    /// Samples an injected frame clock and advances existing tracks before publication.
+    /// The first sample uses the provided step. Subsequent samples advance Real by
+    /// the monotonic difference and Sim by the provided step. Finish this epoch
+    /// with [`Self::tick_animations_domains_for_frame`] and zero additional deltas.
+    pub fn catch_up_frame_clock(&mut self, clock: crate::FrameClockSample) {
+        self.catch_up_frame(clock, true);
+    }
+
+    /// Advances both domains by the supplied step and samples absolute wake deadlines.
+    /// Finish this epoch with [`Self::tick_animations_domains_for_frame`] and zero deltas.
+    pub fn catch_up_frame_step(&mut self, clock: crate::FrameClockSample) {
+        self.catch_up_frame(clock, false);
+    }
+
+    fn catch_up_frame(&mut self, clock: crate::FrameClockSample, wall_clock: bool) {
+        let crate::FrameClockSample {
+            frame_epoch,
+            monotonic_ns,
+            dt_seconds,
+        } = clock;
+        if self
+            .motion
+            .frame_epoch
+            .is_some_and(|last| frame_epoch <= last)
+            || self
+                .motion
+                .catch_up_epoch
+                .is_some_and(|last| frame_epoch <= last)
+        {
+            return;
+        }
+        let now = self
+            .motion
+            .frame_ns
+            .map_or(monotonic_ns, |last| last.max(monotonic_ns));
+        let real_dt = self
+            .motion
+            .frame_ns
+            .replace(now)
+            .filter(|_| wall_clock)
+            .map_or(dt_seconds, |last| {
+                Duration::from_nanos(now - last).as_secs_f32()
+            });
+        if self.motion.catch_up_epoch.is_some() {
+            self.motion.catching_up = false;
+        }
+        self.motion.catch_up_epoch = Some(frame_epoch);
+        self.sample_frame_time(now);
+        if !self.motion.catching_up {
+            let _ = self.catch_up_animations(real_dt, dt_seconds);
+        }
+    }
+
+    /// Advances motion and input, and reports pending work or frame changes.
+    /// Sample [`Self::surface_wake_demand`] for the presenting surface's schedule.
     #[must_use]
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
         self.tick_animations_domains(delta_seconds, delta_seconds)
@@ -2887,38 +3523,142 @@ impl UiTree {
     /// Advances each motion domain by its caller-supplied delta. Input always uses real time.
     #[must_use]
     pub fn tick_animations_domains(&mut self, real_dt: f32, sim_dt: f32) -> bool {
+        let busy = self.tick_motion_frame(real_dt, sim_dt);
+        if let Some(budget) = self.motion.marker_budget.take() {
+            self.motion.marker_after = budget.rotate_after();
+        }
+        busy
+    }
+
+    fn tick_motion_frame(&mut self, real_dt: f32, sim_dt: f32) -> bool {
         self.end_input_frame();
-        let deltas = [real_dt, sim_dt].map(|delta| finite(delta).max(0.0));
-        let dt = deltas[ClockDomain::Real.index()];
-        let reduced = self.reduced_motion();
+        if !std::mem::take(&mut self.motion.catching_up) {
+            self.begin_motion_frame();
+        }
+        let deltas = self.advance_motion_clock(real_dt, sim_dt);
+        let dt = self.motion.real_dt;
+        let mut busy = self.reap_mount_interaction_scopes()
+            | self.reconcile_revoked_transfer_drags()
+            | self.tick_frame_caret(dt)
+            | self.tick_gamepad_navigation()
+            | self.tick_scroll_motion(dt);
+        busy |= self.tick_text_selection_scroll(dt)
+            | self.tick_edge_scroll(dt)
+            | self.tick_safe_corridors()
+            | self.tick_spring_loads()
+            | self.tick_retained_motion(deltas);
+        self.reconcile_active_pointer_hover();
+        busy | self.tick_all_tooltips(dt)
+            | self.tick_keymap(dt)
+            | self.tick_text_effects(deltas[ClockDomain::Real.index()])
+    }
+
+    /// Advances existing motion to the input boundary on separate real and simulation clocks.
+    /// Call before applying new input or style targets, then pass zero additional
+    /// deltas to the normal tick. The normal tick still advances input by the full
+    /// real interval and shares this frame's remaining marker budget.
+    #[must_use]
+    pub fn catch_up_animations(&mut self, real_dt: f32, sim_dt: f32) -> bool {
+        if !self.motion.catching_up {
+            self.begin_motion_frame();
+            self.motion.catching_up = true;
+        }
+        let deltas = self.advance_motion_clock(real_dt, sim_dt);
+        self.tick_retained_motion(deltas)
+            | self.tick_text_effects(deltas[ClockDomain::Real.index()])
+    }
+
+    fn begin_motion_frame(&mut self) {
+        self.motion.tick_count = self.motion.tick_count.wrapping_add(1);
         self.motion.frame_start = self.motion.elapsed;
-        self.motion.real_dt = dt;
+        self.motion.real_dt = 0.0;
+        if let Some(budget) = self.motion.marker_budget {
+            self.motion.marker_after = budget.rotate_after();
+        }
+        self.motion.marker_budget = Some(MarkerBudget::default());
+    }
+
+    fn frame_marker_budget(&self) -> MarkerBudget {
+        self.motion.marker_budget.unwrap_or_default()
+    }
+
+    fn restore_frame_marker_budget(&mut self, budget: MarkerBudget) {
+        if self.motion.marker_budget.is_some() {
+            self.motion.marker_budget = Some(budget);
+        }
+    }
+
+    fn advance_motion_clock(&mut self, real_dt: f32, sim_dt: f32) -> [f32; 2] {
+        let deltas = [real_dt, sim_dt].map(|delta| finite(delta).max(0.0));
+        let real = deltas[ClockDomain::Real.index()];
+        if let Some(budget) = &mut self.motion.marker_budget {
+            budget.sample_interval(self.motion.real_dt, real);
+        }
+        self.motion.real_dt += real;
         for (elapsed, seconds) in self.motion.elapsed.iter_mut().zip(deltas) {
             if let Ok(delta) = Duration::try_from_secs_f32(seconds) {
                 *elapsed = elapsed.saturating_add(delta);
             }
         }
-        let mut busy = self.reap_mount_interaction_scopes()
-            | self.reconcile_revoked_transfer_drags()
-            | self.tick_frame_caret(dt);
+        deltas
+    }
+
+    pub(crate) fn anchor_motion_delays(&mut self, now: u64) {
+        for node in self.motion.nodes.values_mut() {
+            if let Some(player) = node.player.as_mut() {
+                player.anchor_delays((!node.frozen).then_some(now));
+            }
+        }
+    }
+
+    pub(crate) fn refresh_motion_visibility(&mut self, root: NodeId) {
+        if self.motion.active.is_empty() {
+            return;
+        }
+        let now = self.frame_monotonic_ns();
+        let mut nodes = std::mem::take(&mut self.motion.nodes);
+        for &id in &self.motion.active {
+            let Some(node) = nodes.get_mut(&id) else {
+                continue;
+            };
+            if node.frozen || !self.surface_ancestors(id).any(|ancestor| ancestor == root) {
+                continue;
+            }
+            let Some(player) = &mut node.player else {
+                continue;
+            };
+            let mut painted = None;
+            for timeline in player
+                .timelines
+                .iter_mut()
+                .filter_map(AnimationSlot::playing_mut)
+            {
+                if timeline.repeats_forever() && timeline.elapsed < 0.0 {
+                    let eligible = timeline.paint_eligible(self, id, &mut painted);
+                    timeline.anchor_delay(eligible.then_some(now));
+                }
+            }
+        }
+        self.motion.nodes = nodes;
+    }
+
+    fn tick_retained_motion(&mut self, deltas: [f32; 2]) -> bool {
+        let reduced = self.reduced_motion();
+        let mut busy = self.tick_layout_transitions(deltas);
         while let Some(id) = self.motion.starting.pop_first() {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
             busy = true;
         }
-        busy |= self.tick_gamepad_navigation()
-            | self.tick_scroll_motion(dt)
-            | self.tick_layout_transitions(deltas)
-            | self.tick_text_selection_scroll(dt)
-            | self.tick_edge_scroll(dt)
-            | self.tick_safe_corridors()
-            | self.tick_spring_loads();
         let mut nodes = std::mem::take(&mut self.motion.nodes);
         let mut active = std::mem::take(&mut self.motion.active);
         let marker_after = self.motion.marker_after;
         let mut finished_layers = SmallVec::<[_; 2]>::new();
-        let mut budget = MarkerBudget::for_frame(dt);
+        let mut invisible_exits = std::mem::take(&mut self.motion.invisible_exits);
+        let mut budget = self.frame_marker_budget();
         let mut tick_node = |id| {
-            let node = nodes.get_mut(&id).expect("active motion");
+            let Some(node) = nodes.get_mut(&id) else {
+                return false;
+            };
             if node.frozen {
                 return true;
             }
@@ -3009,24 +3749,17 @@ impl UiTree {
             let exit_running = node
                 .player
                 .as_ref()
-                .and_then(|player| player.exit.as_ref())
-                .is_some_and(|exit| !exit.settled);
+                .is_some_and(|player| player.exit_running());
             let transitions_running = node.transitions_running();
             if node.exit_phase.is_some()
                 && !waiting_for_styles
                 && !transitions_running
                 && !exit_running
             {
-                node.exit_phase = None;
-                for track in &mut node.transitions {
-                    track.retained_for_reopen = false;
-                    if let Some(occupant) = occupant {
-                        track.occupant = occupant;
-                    }
-                }
+                node.settle_exit(occupant);
                 if self.layers.contains(id) {
                     if let Some(player) = &mut node.player {
-                        player.exit = None;
+                        player.exits.clear();
                         changed = true;
                     }
                     finished_layers.push(id);
@@ -3035,7 +3768,19 @@ impl UiTree {
             if changed {
                 busy |= node.update_player(self, id);
             }
-            busy |= transitions_running || node.exit_phase.is_some() || timelines_running;
+            if node.exit_phase == Some(ExitPhase::Animating)
+                && transitions_running != exit_running
+                && if transitions_running {
+                    node.exit_opacity_transition().is_some()
+                } else {
+                    node.player
+                        .as_deref()
+                        .is_some_and(AnimationPlayer::exit_can_retire)
+                }
+            {
+                invisible_exits.push(id);
+            }
+            busy |= transitions_running || node.exit_needs_frame() || timelines_running;
             let keep_active = node.running();
             if node.is_empty() {
                 nodes.remove(&id);
@@ -3058,14 +3803,168 @@ impl UiTree {
         }
         self.motion.nodes = nodes;
         self.motion.active = active;
-        self.motion.marker_after = budget.rotate_after();
+        if self.motion.marker_budget.is_some() {
+            self.restore_frame_marker_budget(budget);
+        } else {
+            self.motion.marker_after = budget.rotate_after();
+        }
+        busy |= self.retire_invisible_exits(&mut invisible_exits, &mut finished_layers);
+        self.motion.invisible_exits = invisible_exits;
         for id in finished_layers {
             let _ = self.finish_layer_exit(id);
             self.set_pseudo_state(id, PseudoState::ENDING | PseudoState::EXITING, false);
             busy = true;
         }
-        self.reconcile_active_pointer_hover();
-        busy | self.tick_all_tooltips(dt) | self.tick_keymap(dt) | self.tick_text_effects(dt)
+        busy
+    }
+
+    fn retire_invisible_exits(
+        &mut self,
+        candidates: &mut Vec<NodeId>,
+        finished_layers: &mut SmallVec<[NodeId; 2]>,
+    ) -> bool {
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut ancestors = std::mem::take(&mut self.motion.exit_ancestors);
+        let mut walk = std::mem::take(&mut self.motion.exit_walk);
+        candidates.retain(|&id| {
+            let context = self.exit_ancestor_context(id, &mut ancestors, &mut walk);
+            let Some(opacity) = context.opacity else {
+                return false;
+            };
+            if context.active || self.styles.flags[id].opacity * opacity >= Self::EXIT_ALPHA_FLOOR {
+                return false;
+            }
+            let node = &self.motion.nodes[&id];
+            if let Some(track) = node.exit_opacity_transition() {
+                let ceiling = f64::from(Self::EXIT_ALPHA_FLOOR) / f64::from(opacity);
+                track.scalar_tail_below(ceiling)
+            } else {
+                node.player
+                    .as_ref()
+                    .and_then(|player| player.invisible_exit_origin(opacity))
+                    .is_some()
+            }
+        });
+
+        let mut blocked = std::mem::take(&mut self.motion.exit_blockers);
+        let mut changed = false;
+        if !candidates.is_empty() {
+            // A lexical ancestor needs to be marked once, regardless of how many
+            // active tracks or separately presented layers it contains.
+            let independent = self
+                .motion
+                .active
+                .iter()
+                .copied()
+                .chain(self.layers.paint_order().map(|layer| layer.root));
+            for node in self
+                .motion
+                .flips
+                .active_nodes()
+                .map(Some)
+                .chain(independent.map(|node| self.parent(node)))
+            {
+                for ancestor in std::iter::successors(node, |&node| self.parent(node)) {
+                    if !blocked.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
+            for id in candidates.drain(..) {
+                if blocked.contains(&id) || !self.exit_subtree_respects_alpha(id, &mut walk) {
+                    continue;
+                }
+                let opacity = self
+                    .route_parent(id)
+                    .and_then(|parent| ancestors.get(&parent)?.opacity)
+                    .unwrap_or(1.0);
+                if self.retire_invisible_exit(id, opacity) {
+                    if self.layers.contains(id) {
+                        finished_layers.push(id);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        blocked.clear();
+        ancestors.clear();
+        self.motion.exit_blockers = blocked;
+        self.motion.exit_ancestors = ancestors;
+        self.motion.exit_walk = walk;
+        changed
+    }
+
+    fn exit_ancestor_context(
+        &self,
+        id: NodeId,
+        cache: &mut FxHashMap<NodeId, ExitAncestor>,
+        walk: &mut Vec<NodeId>,
+    ) -> ExitAncestor {
+        let mut context = ExitAncestor {
+            opacity: Some(1.0),
+            active: false,
+        };
+        for ancestor in self.ancestors(id).skip(1) {
+            if let Some(&known) = cache.get(&ancestor) {
+                context = known;
+                break;
+            }
+            walk.push(ancestor);
+        }
+        for ancestor in walk.drain(..).rev() {
+            context.opacity = context
+                .opacity
+                .zip(self.exit_alpha_factor(ancestor))
+                .map(|(a, b)| a * b);
+            context.active |= self
+                .motion
+                .nodes
+                .get(&ancestor)
+                .is_some_and(NodeMotion::running);
+            cache.insert(ancestor, context);
+        }
+        context
+    }
+
+    fn retire_invisible_exit(&mut self, id: NodeId, ancestor_opacity: f32) -> bool {
+        self.with_node_motion(id, |tree, node| {
+            if let Some(target) = node
+                .transitions
+                .iter_mut()
+                .find_map(|track| track.running.take())
+                .map(CurveTrack::target)
+            {
+                tree.apply_motion(id, MotionProperty::Opacity, target, false);
+                if let Some(epoch) = tree.transition_epoch(id) {
+                    tree.trigger_transition_completion(
+                        id,
+                        &EventKind::TransitionEnd,
+                        ChangeSource::Programmatic,
+                        tree.event_seat(),
+                        epoch,
+                    );
+                }
+            } else {
+                let Some(player) = node.player.as_mut() else {
+                    return false;
+                };
+                let Some(origin) = player.invisible_exit_origin(ancestor_opacity) else {
+                    return false;
+                };
+                for exit in &mut player.exits {
+                    exit.settled = true;
+                }
+                tree.complete_exit_animation(id, origin);
+                if tree.layers.contains(id) {
+                    player.exits.clear();
+                    node.update_player(tree, id);
+                }
+            }
+            node.settle_exit(tree.occupant_id(id));
+            true
+        })
     }
 
     fn tick_text_effects(&mut self, delta_seconds: f32) -> bool {
@@ -3094,23 +3993,53 @@ impl UiTree {
         if let MotionProperty::MaterialParam(param) = prop {
             return self.write_material_sample(id, param, value);
         }
+        let target = match prop {
+            MotionProperty::TranslateX => [Some(value[0]), None],
+            MotionProperty::TranslateY => [None, Some(value[0])],
+            _ => [None; 2],
+        };
+        let glide_before =
+            (retarget && target != [None; 2]).then(|| self.translation_glide_state(id));
+        if retarget && target != [None; 2] {
+            let moving = self.translation_motion_endpoints(id).is_some();
+            if self.interrupts_translation(id, target) {
+                self.retain_glide_start(id);
+            } else if !moving && !self.motion.flips.contains(id) {
+                self.motion.glide_starts.remove(&id);
+            }
+        }
         let mut transform = self.transform(id).unwrap_or_default();
         let channel = prop
             .transform(&mut transform)
             .or_else(|| prop.retained(&mut self.styles, id));
         let Some(channel) = channel else { return false };
         if retarget && self.motion.retarget(id, prop, channel.read(), value) {
+            if glide_before.is_some_and(|before| self.translation_glide_state(id) != before) {
+                self.mark_dirty(id, DirtyFlags::PAINT);
+            }
             return true;
         }
         if retarget && !prop.spatial() || !channel.write(prop.clamp(value)) {
+            if glide_before.is_some_and(|before| self.translation_glide_state(id) != before) {
+                self.mark_dirty(id, DirtyFlags::PAINT);
+            }
             return false;
         }
         if prop.spatial() {
             return self.write_transform(id, transform);
         }
+        if prop == MotionProperty::TextColor {
+            self.invalidate_projected_foreground(id);
+        }
         self.mark_dirty(id, DirtyFlags::PAINT);
         true
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct TranslationGlideState {
+    endpoints: Option<[[u32; 2]; 2]>,
+    glide: Option<([u32; 3], [u32; 4])>,
 }
 
 impl KeyframeTrack {
@@ -3184,42 +4113,72 @@ impl KeyframeTrack {
     }
 
     fn sample(&self, at: f32, timing: TransitionSpec, initial: Option<Sample>) -> Option<Sample> {
+        Some(
+            self.segment(at, timing.curve, initial)?
+                .sample(at, timing.duration),
+        )
+    }
+
+    fn segment(
+        &self,
+        at: f32,
+        fallback: Curve,
+        initial: Option<Sample>,
+    ) -> Option<KeyframeSegment> {
         let next = self.frames.partition_point(|(time, _)| *time <= at);
         let index = next.saturating_sub(1);
         let (start, from) = self.frames.get(index)?;
         let from = self.property.value(from)?;
         if let Some(initial) = initial {
             if next == 0 {
-                let progress = timing
-                    .curve
-                    .sample_with_duration(at / start, timing.duration * start);
-                return Some(mix(initial, from, progress));
+                return Some(KeyframeSegment {
+                    start: 0.0,
+                    end: *start,
+                    from: initial,
+                    to: from,
+                    curve: fallback,
+                });
             }
             if *start == 0.0 && self.frames.len() == 1 {
-                let curve = self.stop_curve(index, timing.curve);
-                return Some(mix(
-                    initial,
-                    from,
-                    curve.sample_with_duration(at, timing.duration),
-                ));
+                return Some(KeyframeSegment {
+                    start: 0.0,
+                    end: 1.0,
+                    from: initial,
+                    to: from,
+                    curve: self.stop_curve(index, fallback),
+                });
             }
+        }
+        if next == 0 {
+            return Some(KeyframeSegment {
+                start: 0.0,
+                end: *start,
+                from,
+                to: from,
+                curve: Curve::Linear,
+            });
         }
         let from = if next == 1 && *start == 0.0 && self.frames.len() > 1 {
             initial.unwrap_or(from)
         } else {
             from
         };
-        if let Some((end, to)) = self.frames.get(next)
-            && at > *start
-            && end > start
-        {
-            let span = end - start;
-            let progress = self
-                .stop_curve(index, timing.curve)
-                .sample_with_duration((at - start) / span, timing.duration * span);
-            return Some(mix(from, self.property.value(to)?, progress));
-        }
-        Some(from)
+        let (end, to, curve) = if let Some((end, to)) = self.frames.get(next) {
+            (
+                *end,
+                self.property.value(to)?,
+                self.stop_curve(index, fallback),
+            )
+        } else {
+            (1.0, from, Curve::Linear)
+        };
+        Some(KeyframeSegment {
+            start: *start,
+            end,
+            from,
+            to,
+            curve,
+        })
     }
 
     fn sample_from_end(&self, at: f32, timing: TransitionSpec, initial: Sample) -> Option<Sample> {
@@ -3268,6 +4227,46 @@ mod tests {
     };
 
     use super::{Animation, Curve, KeyframeTrack, MotionProperty, TransitionSpec};
+
+    #[test]
+    fn transparent_exits_with_own_markers_skip_the_active_ancestor_pass() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, Default::default());
+        let animation = std::sync::Arc::new(Animation {
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, 1.0.into()), (0.1, 0.0.into())],
+                )
+                .unwrap(),
+            ],
+            markers: vec![AnimationMarker {
+                offset: 0.9,
+                event: MarkerEvent::Emit(ActionId(51)),
+            }],
+            ..Animation::default()
+        });
+        let nodes: Vec<_> = (0..256)
+            .map(|_| {
+                let node = tree
+                    .spawn_child(root, NodeKind::Box, Default::default())
+                    .unwrap();
+                tree.set_exit_animation(node, Some(animation.clone()));
+                assert!(tree.start_exit(node));
+                node
+            })
+            .collect();
+        assert!(tree.tick_animations(0.25));
+        assert_eq!(tree.motion.exit_ancestors.capacity(), 0);
+        assert_eq!(tree.motion.exit_blockers.capacity(), 0);
+        assert!(
+            nodes
+                .into_iter()
+                .all(|id| tree.styles.flags[id].opacity == 0.0 && tree.animation_running(id))
+        );
+        let _ = tree.tick_animations(0.75);
+        assert_eq!(tree.drain_actions().count(), 256);
+    }
 
     fn slide() -> Animation {
         Animation {
@@ -3724,5 +4723,79 @@ mod tests {
         let _ = tree.tick_animations(1.0);
         assert!(tree.motion.nodes.is_empty());
         assert!(tree.motion.active.is_empty());
+    }
+
+    #[test]
+    fn backwards_fill_entrance_does_not_clobber_mid_exit_reversal_before_placement() {
+        let mut tree = UiTree::new();
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let popup = tree
+            .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let layer = Layer::new(popup, LayerKind::Menu).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+        });
+        let enter = Animation {
+            duration: 0.4,
+            fill: super::AnimationFill::Backwards,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(0.0)), (1.0, UiValue::F64(1.0))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        };
+        let exit = Animation {
+            duration: 0.4,
+            tracks: vec![
+                KeyframeTrack::new(
+                    MotionProperty::Opacity,
+                    vec![(0.0, UiValue::F64(1.0)), (1.0, UiValue::F64(0.0))],
+                )
+                .unwrap(),
+            ],
+            ..Animation::default()
+        };
+        tree.park_layer(popup).unwrap();
+        tree.defer_animation(popup, enter, ChangeSource::Programmatic, SeatId(0));
+        tree.set_exit_animation(popup, Some(exit.into()));
+
+        let viewport = ViewportMetrics::new([240.0, 120.0]);
+        tree.open_layer(surface, layer).unwrap();
+        tree.layout(LayoutPass::new(viewport));
+        let _ = tree.tick_animations(0.4);
+        assert!((tree.style(popup).unwrap().opacity - 1.0).abs() < 1e-4);
+
+        assert!(tree.start_exit(popup));
+        assert!(tree.tick_animations(0.2));
+        let mid_exit = tree.style(popup).unwrap().opacity;
+        assert!(
+            (mid_exit - 0.5).abs() < 0.05,
+            "expected mid-exit opacity ~0.5, got {mid_exit}"
+        );
+
+        // Cancelling the exit arms deferred entrance with resume=true.
+        // Backwards fill must not snap opacity back to 0.0 before placement starts the entrance.
+        tree.cancel_exit(popup);
+        let pre_placement = tree.style(popup).unwrap().opacity;
+        assert!(
+            (pre_placement - mid_exit).abs() < 1e-3,
+            "backwards fill clobbered mid-exit opacity: {mid_exit} -> {pre_placement}"
+        );
+
+        tree.start_deferred_animation(popup);
+        let after_start = tree.style(popup).unwrap().opacity;
+        assert!(
+            after_start >= mid_exit - 1e-3,
+            "resumed entrance dipped below mid-exit opacity: {mid_exit} -> {after_start}"
+        );
+        assert!(tree.tick_animations(0.2));
+        let resumed = tree.style(popup).unwrap().opacity;
+        assert!(
+            resumed > mid_exit && resumed <= 1.0,
+            "resumed entrance failed to advance toward 1.0: mid={mid_exit}, resumed={resumed}"
+        );
     }
 }

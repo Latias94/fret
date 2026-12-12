@@ -13,7 +13,7 @@ import { ColorPickerView } from "./color_picker_popover.fret"
 
 import { PropertyRow, studio_aligned_labels } from "./property_row.fret"
 
-import { ScrubAxis, ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
+import { ScrubAxis, ScrubField, ScrubNumber, StudioInputSkin } from "./scrub_number.fret"
 
 import { WorkbenchColorPicker } from "./workbench_color_picker.fret"
 
@@ -87,6 +87,7 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
     event change(value: Bool?)
 
     row(w: 1fr, value: value, disabled: disabled) {
+        on change(next) => emit self::change(next)
         row(
             w: $StudioDensityTokens.density.input,
             h: $StudioDensityTokens.density.input,
@@ -97,6 +98,14 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
             a11y_description: reason,
             border: { width: 1px, color: $StudioTokens.border.control },
         ) as part trigger {
+            when value == true { bg: $StudioTokens.accent.primary }
+            when .focus_visible {
+                outline: {
+                    width: 2px,
+                    offset: -2px,
+                    color: value == true ? $StudioTokens.text.on_accent : $StudioTokens.border.focus,
+                }
+            }
             if value == true {
                 icon($Icons.check, size: 14dp, a11y: .decorative) as part glyph
             } else if value == null {
@@ -108,16 +117,12 @@ component InspectorCheckbox(label: String, value: Bool?, disabled: Bool, reason:
 
 skin InspectorOptionSkin(high_contrast: Bool) {
     ...StudioSelectionSkin
-    when high_contrast {
-        border_width: 0px
-        border_start_width: 4px
-        border_color: #0000
-        when .active {
-            bg: $StudioTokens.surface.hover
-            border_width: 0px
-            border_color: $StudioTokens.border.focus
-            when .selected { bg: $StudioTokens.accent.subtle }
-        }
+    border: { width: 0px, color: #0000 }
+    border_start_width: high_contrast ? 4px : 0px
+    when .selected { box_shadow: { inset: true, spread: 2px, color: $StudioTokens.accent.primary } }
+    when .active {
+        bg: $StudioTokens.surface.hover
+        border_color: $StudioTokens.border.focus
     }
 }
 
@@ -131,6 +136,7 @@ component InspectorChoiceField(
     event change(value: RowKey?)
 
     col(w: 1fr, value: value, disabled: disabled) {
+        on change(next) => emit self::change(next)
         row(
             w: 1fr,
             align_y: .center,
@@ -175,6 +181,7 @@ component InspectorTextField(
     event change(value: String)
 
     col(w: 1fr, value: value, readonly: read_only) {
+        on change(next) => emit self::change(next)
         text_input(
             w: 1fr,
             skin: StudioInputSkin,
@@ -242,7 +249,7 @@ component InspectorFieldEditor(field: InspectorField) {
             .Color(color) => {
                 let default_picker_view: ColorPickerView = {
                     linear: color,
-                    plane_color: color ?? #FF0000,
+                    plane_color: color ?? $StudioTokens.picker.hue_red,
                 }
                 WorkbenchColorPicker(
                     label: field.label,
@@ -273,15 +280,19 @@ component InspectorFieldEditor(field: InspectorField) {
                 }
             }
         }
-        for channel in field.channels key channel.id {
-            InspectorChannelField(
-                channel: channel,
-                field_label: field.label,
-                read_only: read_only,
-            ) {
-                on change(value) => emit self::edit(
-                    { field: field.id, channel: channel.id, value: .Number(value) },
-                )
+        if len(field.channels) > 0 {
+            flow(w: 100%, wrap: true, gap: $StudioTokens.space.xs) {
+                for channel in field.channels key channel.id {
+                    InspectorChannelField(
+                        channel: channel,
+                        field_label: field.label,
+                        read_only: read_only,
+                    ) {
+                        on change(value) => emit self::edit(
+                            { field: field.id, channel: channel.id, value: .Number(value) },
+                        )
+                    }
+                }
             }
         }
     }
@@ -290,14 +301,19 @@ component InspectorFieldEditor(field: InspectorField) {
 component InspectorChannelField(channel: InspectorChannel, field_label: String, read_only: Bool) {
     event change(value: Number?)
 
-    ScrubNumber(
+    ScrubField(
         value: channel.value,
-        label: channel.label,
-        axis: channel.axis,
-        accessible_name: channel.label == "" ? field_label : f"{field_label} {channel.label}",
-        reason: channel.reason,
-        read_only: read_only || channel.read_only,
-        scrub_group: field_label,
+        allow_empty: true,
+        settings: {
+            label: channel.label,
+            axis: channel.axis,
+            accessible_name: channel.label == "" ? field_label : f"{field_label} {channel.label}",
+            reason: channel.reason,
+            read_only: read_only || channel.read_only,
+            scrub_group: field_label,
+            compact: true,
+        },
+        w: clamp(max(54dp, 3.375rem), 1fr, .unbounded),
     ) {
         on change(value) => emit self::change(value)
     }
@@ -352,7 +368,13 @@ export component WorkbenchInspector(
                 w: 1fr,
                 gap: $StudioTokens.space.sm,
                 pad_x: $StudioTokens.space.sm,
-                split_scope: { ratio: label_ratio, min: 72dp, max: 180dp, min_field: 112dp },
+                split_scope: {
+                    ratio: label_ratio,
+                    min: 72dp,
+                    max: 180dp,
+                    min_field: 112dp,
+                    leaf_min: 0dp,
+                },
             ) as export part sections: Skin<Paint> {
                 provide studio_aligned_labels: true
                 if len(model.groups) == 0 {
@@ -370,7 +392,7 @@ export component WorkbenchInspector(
                             for field in group.fields key field.id {
                                 PropertyRow(
                                     label: field.label,
-                                    overridden: field.status.overridden,
+                                    overridden: field.status.overridden || field.status.mixed,
                                     mixed: field.status.mixed,
                                     can_reset: field.path != null,
                                     read_only: field.status.read_only || field.status.driven,

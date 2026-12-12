@@ -59,7 +59,6 @@ impl BaseRuntime {
         };
         let mut consumed = false;
         let mut click_through_dismissed = false;
-        let mut dismissed: SmallVec<[NodeId; 4]> = SmallVec::new();
         for attempt in attempts {
             if let Some(owner) = self.part_owner(attempt.root) {
                 let click_through = input
@@ -79,7 +78,6 @@ impl BaseRuntime {
                 } else {
                     consumed |= handled;
                 }
-                dismissed.push(attempt.root);
             }
         }
         let seat = input.seat;
@@ -110,7 +108,7 @@ impl BaseRuntime {
             if matches!(&control.behavior, Behavior::Layers(layers)
                 if (layers.truncation.is_some() || layers.hover.waiting_for_group)
                     && layers.hover.interested() && !layers.presented(input.tree)
-                    && layers.surface(input.tree, control.root) == input.surface)
+                    && self.floating.surface(input.tree, control.root, layers.content) == input.surface)
                 && !ids.contains(&id)
             {
                 ids.push(id);
@@ -158,20 +156,30 @@ impl BaseRuntime {
             if layers.at_edge() {
                 consumed |= self.route_drawer_swipe(input, id, now);
             } else if layers.hover_kind()
-                && layers.surface(input.tree, control.root) == input.surface
+                && self
+                    .floating
+                    .surface(input.tree, control.root, layers.content)
+                    == input.surface
                 && let (Some(trigger), Some(content)) = (trigger, content)
             {
                 let presented = layers.presented(input.tree);
                 let hover = &mut layers.hover;
                 let interested = hover.interested();
                 hover.sample(input.tree, input.surface, now);
+                if let InputEvent::PointerMove { id, .. } = *input.event
+                    && hover.close_deadline.is_some_and(|deadline| now < deadline)
+                    && let Some(opening) = self.floating.opening(input.tree, content)
+                {
+                    input
+                        .tree
+                        .resume_floating_hover(opening, (input.pointer_device, id));
+                }
                 hover.update_pointer(
                     input,
                     (trigger, content),
                     layers.kind != ControlKind::Tooltip || nearest_tooltip == Some(id),
                     !layers.interactive,
-                    layer_live(input.tree, content),
-                    (now, layers.delay, layers.close_delay),
+                    (now, layers.delay),
                 );
                 if !matches!(input.event, InputEvent::PointerMove { .. }) {
                     hover.reconcile_interest(
@@ -232,6 +240,7 @@ impl BaseRuntime {
                             source: input.source(),
                         },
                         ChangeReason::TriggerToggle,
+                        control.generation,
                     ) {
                         self.request_layer_close(input.tree, input.store, id, trigger, intent);
                     }
@@ -242,36 +251,6 @@ impl BaseRuntime {
                     hover_ids.push((hover.interested(), id));
                 } else if interested != hover.interested() || passive_motion && hover.interested() {
                     self.project(input.tree, id);
-                }
-            } else if !input.cleanup_only
-                && layers.kind == ControlKind::Popover
-                && layers.dismiss_blur
-                && let (Some(trigger), Some(content), Some(before), after) = (
-                    trigger,
-                    content,
-                    input.before,
-                    input.tree.focused_for_seat(seat),
-                )
-                && Some(before) != after
-                && !dismissed.contains(&content)
-                && !input.tree.has_pending_outside_press(content)
-                && layer_live(input.tree, content)
-                && in_layer_branch(input.tree, input.surface, before, trigger, content)
-                && after.is_none_or(|after| {
-                    !in_layer_branch(input.tree, input.surface, after, trigger, content)
-                })
-            {
-                let origin = EditOrigin {
-                    target: content,
-                    surface: input.surface,
-                    seat,
-                    source: input.source(),
-                };
-                if let Some(intent) = DismissIntent::new(input.tree, origin, ChangeReason::Blur) {
-                    consumed |= !matches!(
-                        self.request_layer_close(input.tree, input.store, id, content, intent),
-                        LayerDismiss::Rejected
-                    );
                 }
             }
         }
@@ -372,6 +351,7 @@ impl BaseRuntime {
                     source: release.lease.pointer().source(),
                 },
                 ChangeReason::Drag,
+                self.controls[id].generation,
             );
             let proposed = close.is_some_and(|intent| {
                 matches!(
@@ -407,11 +387,11 @@ impl BaseRuntime {
         self.activate_layers(
             tree,
             store,
-            origin.surface,
             id,
-            anchor,
-            origin.seat,
-            origin.source,
+            EditOrigin {
+                target: anchor,
+                ..origin
+            },
         )
     }
 
@@ -463,34 +443,4 @@ impl BaseRuntime {
         )
         .is_some()
     }
-}
-
-fn in_layer_branch(
-    tree: &UiTree,
-    surface: NodeId,
-    node: NodeId,
-    trigger: NodeId,
-    content: NodeId,
-) -> bool {
-    if within(tree, node, trigger) || within(tree, node, content) {
-        return true;
-    }
-    let mut layers = tree.layers().paint_order_in(surface);
-    let Some(mut child) = layers.rfind(|layer| within(tree, node, layer.root)) else {
-        return false;
-    };
-    while let Some(parent) = child.parent_layer {
-        if parent == content {
-            return true;
-        }
-        let Some(next) = tree
-            .layers()
-            .paint_order_in(surface)
-            .find(|layer| layer.root == parent)
-        else {
-            return false;
-        };
-        child = next;
-    }
-    false
 }

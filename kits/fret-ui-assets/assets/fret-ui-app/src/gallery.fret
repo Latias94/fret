@@ -1,0 +1,707 @@
+@fret(1)
+import "./core.fret"
+
+import { AppControl } from "./components/button.fret"
+
+import { DataTable, DataTableColumn, DataTableRow } from "./components/data_table.fret"
+
+import { DataGrid, GridTileSkin } from "./components/data_grid.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+extern readonly quality_options: List<ChoiceItem>? = "gallery.quality_options"
+
+extern readonly workspace_tab_items: List<TabItem>? = "gallery.tabs"
+
+extern readonly export_option_items: List<AccordionItem>? = "gallery.accordion"
+
+extern readonly workspace_menu_items: List<MenuItem>? = "gallery.menu_items"
+
+extern readonly export_columns: List<DataTableColumn>? = "gallery.export_columns"
+
+extern readonly export_rows: List<DataTableRow>? = "gallery.exports"
+
+extern readonly older_export_rows: List<DataTableRow>? = "gallery.older_exports"
+
+extern readonly motion_playing: Bool? = "showcase.motion_playing"
+
+extern readonly motion_ms: Int? = "showcase.motion_ms"
+
+extern readonly motion_progress: Number? = "showcase.motion_progress"
+
+extern readonly motion_target: Number? = "showcase.motion_target"
+
+extern readonly palette_visible: Bool? = "showcase.palette_open"
+
+extern readonly palette_shortcut: String? = "showcase.palette_shortcut"
+
+extern readonly palette_results: List<CommandItem>? = "showcase.palette_results"
+
+extern preview_password: Secret<String> = "gallery.password"
+
+state export_open: Bool = false
+
+state confirm_open: Bool = false
+
+state workspace_notes: String = "Keep a copy of the approved preview."
+
+state export_page: Int = 1
+
+action gallery_apply() = "gallery.apply"
+
+action gallery_password_submit() = "gallery.password.submit"
+
+action gallery_confirm_open() = "gallery.confirm.open"
+
+action gallery_confirm_cancel() = "gallery.confirm.cancel"
+
+action gallery_confirm_apply() = "gallery.confirm.apply"
+
+action gallery_export() = "gallery.export"
+
+action gallery_export_cancel() = "gallery.export.cancel"
+
+action gallery_export_confirm() = "gallery.export.confirm"
+
+action gallery_menu_select(RowKey) = "gallery.menu.select"
+
+action gallery_toast_preview() = "gallery.toast.preview"
+
+action gallery_motion_play() = "gallery.motion.play"
+
+action gallery_motion_reverse() = "gallery.motion.reverse"
+
+action gallery_motion_step() = "gallery.motion.step"
+
+action gallery_motion_sample(String) = "gallery.motion.sample"
+
+action fret_ui_app_command_export_png() = "fret-ui-app.command.export-png"
+
+action fret_ui_app_command_export_jpeg() = "fret-ui-app.command.export-jpeg"
+
+action showcase_palette_open() = "showcase.palette.open"
+
+action showcase_palette_dismiss() = "showcase.palette.dismiss"
+
+action showcase_palette_pick(RowKey) = "showcase.palette.pick"
+
+keymap GalleryShortcuts {
+    @shortcut("Primary+Shift+P", showcase_palette_open)
+}
+
+const default_quality: List<ChoiceItem> = [
+    { id: 1, label: "Draft" },
+    { id: 2, label: "Balanced" },
+    { id: 3, label: "High" },
+]
+
+const gallery_sections: List<ChoiceItem> = [
+    { id: 1, label: "Workspace" },
+    { id: 2, label: "Craft" },
+    { id: 3, label: "Collections" },
+]
+
+const default_tabs: List<TabItem> = [
+    { id: 1, label: "Overview", content: "Current preview" },
+    { id: 2, label: "History", content: "Recent exports" },
+]
+
+const default_accordion: List<AccordionItem> = [
+    { id: 1, label: "Preview", content: "PNG · sRGB · 1920 × 1080" },
+    { id: 2, label: "Output", content: "Keep the approved preview." },
+]
+
+const default_menu: List<MenuItem> = [
+    { id: 1, label: "Export", icon: $Icons.arrow_right, shortcut: "Ctrl+E" },
+    { id: 2, separator: true },
+    {
+        id: 3,
+        label: "Display",
+        items: [{ id: 4, label: "Show grid", kind: "checkbox", default_checked: true }],
+    },
+    { id: 5, label: "Delete draft", icon: $Icons.trash, variant: "destructive" },
+]
+
+const default_columns: List<DataTableColumn> = [
+    { id: 1, label: "Export" },
+    { id: 2, label: "Format" },
+    { id: 3, label: "State" },
+]
+
+const default_exports: List<DataTableRow> = [
+    {
+        id: 1,
+        cells: [{ id: 1, label: "Review.png" }, { id: 2, label: "PNG" }, { id: 3, label: "Ready" }],
+    },
+    {
+        id: 2,
+        cells: [{ id: 1, label: "Draft.jpeg" }, { id: 2, label: "JPEG" }, { id: 3, label: "Saved" }],
+    },
+]
+
+const older_exports: List<DataTableRow> = [
+    {
+        id: 3,
+        cells: [{ id: 1, label: "Cover.png" }, { id: 2, label: "PNG" }, { id: 3, label: "Saved" }],
+    },
+]
+
+const default_commands: List<CommandItem> = [
+    { id: 1, label: "Export project", shortcut: "Ctrl+E" },
+    { id: 2, label: "Project settings", detail: "Workspace" },
+    { id: 3, label: "Open recent exports" },
+]
+
+// The gallery keeps the host's String render-quality setting while the other
+// choice examples use typed RowKey channels.
+component RenderQuality(inout selected: String? = "Balanced") wraps headless::RadioGroup {
+    col(
+        gap: $AppTokens.space.xs,
+        value <=>? selected,
+        a11y_label: "Render quality",
+        orientation: "vertical",
+    ) {
+        text("Render quality", font_weight: 500, selectable: false)
+        for quality in ["Draft", "Balanced", "High"] key quality {
+            row &option(skin: AppControl, align_y: .center, item_key: quality, a11y_label: quality)
+                as part item {
+                frame(
+                    size: 16px,
+                    radius: $AppTokens.radius.pill,
+                    border: { width: 1px, color: $AppTokens.border.strong },
+                    bg: $AppTokens.surface.input,
+                    a11y: .decorative,
+                    hit: .none,
+                ) @visual_from(&option, .checked) {
+                    when .checked {
+                        bg: $AppTokens.accent.selection
+                        border_color: $AppTokens.accent.selection
+                    }
+                    frame(
+                        key: "radio_dot",
+                        size: 8px,
+                        anchor: .center,
+                        radius: $AppTokens.radius.pill,
+                        bg: $AppTokens.text.on_selection,
+                        opacity: 0.0,
+                        a11y: .decorative,
+                    ) @visual_from(&option, .checked) {
+                        when .checked { opacity: 1.0 }
+                    }
+                }
+                text(quality, selectable: false)
+            }
+        }
+    }
+}
+
+component RecentExport(name: String, detail: String, label: String, tone: StatusTone) {
+    row(
+        w: 100%,
+        align_y: .center,
+        gap: $AppTokens.space.sm,
+        pad_y: $AppTokens.space.sm,
+        border_bottom: { width: 1px, color: $AppTokens.border.subtle },
+    ) {
+        Icon(glyph: $Icons.file, size: 20px, color: $AppTokens.text.muted, a11y: .decorative)
+        col(w: 1fr, gap: $AppTokens.space.xs) {
+            text(name, selectable: true)
+            text(
+                detail,
+                text_style: $AppTokens.font.code,
+                color: $AppTokens.text.secondary,
+                selectable: true,
+            )
+        }
+        Badge(label: label, tone: tone)
+    }
+}
+
+component GalleryWorkspace(inout selected_render_quality: String? = null) {
+    state project_name: String = "Atlas"
+    state samples: Number? = 8.0
+    state show_grid: Bool? = false
+    state autosave: Bool = true
+    state preview_scale: Number = 50.0
+    state quality: RowKey? = 2
+    state preview_mode: RowKey? = 1
+    state render_quality: String? = "Balanced"
+    state asset_choice: RowKey? = 1
+    state file_search: String = ""
+    col(key: "workspace_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
+        text(
+            t("fret-ui-app-gallery-workspace"),
+            key: "gallery_section_title",
+            w: 100%,
+            font_size: $AppTokens.font.size_xl,
+            font_weight: 600,
+            role: .heading,
+            overflow_wrap: .anywhere,
+            selectable: false,
+        )
+        text(
+            "Configure the Atlas preview and review its recent exports.",
+            color: $AppTokens.text.secondary,
+            selectable: true,
+        )
+        flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.lg) {
+            col(w: clamp(280dp, 1fr, 640dp), gap: $AppTokens.space.lg) {
+                Frame(title: "Project settings") {
+                    FramePanel() {
+                        Form(
+                            label: "Project settings",
+                            show_label: false,
+                            show_submit: true,
+                            submit_label: "Apply settings",
+                        ) {
+                            on submit => emit gallery_apply()
+                            Input(
+                                label: "Project name",
+                                description: "Shown on exported previews.",
+                                required: true,
+                                required_message: "Enter a project name.",
+                                value <=> project_name,
+                            )
+                            row(w: 100%, gap: $AppTokens.space.sm) {
+                                NumberField(
+                                    label: "Samples",
+                                    value <=> samples,
+                                    min: 1,
+                                    max: 64,
+                                    w: 1fr,
+                                )
+                                Select(
+                                    label: "Quality",
+                                    value <=> quality,
+                                    options: quality_options ?? default_quality,
+                                    w: 1fr,
+                                )
+                            }
+                            Slider::<Number>(
+                                label: "Preview scale",
+                                value <=> preview_scale,
+                                min: 25.0,
+                                max: 100.0,
+                            )
+                            Fieldset() {
+                                Checkbox(label: "Show grid", checked <=> show_grid)
+                                Switch(label: "Auto-save", checked <=> autosave)
+                            }
+                            Button(label: "Publish preview", variant: .Outline, disabled: true)
+                        }
+                    }
+                }
+                Card(title: "Review settings", show_footer: false) {
+                    TextArea(value <=> workspace_notes, label: "Review notes")
+                    Separator(label: "Access")
+                    PasswordInput(
+                        value <=> preview_password,
+                        label: "Preview password",
+                        show_submit: true,
+                    ) {
+                        on submit => emit gallery_password_submit()
+                    }
+                    ConfirmDialog(
+                        open <=> confirm_open,
+                        title: "Clear review notes?",
+                        description: "This removes the notes in this workspace.",
+                        trigger_label: "Clear notes",
+                        request_open: true,
+                        request_cancel: true,
+                        confirm_label: "Clear notes",
+                        destructive: true,
+                    ) {
+                        on open => emit gallery_confirm_open()
+                        on cancel => emit gallery_confirm_cancel()
+                        on confirm => emit gallery_confirm_apply()
+                    }
+                }
+            }
+            col(w: clamp(280dp, 1fr, 480dp), gap: $AppTokens.space.lg) {
+                CardFrame(title: "Recent exports") {
+                    fill footer {
+                        Dialog(
+                            open <=> export_open,
+                            title: "Export project",
+                            trigger_label: "Export project…",
+                            description: "Create a snapshot for review.",
+                            confirm_label: "Export",
+                            request_open: true,
+                            request_close: true,
+                            request_dismiss: true,
+                            show_cancel: true,
+                            show_confirm: true,
+                        ) {
+                            on open => emit gallery_export()
+                            on close => emit gallery_export_cancel()
+                            on dismiss => emit gallery_export_cancel()
+                            on confirm => emit gallery_export_confirm()
+                        }
+                    }
+                    SearchInput(query <=> file_search, label: "Find exports")
+                    if file_search == "" || file_search == "png" || file_search == "Review.png" {
+                        RecentExport(
+                            name: "Review.png",
+                            detail: "PNG · 1920 × 1080",
+                            label: "Ready",
+                            tone: .Success,
+                        )
+                    }
+                    if file_search == "" || file_search == "jpeg" || file_search == "Draft.jpeg" {
+                        RecentExport(
+                            name: "Draft.jpeg",
+                            detail: "JPEG · 960 × 540",
+                            label: "Saved",
+                            tone: .Neutral,
+                        )
+                    }
+                    if file_search != "" && file_search != "png" && file_search != "jpeg" && file_search != "Review.png" && file_search != "Draft.jpeg" {
+                        EmptyState(title: "No matching exports")
+                    }
+
+                }
+                Card(title: "Preview choices", show_footer: false) {
+                    SegmentedControl(
+                        items: [{ id: 1, label: "Overview" }, { id: 2, label: "History" }],
+                        selected <=> preview_mode,
+                        label: "Preview view",
+                    )
+                    RenderQuality(selected <=>? selected_render_quality ?? render_quality)
+                    Combobox(
+                        items: quality_options ?? default_quality,
+                        value <=> asset_choice,
+                        label: "Preview quality",
+                    )
+                }
+            }
+        }
+    }
+}
+
+component DensitySample(size: ButtonSize, label: String) {
+    col(w: 1fr, gap: $AppTokens.space.sm) {
+        text(label, color: $AppTokens.text.secondary, selectable: false)
+        Button(label: "Primary", size: size)
+        Button(label: "Outline", size: size, variant: .Outline)
+        Button(label: "Loading", size: size, loading: true)
+        Button(label: "Disabled", size: size, disabled: true)
+        Button(label: "Delete", size: size, variant: .Destructive)
+    }
+}
+
+component GalleryCraft() {
+    state draft_open: Bool = false
+    state sheet_open: Bool = false
+    state drawer_open: Bool = false
+    state details_open: Bool = false
+    state workspace_tab: RowKey? = 1
+    state expanded: RowKey? = 1
+    state transfer_active: Bool = false
+    state include_metadata: Bool = true
+    col(w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
+        text(
+            t("fret-ui-app-gallery-craft"),
+            key: "gallery_section_title",
+            w: 100%,
+            font_size: $AppTokens.font.size_xl,
+            font_weight: 600,
+            role: .heading,
+            overflow_wrap: .anywhere,
+            selectable: false,
+        )
+        text(
+            "Compare control sizes and inspect overlay transitions at a fixed time.",
+            color: $AppTokens.text.secondary,
+            selectable: true,
+        )
+        flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.lg) {
+            col(w: clamp(280dp, 1fr, 640dp), gap: $AppTokens.space.lg) {
+                CardFrame(title: "Control states", show_footer: false) {
+                    flow(w: 100%, wrap: true, gap: $AppTokens.space.md) {
+                        DensitySample(size: .Sm, label: "Small")
+                        DensitySample(size: .Md, label: "Medium")
+                        DensitySample(size: .Lg, label: "Large")
+                    }
+                }
+                Card(title: "Disclosure and feedback", show_footer: false) {
+                    Tabs(items: workspace_tab_items ?? default_tabs, selected <=> workspace_tab)
+                    Accordion::<RowKey?>(
+                        items: export_option_items ?? default_accordion,
+                        expanded <=> expanded,
+                    )
+                    Collapsible(open <=> details_open, label: "Color management") {
+                        text("Exports use the current display profile.", selectable: true)
+                    }
+                    ProgressBar(label: "Preview export", value: 64.0)
+                    Meter(label: "Preview cache", value: 72.0)
+                    Switch(label: "Show transfer activity", checked <=> transfer_active)
+                    if transfer_active {
+                        Spinner(label: "Preparing preview", show_label: true)
+                    }
+                }
+            }
+            col(w: clamp(280dp, 1fr, 480dp), gap: $AppTokens.space.lg) {
+                CardFrame(title: "Overlay lab", show_footer: false) {
+                    flow(dir: .row, wrap: true, gap: $AppTokens.space.sm) {
+                        Popover(
+                            open <=> draft_open,
+                            trigger_label: "Draft details",
+                            title: "Live draft",
+                            description: "Edits stay in this workspace until you export.",
+                        )
+                        Tooltip(
+                            trigger_label: "Preview help",
+                            message: "Changes appear in the next preview.",
+                        )
+                        Menu(
+                            title: "Workspace actions",
+                            trigger_label: "Actions",
+                            items: workspace_menu_items ?? default_menu,
+                        ) {
+                            on select(key) => emit gallery_menu_select(key)
+                        }
+                        Sheet(
+                            open <=> sheet_open,
+                            title: "Export details",
+                            trigger_label: "Sheet",
+                        ) {
+                            text("PNG · sRGB · 1920 × 1080", selectable: true)
+                        }
+                        Drawer(
+                            open <=> drawer_open,
+                            title: "Output options",
+                            trigger_label: "Drawer",
+                        ) {
+                            Switch(label: "Embed metadata", checked <=> include_metadata)
+                        }
+                        HoverCard(
+                            trigger_label: "Profile",
+                            title: "Atlas workspace",
+                            description: "The current preview profile is sRGB.",
+                        )
+                    }
+                    Alert(
+                        title: "Local preview",
+                        description: "Exports use the current display profile.",
+                        tone: .Info,
+                        show_actions: false,
+                    )
+                    Button(label: "Send sample notification", size: .Sm, variant: .Outline) {
+                        on activate => emit gallery_toast_preview()
+                    }
+                }
+                CardFrame(title: "Motion preview", show_footer: false) {
+                    row(w: 100%, align_y: .center, gap: $AppTokens.space.sm) {
+                        text(
+                            "Entrance and exit",
+                            w: 1fr,
+                            color: $AppTokens.text.secondary,
+                            selectable: false,
+                        )
+                        text(
+                            f"{motion_ms ?? 200} / 200 ms",
+                            text_style: $AppTokens.font.code,
+                            role: .status,
+                            selectable: false,
+                        )
+                    }
+                    stack(
+                        w: 100%,
+                        h: 102dp,
+                        pad: $AppTokens.space.md,
+                        radius: $AppTokens.radius.md,
+                        bg: $AppTokens.surface.elevated,
+                    ) {
+                        frame(
+                            anchor: .center,
+                            skin: OverlaySurfaceSkin,
+                            opacity: $env.prefers_reduced_motion ? motion_target ?? 1.0 : motion_progress ?? 1.0,
+                            scale: $env.prefers_reduced_motion ? 1.0 : 0.97 + 0.03 * (
+                                motion_progress ?? 1.0
+                            ),
+                        ) {
+                            Badge(label: "Preview ready", tone: .Success)
+                        }
+                    }
+                    flow(dir: .row, wrap: true, gap: $AppTokens.space.xs) {
+                        Button(
+                            label: motion_playing == true ? "Pause" : "Play",
+                            size: .Sm,
+                            variant: .Outline,
+                        ) {
+                            on activate => emit gallery_motion_play()
+                        }
+                        Button(label: "Reverse", size: .Sm, variant: .Outline) {
+                            on activate => emit gallery_motion_reverse()
+                        }
+                        Button(label: "Next frame", size: .Sm, variant: .Ghost) {
+                            on activate => emit gallery_motion_step()
+                        }
+                        for time in ["0", "16", "75", "150", "200"] key time {
+                            Button(label: f"{time} ms", size: .Xs, variant: .Ghost) {
+                                on activate => emit gallery_motion_sample(time)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component GalleryCollections(hosted_collections: Bool) {
+    col(key: "collections_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
+        text(
+            t("fret-ui-app-gallery-collections"),
+            key: "gallery_section_title",
+            w: 100%,
+            font_size: $AppTokens.font.size_xl,
+            font_weight: 600,
+            role: .heading,
+            overflow_wrap: .anywhere,
+            selectable: false,
+        )
+        text(
+            "Review output files and choose assets for the next preview.",
+            color: $AppTokens.text.secondary,
+            selectable: true,
+        )
+        flow(w: 100%, dir: .row, wrap: true, gap: $AppTokens.space.lg) {
+            CardFrame(title: "Export history", show_footer: false, w: clamp(280dp, 1fr, 640dp)) {
+                Toolbar(label: "Export actions") {
+                    Button(label: "Export PNG", size: .Sm, variant: .Outline)
+                        as part item = trigger {
+                        on activate => emit fret_ui_app_command_export_png()
+                    }
+                    Button(label: "Export JPEG", size: .Sm, variant: .Outline)
+                        as part item = trigger {
+                        on activate => emit fret_ui_app_command_export_jpeg()
+                    }
+                }
+                DataTable(
+                    variant: .Card,
+                    show_header: false,
+                    row_height: 32,
+                    viewport_height: 96,
+                    columns: export_columns ?? default_columns,
+                    rows: hosted_collections ? null : export_page == 2 ? older_export_rows ?? older_exports : export_rows ?? default_exports,
+                    selected: export_page == 1 ? 1 : 3,
+                )
+                Pagination(page <=> export_page, page_count: 2)
+            }
+            col(w: clamp(280dp, 1fr, 480dp), gap: $AppTokens.space.lg) {
+                CardFrame(title: "Preview assets", show_footer: false) {
+                    DataGrid(
+                        tile_width: 120,
+                        tile_height: 72,
+                        viewport_height: 148,
+                        show_header: false,
+                    ) {
+                        fill tile {
+                            if !hosted_collections {
+                                for preview in ["Hero", "Detail"] key preview {
+                                    frame(
+                                        w: 120px,
+                                        h: 72px,
+                                        skin: GridTileSkin,
+                                        align: .center,
+                                        item_key: preview,
+                                    ) as part tile {
+                                        text(
+                                            preview,
+                                            text_style: $AppTokens.font.code,
+                                            selectable: false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card(title: "Export queue", show_footer: false) {
+                    EmptyState(
+                        title: "No queued exports",
+                        description: "New exports appear here while they run.",
+                        show_actions: false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+component GalleryCommandPalette() {
+    state query: String = ""
+    CommandPalette(
+        query <=> query,
+        open: palette_visible ?? false,
+        items: default_commands,
+        matches: palette_results,
+        results_height: 160,
+        show_close: true,
+        trigger_label: "Commands",
+        w: .fit,
+    ) {
+        on open => emit showcase_palette_open()
+        on dismiss => emit showcase_palette_dismiss()
+        on select(key) => emit showcase_palette_pick(key)
+        fill trigger {
+            Icon(
+                glyph: $Icons.search,
+                size: 14px,
+                color: $AppTokens.text.secondary,
+                a11y: .decorative,
+            )
+            text("Commands", selectable: false)
+            Kbd(label: palette_shortcut ?? "Ctrl+Shift+P")
+        }
+    }
+}
+
+export component Gallery(
+    hosted_collections: Bool = false,
+    inout selected_render_quality: String? = null,
+    show_palette: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    state section: RowKey? = 1
+    col(w: 100%, h: 100%, bg: $AppTokens.surface.base, text_style: $AppTokens.font.body, ...root)
+        as export part root: Skin<Paint, Typography> {
+        flow(
+            w: 100%,
+            dir: .row,
+            wrap: true,
+            distribute: .space_between,
+            align_y: .center,
+            gap: $AppTokens.space.sm,
+            pad_y: $AppTokens.space.sm,
+            pad_x: $AppTokens.space.xl,
+            bg: $AppTokens.surface.raised,
+            border_bottom: { width: 1px, color: $AppTokens.border.subtle },
+        ) as export part toolbar: Skin<Paint> {
+            SegmentedControl(
+                items: gallery_sections,
+                selected <=> section,
+                label: "Gallery section",
+            )
+            if show_palette {
+                GalleryCommandPalette()
+            }
+        }
+        scroll_view(w: 100%, h: clamp(0dp, 1fr, 100vh), axis: .y, a11y_label: "Component gallery")
+            as export part viewport: Skin<Paint> {
+            match section {
+                2 => {
+                    GalleryCraft()
+                }
+                3 => {
+                    GalleryCollections(hosted_collections: hosted_collections)
+                }
+                _ => {
+                    GalleryWorkspace(selected_render_quality <=>? selected_render_quality)
+                }
+            }
+        }
+        ToastViewport()
+    }
+}

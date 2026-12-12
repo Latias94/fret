@@ -328,29 +328,121 @@ fn history_evicts_old_edits_at_the_entry_and_byte_limits() {
     let mut tree = UiTree::new();
     let id = field(&mut tree, "", false);
     assert!(tree.set_focus_in(id, id));
-    for _ in 0..70 {
+    for _ in 0..130 {
         assert!(tree.paste_text(id, "a", ChangeSource::Keyboard));
     }
-    for _ in 0..70 {
+    for _ in 0..130 {
         undo(&mut tree, id);
     }
-    assert_eq!(draft(&tree, id), "aaaaaa");
+    assert_eq!(draft(&tree, id), "aa");
 
-    commit(&mut tree, id, "b");
-    let large = "c".repeat(64 * 1024);
+    assert!(tree.paste_text(id, "b", ChangeSource::Keyboard));
+    assert!(tree.paste_text(id, "x", ChangeSource::Keyboard));
+    let large = "c".repeat(1024 * 1024 - 1);
     assert!(tree.paste_text(id, &large, ChangeSource::Keyboard));
     undo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "aabx");
     undo(&mut tree, id);
-    assert_eq!(draft(&tree, id), "aaaaaab");
+    assert_eq!(draft(&tree, id), "aab");
+    undo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "aab");
     redo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "aabx");
+    redo(&mut tree, id);
+    assert_eq!(draft(&tree, id), format!("aabx{large}"));
+}
 
-    let oversized = "d".repeat(large.len() + 1);
-    assert!(tree.paste_text(id, &oversized, ChangeSource::Keyboard));
+#[test]
+fn a_paste_can_exceed_the_old_budget_or_the_entire_new_budget() {
+    for (len, keeps_previous) in [(64 * 1024 + 1, true), (1024 * 1024 + 1, false)] {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "A😀B", false);
+        assert!(tree.set_focus_in(id, id));
+        assert!(tree.paste_text(id, "!", ChangeSource::Keyboard));
+        assert!(tree.set_text_selection_utf16(id, [3, 1]));
+        let text = "x".repeat(len);
+        let expected = format!("A{text}B!");
+        assert!(tree.paste_text(id, &text, ChangeSource::Keyboard));
+        assert_eq!(draft(&tree, id), expected);
+        undo(&mut tree, id);
+        assert_eq!(draft(&tree, id), "A😀B!");
+        assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(1, 3)));
+        assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 1);
+        redo(&mut tree, id);
+        assert_eq!(draft(&tree, id), expected);
+        undo(&mut tree, id);
+        undo(&mut tree, id);
+        assert_eq!(
+            draft(&tree, id),
+            if keeps_previous { "A😀B" } else { "A😀B!" }
+        );
+    }
+}
+
+#[test]
+fn nested_undo_groups_replay_noncontiguous_programmatic_edits_as_one_step() {
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "A😀BC", false);
+    assert!(!tree.begin_undo_group(id));
+    assert!(tree.set_focus_in(id, id));
+    assert!(tree.paste_text(id, "!", ChangeSource::Keyboard));
+    assert!(tree.set_text_selection_utf16(id, [3, 1]));
+    assert!(tree.begin_undo_group(id));
+    let replace = |tree: &mut UiTree, start, end, text| {
+        assert!(tree.replace_text_in_range_utf16(
+            id,
+            id,
+            Utf16Range::new(start, end),
+            text,
+            ChangeSource::Programmatic
+        ));
+    };
+    replace(&mut tree, 1, 3, "漢");
+    assert!(tree.begin_undo_group(id));
+    replace(&mut tree, 3, 4, "é");
+    assert!(tree.end_undo_group(id));
+    replace(&mut tree, 0, 1, "xy");
+    assert!(tree.end_undo_group(id));
+    assert!(!tree.end_undo_group(id));
+    assert_eq!(draft(&tree, id), "xy漢Bé!");
+
     undo(&mut tree, id);
-    assert_eq!(draft(&tree, id), format!("aaaaaab{large}{oversized}"));
-    commit(&mut tree, id, "e");
+    assert_eq!(draft(&tree, id), "A😀BC!");
+    assert_eq!(tree.selected_range_utf16(id), Some(Utf16Range::new(1, 3)));
+    assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 1);
     undo(&mut tree, id);
-    assert_eq!(draft(&tree, id), format!("aaaaaab{large}{oversized}"));
+    assert_eq!(draft(&tree, id), "A😀BC");
+    redo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "A😀BC!");
+    redo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "xy漢Bé!");
+    assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 2);
+}
+
+#[test]
+fn enabling_secret_mid_session_scrubs_undo_and_redo_on_window_blur() {
+    use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "base", false);
+    assert!(tree.set_focus_in(id, id));
+    commit(&mut tree, id, "é");
+    assert!(tree.paste_text(id, "🔒", ChangeSource::Keyboard));
+    tree.node_mut(id)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::default().with(|semantics| semantics.flags = SemanticsFlags::SECRET),
+        ))
+        .unwrap();
+    undo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "baseé");
+    assert!(tree.begin_undo_group(id));
+    let _ = tree.dispatch(id, InputEvent::WindowFocus(false), Default::default());
+    let _ = tree.dispatch(id, InputEvent::WindowFocus(true), Default::default());
+    assert!(!tree.end_undo_group(id));
+    redo(&mut tree, id);
+    undo(&mut tree, id);
+    assert_eq!(draft(&tree, id), "baseé");
 }
 
 #[test]

@@ -786,9 +786,21 @@ impl<T> ExitingSnapshotQueue<T> {
 
     /// Yields settled snapshots for reclamation at the next frame preparation.
     pub fn reclaim_finished(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.reclaim_finished_with_ids()
+            .map(|(_, resources)| resources)
+    }
+
+    pub(crate) fn reclaim_finished_with_ids(
+        &mut self,
+    ) -> impl Iterator<Item = (ExitSnapshotId, T)> + '_ {
         self.entries
             .extract_if(.., |entry| entry.remaining_tracks == 0)
-            .map(|entry| entry.resources)
+            .map(|entry| (entry.id, entry.resources))
+    }
+
+    pub(crate) fn retain(&mut self, mut live: impl FnMut(ExitSnapshotId, &T) -> bool) {
+        self.entries
+            .retain(|entry| live(entry.id, &entry.resources));
     }
 }
 

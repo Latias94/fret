@@ -1,0 +1,290 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { AppControl } from "./button.fret"
+
+import { FieldSkin } from "./field.fret"
+
+import { ChoiceItem, ChoiceRow, SelectOption } from "./select.fret"
+
+import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+export component Combobox(
+    items: List<ChoiceItem> = [],
+    virtualized: Bool = false,
+    adapter: VirtualAdapter<ChoiceItem>? = null,
+    inout value: RowKey? = null,
+    label: String = "Option",
+    placeholder: String = "Choose an option",
+    search_label: String = "Filter options",
+    empty_label: String = "No matching options",
+    results_height: Int = 144,
+    inout open: Bool? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Combobox {
+    col(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=>? value,
+        open <=>? open,
+        disabled: disabled,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        text(label, selectable: false)
+        row &trigger(
+            w: 100%,
+            skin: FieldSkin,
+            align_y: .center,
+            a11y_label: label,
+            placeholder: placeholder,
+        ) as export part trigger: Skin<Paint, Typography> {
+            text(placeholder, w: 1fr, truncate: true, selectable: false)
+                as export part value_label: Skin<Paint, Typography>
+            Icon(glyph: $Icons.chevron_down, color: $AppTokens.text.secondary, a11y: .decorative)
+        }
+        col(w: 272dp, skin: [OverlaySurfaceSkin, PopupMotionSkin], pad: $AppTokens.space.xs)
+            as export part content: Skin<Paint> {
+            text_input(
+                w: 100%,
+                skin: FieldSkin,
+                a11y_label: search_label,
+                placeholder: search_label,
+            ) as export part input: Skin<Paint, Typography>
+            scroll_view(
+                w: 100%,
+                h: clamp(0dp, .fit, 480dp),
+                axis: .y,
+                overscroll: .contain,
+                focusable: false,
+            ) {
+                when (results_height * 1px) < 480dp {
+                    h: clamp(0dp, .fit, max(0px, results_height * 1px))
+                }
+                if virtualized {
+                    if let window = adapter {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
+                            ChoiceRow(
+                                key_value: item.id,
+                                label: item.label,
+                                disabled: item.disabled,
+                            ) as export part option = option {
+                                export part option_label = option_label
+                            }
+                        }
+                    }
+                } else {
+                    for item in items key item.id {
+                        ChoiceRow(key_value: item.id, label: item.label, disabled: item.disabled)
+                            as export part option = option {
+                            export part option_label = option_label
+                        }
+                    }
+                }
+                text(
+                    empty_label,
+                    color: $AppTokens.text.muted,
+                    role: .status,
+                    a11y_live: .polite,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
+            }
+        }
+    }
+}
+
+skin TagInputPopupSkin {
+    ...OverlaySurfaceSkin
+    ...PopupMotionSkin
+}
+
+export component TagInput(
+    items: List<ChoiceItem>,
+    inout value: List<RowKey> = [],
+    label: String = "Tags",
+    description: String = "",
+    error: String = "",
+    placeholder: String = "Find tags",
+    empty_label: String = "No matching tags",
+    results_height: Length? = null,
+    inout open: Bool? = null,
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Combobox {
+    col &host(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        multiple: true,
+        value <=>? value,
+        open <=>? open,
+        disabled: disabled,
+        aria_invalid: error != "",
+        a11y_label: label,
+    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
+        text(label, selectable: false)
+        flow &trigger(dir: .row, wrap: true, w: 100%, gap: $AppTokens.space.xs, skin: FieldSkin)
+            as export part frame: Skin<Paint> {
+            for tag in value key tag {
+                for item in items key item.id {
+                    if item.id == tag {
+                        let label = item.label
+                        row(
+                            w: clamp(0dp, .fit, 100%),
+                            pad: $AppTokens.space.xs,
+                            gap: $AppTokens.space.xs,
+                            align_y: .center,
+                            bg: $AppTokens.accent.subtle,
+                            radius: $AppTokens.radius.xs,
+                            item_key: tag,
+                        ) as export part chip: Skin<Paint, Typography> {
+                            text(
+                                label,
+                                w: clamp(0dp, .fit, 100%),
+                                truncate: true,
+                                selectable: false,
+                            )
+                            frame(skin: AppControl, item_key: tag, a11y_label: f"Remove {label}")
+                                as export part chip_remove: Skin<Paint> {
+                                Icon(
+                                    glyph: $Icons.close,
+                                    size: 12px,
+                                    color: $AppTokens.text.secondary,
+                                    a11y: .decorative,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            text_input(
+                w: clamp(96dp, 1fr, 272dp),
+                placeholder: placeholder,
+                a11y_label: label,
+                aria_invalid: error != "",
+            ) as export part input: Skin<Paint, Typography>
+        }
+        if description != "" {
+            text(description, color: $AppTokens.text.secondary, selectable: true)
+        }
+        if error != "" {
+            text(error, role: .alert, color: $AppTokens.status.danger_ink, selectable: true)
+        }
+        col(w: 272dp, skin: TagInputPopupSkin, pad: $AppTokens.space.xs)
+            as export part content: Skin<Paint>
+            @portal(to: &host) {
+            scroll_view(
+                w: 100%,
+                h: clamp(0dp, .fit, 480dp),
+                axis: .y,
+                overscroll: .contain,
+                focusable: false,
+            ) {
+                when (results_height ?? 240dp) < 480dp {
+                    h: clamp(0dp, .fit, max(0px, results_height ?? 240dp))
+                }
+                for item in items key item.id {
+                    ChoiceRow(key_value: item.id, label: item.label, disabled: item.disabled)
+                        as export part option = option {
+                        export part option_label = option_label
+                    }
+                }
+                text(
+                    empty_label,
+                    role: .status,
+                    a11y_live: .polite,
+                    color: $AppTokens.text.muted,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
+            }
+        }
+    }
+}
+
+export component Autocomplete<T>(
+    items: List<ChoiceItem> = [],
+    options: List<SelectOption<T>> = [],
+    virtualized: Bool = false,
+    adapter: VirtualAdapter<ChoiceItem>? = null,
+    inout! value: T,
+    label: String = "Search",
+    placeholder: String = "Start typing",
+    results_height: Int = 140,
+    inout open: Bool? = null,
+    disabled: Bool = false,
+    empty_label: String = "No matching options",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Autocomplete {
+    col &host(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        value <=> value,
+        open <=>? open,
+        disabled: disabled,
+        a11y_label: label,
+    )
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        text(label, selectable: false)
+        text_input &input(w: 100%, skin: FieldSkin, placeholder: placeholder, a11y_label: label)
+            as export part input: Skin<Paint, Typography>
+        col(w: 272dp, skin: [OverlaySurfaceSkin, PopupMotionSkin], pad: $AppTokens.space.xs)
+            as export part content: Skin<Paint>
+            @portal(to: &host)
+            @anchor_to(&input, placement: .bottom_start, collision: .flip_shift) {
+            scroll_view(
+                w: 100%,
+                h: clamp(0dp, .fit, 480dp),
+                axis: .y,
+                overscroll: .contain,
+                focusable: false,
+            ) {
+                when (results_height * 1px) < 480dp {
+                    h: clamp(0dp, .fit, max(0px, results_height * 1px))
+                }
+                if virtualized {
+                    if let window = adapter {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
+                            ChoiceRow(
+                                key_value: item.id,
+                                label: item.label,
+                                disabled: item.disabled,
+                            ) as export part option = option {
+                                export part option_label = option_label
+                            }
+                        }
+                    }
+                } else {
+                    for item in items key item.id {
+                        ChoiceRow(key_value: item.id, label: item.label, disabled: item.disabled)
+                            as export part option = option {
+                            export part option_label = option_label
+                        }
+                    }
+                    for option in options key option.id {
+                        ChoiceRow(
+                            key_value: option.value,
+                            label: option.label,
+                            disabled: option.disabled,
+                        ) as export part option = option {
+                            export part option_label = option_label
+                        }
+                    }
+                }
+                text(
+                    empty_label,
+                    color: $AppTokens.text.muted,
+                    role: .status,
+                    a11y_live: .polite,
+                    selectable: false,
+                ) as export part empty: Skin<Paint, Typography>
+            }
+        }
+    }
+}

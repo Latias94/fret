@@ -16,20 +16,14 @@ use fret_test::{Budget, Finder, FretTester, TestError, check_a11y_invariants, dd
 const SOURCE: &str = r#"@fret(1)
 
 action test_save() = "test.save"
-style (.save) {
+
+skin SaveSkin {
     bg: #235180
-    @cue(click, "sound/save", haptic: "light")
 }
-template Test {
-    box &root {
-        width: 96px
-        height: 64px
-        flex-direction: "column"
-        button &save {
-            class: "save"
-            label: "Save"
-            width: 96px
-            height: 24px
+
+export component Test() {
+    col &root(w: 96px, h: 64px) {
+        button &save(key: "save", a11y_label: "Save", w: 96px, h: 24px, skin: SaveSkin) {
             on click => emit test_save()
         }
     }
@@ -37,7 +31,19 @@ template Test {
 "#;
 
 fn tester() -> FretTester {
-    FretTester::mount(parse_blueprint(SOURCE).unwrap(), "Test", (96.0, 64.0), &[]).unwrap()
+    let mut ui =
+        FretTester::mount(parse_blueprint(SOURCE).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
+    let save = ui.tree.find_by_key(ui.root(), "save").unwrap();
+    ui.tree.set_cue(
+        save,
+        CueTrigger::Click,
+        Some(fret_core::input::CueSpec {
+            cue: fret_core::CueId("test.save".into()),
+            haptic: fret_core::HapticKind::Light,
+            param: None,
+        }),
+    );
+    ui
 }
 
 #[test]
@@ -103,12 +109,9 @@ fn navigation_only_nodes_can_be_unnamed_and_command_targets_still_need_labels() 
     ui.tree
         .set_click_action(child, Some(fret_core::ActionId(1)));
     let errors = check_a11y_invariants(&ui.snapshot()).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|message| message
-                == &format!("{child:?} has actions that need an accessible label"))
-    );
+    assert!(errors.iter().any(|message| message.starts_with(&format!(
+        "{child:?} has actions that need an accessible label"
+    ))));
 }
 
 #[test]
@@ -164,30 +167,37 @@ fn a11y_checks_the_targets_of_public_relationships() {
 
 #[test]
 fn a11y_allows_public_password_relations_and_rejects_secret_data_and_targets() {
-    let source = r##"@fret(1)
+    let source = r#"@fret(1)
 
-template Test {
-    box {
-        text &label {
-            key: "label"
-            value: "Passphrase"
-        }
-        text &hint {
-            key: "hint"
-            value: "Enter your passphrase"
-        }
-        text_input &entry {
-            key: "entry"
-            value: "private draft"
-            secret: true
-            labelled-by: "#label"
-            described-by: "#hint"
-        }
+extern readonly draft: Secret<String> = "draft"
+
+export component Test() {
+    row() {
+        text &label("Passphrase", key: "label")
+        text &hint("Enter your passphrase", key: "hint")
+        text &entry(
+            draft,
+            key: "entry",
+            w: 120px,
+            h: 24px,
+            labelled_by: &label,
+            described_by: &hint,
+        )
     }
 }
-"##;
-    let mut ui =
-        FretTester::mount(parse_blueprint(source).unwrap(), "Test", (120.0, 80.0), &[]).unwrap();
+"#;
+    let mut store = DataStore::new();
+    let draft = store.path("draft");
+    assert!(store.set(draft, "private draft".into()));
+    assert!(store.set_privacy(draft, fret_data::PathPrivacy::Secret));
+    let mut ui = FretTester::mount_with_store(
+        parse_blueprint(source).unwrap(),
+        "Test",
+        (480.0, 80.0),
+        &[],
+        store,
+    )
+    .unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let snapshot = ui.snapshot();
     let secret = snapshot
@@ -319,7 +329,7 @@ fn raw_dispatch_leaves_actions_and_cues_for_the_caller() {
 fn hover_and_drag_steps_enter_before_press_and_end_at_the_sum_of_deltas() {
     let source = SOURCE.replace(
         "            on click => emit test_save()\n        }",
-        "        }\n        button { label: \"Destination\"; width: 96px; height: 24px }",
+        "        }\n        button(a11y_label: \"Destination\", w: 96px, h: 24px)",
     );
     let mut ui =
         FretTester::mount(parse_blueprint(&source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
@@ -466,18 +476,9 @@ fn checked_pointer_gestures_cannot_take_an_existing_mouse_drag() {
 fn viewport_changes_refresh_retained_paint() {
     let source = r#"@fret(1)
 
-template Test {
-    box {
-        width: 100vw
-        height: 24px
-        bg: #235180
-        text {
-            value: "A"
-            width: 80px
-            height: 24px
-            font-size: 1rem
-            text-color: #ffffff
-        }
+export component Test() {
+    frame(w: 100vw, h: 24px, bg: #235180) {
+        text("A", w: 80px, h: 24px, font_size: 1rem, color: #ffffff)
     }
 }
 "#;
@@ -532,16 +533,10 @@ template Test {
 fn text_reshape_tracking_is_opt_in_and_flags_truncated_samples() {
     let source = r#"@fret(1)
 
-template Test {
-    box {
-        text &first {
-            key: "first"
-            value: "A"
-        }
-        text &second {
-            key: "second"
-            value: "B"
-        }
+export component Test() {
+    row() {
+        text &first("A", key: "first")
+        text &second("B", key: "second")
     }
 }
 "#;
@@ -574,17 +569,13 @@ template Test {
 fn env_is_available_at_mount_and_tracks_logical_viewport_and_dpi() {
     let source = r#"@fret(1)
 
-template Test {
-    box {
-        if ($(env.bp) == "sm") {
-            text {
-                value: "Compact"
-            }
+export component Test() {
+    row() {
+        if ($view.w < 640px) {
+            text("Compact")
         }
-        if ($(env.bp) == "md") {
-            text {
-                value: "Wide"
-            }
+        if ($view.w >= 640px) {
+            text("Wide")
         }
     }
 }
@@ -663,11 +654,11 @@ fn pump_keeps_the_inclusive_double_click_window_exact() {
 #[test]
 fn virtual_clock_presents_animation_and_checks_idle_budget() {
     let source = SOURCE.replace(
-        "style (.save) {",
+        "skin SaveSkin {",
         r#"
-keyframes fade { from { opacity: 0.25 }; to { opacity: 1 } }
-style (.save) {
-    @animation(track: "fade", frames: fade, duration: 100ms, curve: "linear")
+keyframes fade { from { opacity: 0.25 }; to { opacity: 1.0 } }
+skin SaveSkin {
+    @animation(track: "fade", frames: fade, duration: 100ms, curve: .linear, phase: .enter)
 "#,
     );
     let mut ui =
@@ -712,25 +703,27 @@ fn pump_until_settled_steps_an_entrance_started_by_initial_placement() {
     let source = r#"@fret(1)
 
 action settled() = "settled"
+
 keyframes entrance {
     from {
-        opacity: 0
+        opacity: 0.0
     }
     to {
-        opacity: 1
+        opacity: 1.0
     }
 }
-style (.popup) {
-    @animation(track: "entrance", frames: entrance, duration: 100.0ms, curve: "linear")
+
+skin PopupSkin {
+    @animation(track: "entrance", frames: entrance, duration: 100ms, curve: .linear, phase: .enter)
 }
-template Test {
-    box {
-        class: "popup"
-        layer: "modal"
-        placement: "viewport-center"
-        width: 40px
-        height: 20px
-        on animation_end => emit settled()
+
+export component Test() {
+    stack &surface(w: 96px, h: 64px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &opener(w: 40px, h: 20px)
+        frame(w: 40px, h: 20px, skin: PopupSkin) @portal(to: &surface)
+            @anchor_to(&opener, placement: .bottom_start, collision: .flip_shift) {
+            on animation_end => emit settled()
+        }
     }
 }
 "#;

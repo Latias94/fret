@@ -1,6 +1,6 @@
 use fret_render::{
     Affine2d, ClipContour, DrawCmd, DrawList, GlyphModulation, GlyphRunSource, Homography2d,
-    PixelSnap, PositionedGlyph, Rect,
+    PixelSnap, PositionedGlyph, Rect, SnapMode,
 };
 
 use super::{ExtractionHooks, PaintCache, extract};
@@ -39,7 +39,7 @@ pub fn inspect_text_runs(
     }
 
     let mut spans = spans.into_iter().peekable();
-    let mut transforms = vec![TransformSpace::IDENTITY];
+    let mut transforms = vec![(TransformSpace::IDENTITY, SnapMode::Pixel)];
     let mut clips: Vec<ActiveClip<'_>> = Vec::new();
     let mapping = tree.surface_mapping(root);
     let scale = mapping.map_or(scale, |map| map.scale());
@@ -68,20 +68,31 @@ pub fn inspect_text_runs(
         let Some((node, span)) = spans.peek() else {
             break;
         };
-        let world = *transforms.last().expect("root transform");
+        let Some(&(world, mode)) = transforms.last() else {
+            break;
+        };
         let effective_clip = clips.last().map_or(surface, |clip| clip.bounds);
         match *command {
             DrawCmd::PushTransform(id) => {
-                let matrix = *draw.transform(id).expect("extracted transform");
-                transforms.push(world.compose(TransformSpace::Projective(matrix)));
+                let Some((&matrix, snap)) = draw.transform(id).zip(draw.transform_snap(id)) else {
+                    break;
+                };
+                transforms.push((
+                    world.compose(TransformSpace::Projective(matrix)),
+                    mode.inherit(snap),
+                ));
             }
             DrawCmd::PopTransform => {
                 transforms.pop();
             }
             DrawCmd::PushClip(shape) => {
                 let affine = world.snap_affine();
-                let snap = affine.and_then(|affine| PixelSnap::new(scale, affine));
-                let contour = draw.resolve_clip(shape, snap).expect("extracted clip");
+                let snap = affine
+                    .filter(|_| mode == SnapMode::Pixel)
+                    .and_then(|affine| PixelSnap::with_origin(scale, affine, draw.pixel_origin()));
+                let Some(contour) = draw.resolve_clip(shape, snap) else {
+                    break;
+                };
                 let projection = affine.map_or(world, TransformSpace::Affine);
                 let bounds = projection
                     .contour_bounds(contour)

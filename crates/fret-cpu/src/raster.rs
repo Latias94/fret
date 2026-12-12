@@ -1,5 +1,5 @@
 use fret_render::{
-    BlendMode, ClipBox, ColorTransfer, DrawCmd, DrawList, PixelSnap, TextureId,
+    BlendMode, ClipBox, ColorTransfer, DrawCmd, DrawList, TextureId,
     glyph::{GammaParams, GlyphCoverage},
 };
 use rustc_hash::FxHashMap;
@@ -244,7 +244,7 @@ impl Frame<'_> {
             return;
         }
         let command = &self.list.commands()[draw.command];
-        let snap = PixelSnap::new(self.scale, draw.space.world);
+        let snap = draw.space.pixel_snap(self.scale, self.list.pixel_origin());
         let snapped = |bounds| snap.map_or(bounds, |snap| snap.rect(bounds));
         let derivative = draw.space.derivative;
         let local = |x, y| draw.space.inverse.point(self.point(x, y));

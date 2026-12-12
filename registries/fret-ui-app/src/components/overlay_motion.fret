@@ -24,13 +24,13 @@ export skin OverlayDescriptionSkin {
 }
 
 export(package) keyframes popup_enter {
-    from { opacity: 0.0; transform: { y: -4dp } }
-    to { opacity: 1.0; transform: { y: 0dp } }
+    from { opacity: 0.0; scale: 0.97 }
+    to { opacity: 1.0; scale: 1.0 }
 }
 
 export(package) keyframes popup_exit {
-    from { opacity: 1.0; transform: { y: 0dp } }
-    to { opacity: 0.0; transform: { y: -4dp } }
+    from { opacity: 1.0; scale: 1.0 }
+    to { opacity: 0.0; scale: 0.97 }
 }
 
 export(package) keyframes modal_enter {

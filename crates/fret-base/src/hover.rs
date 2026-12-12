@@ -1,53 +1,7 @@
-use std::time::Duration;
-
-use fret_core::{
-    NodeId, OccupantId, PointerId, SeatStamp, UiTree,
-    input::{InputDeviceId, SafeCorridor},
-};
+use fret_core::{NodeId, OccupantId, PointerId, SeatStamp, UiTree, input::InputDeviceId};
 use smallvec::SmallVec;
 
 type PointerContact = (InputDeviceId, PointerId);
-
-/// Safe-triangle corridor paired with its monotonic sample timestamp for unified hover grace.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TimedCorridor {
-    geometry: SafeCorridor,
-    sampled_at: Duration,
-}
-
-impl TimedCorridor {
-    pub(crate) fn new(geometry: SafeCorridor, sampled_at: Duration) -> Self {
-        Self {
-            geometry,
-            sampled_at,
-        }
-    }
-
-    pub(crate) fn geometry(self) -> SafeCorridor {
-        self.geometry
-    }
-
-    pub(crate) fn geometry_mut(&mut self) -> &mut SafeCorridor {
-        &mut self.geometry
-    }
-
-    pub(crate) fn sample(&mut self, now: Duration) -> bool {
-        self.geometry
-            .tick(now.saturating_sub(self.sampled_at).as_secs_f32());
-        self.sampled_at = now;
-        self.geometry.is_active()
-    }
-
-    pub(crate) fn deadline(self) -> Duration {
-        self.sampled_at
-            .saturating_add(Duration::from_secs_f32(self.geometry.remaining_seconds()))
-    }
-
-    pub(crate) fn rebase(&mut self, previous: Duration, now: Duration) {
-        let _ = self.sample(previous);
-        self.sampled_at = now;
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HoverEntry<T> {

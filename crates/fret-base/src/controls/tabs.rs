@@ -1,3 +1,5 @@
+use fret_core::behaviors::PanelPresence;
+
 use std::time::Duration;
 
 use fret_core::{
@@ -860,7 +862,18 @@ impl Tabs {
                 projection.semantics.labelled_by = Some(self.tabs[index].header);
             }
             projector.project(tree, control.spec, part.node, Some(PANEL), projection);
-            tree.set_control_hidden(part.node, !active);
+            if let Some(owner) = tree.occupant_id(part.node) {
+                tree.set_panel_presence(
+                    owner,
+                    if active {
+                        PanelPresence::InFlowReveal
+                    } else {
+                        PanelPresence::Park {
+                            reserve_layout: false,
+                        }
+                    },
+                );
+            }
             if active && !was_active {
                 sync_panel_focus(tree, part.node);
             } else if !active && was_active {

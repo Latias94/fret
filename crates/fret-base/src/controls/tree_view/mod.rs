@@ -26,7 +26,7 @@ use fret_core::{
 use fret_data::{
     DataStore, SandboxTags, SlotToken, UiValue, ValueKind, VirtualRowPool, VirtualRowPoolError,
     patch::{CompiledModule, MountedBlueprint},
-    schema::{PartSpec, PropSpec, PropType},
+    schema::{PartSpec, PropSpec, PropType, PropertyCoercion, PropertyCoercionSpec},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -108,6 +108,14 @@ pub(crate) const TREE_VIEW: ControlSpec = ControlSpec {
     parked_input_keepalive: false,
     metadata: crate::spec::TagMetadata {
         template_ref_props: &["row-template"],
+        scalar_coercions: &[
+            PropertyCoercionSpec::new("row-height", "row-height", PropertyCoercion::LengthPxToF64),
+            PropertyCoercionSpec::new(
+                "indentation",
+                "indentation",
+                PropertyCoercion::LengthPxToF64,
+            ),
+        ],
         ..crate::spec::TagMetadata::EMPTY
     },
     properties: &[
@@ -505,7 +513,7 @@ impl TreeView {
         self.activate_on_click = prop("activate-on-click") == UiValue::Bool(true);
         self.swipe_toggle = prop("swipe-toggle") == UiValue::Bool(true);
         let height = row_height(Some(&prop("row-height")));
-        let indentation = scalar(&prop("indentation"))
+        let indentation = crate::controls::drag_number::length_px_or_scalar(&prop("indentation"))
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value >= 0.0)
             .unwrap_or_default();

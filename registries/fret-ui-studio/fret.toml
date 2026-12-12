@@ -45,3 +45,7 @@ role = "library"
 "./themes/high_contrast.fret" = "src/themes/high_contrast.fret"
 "./themes/light.fret" = "src/themes/light.fret"
 "./themes/slate_dark.fret" = "src/themes/slate_dark.fret"
+
+[i18n]
+canonical = "locales/en.ftl"
+locales = ["fr", "de"]

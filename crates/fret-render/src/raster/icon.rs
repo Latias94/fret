@@ -1,11 +1,8 @@
-use swash::{
-    scale::image::Image,
-    zeno::{Cap, Command, Fill, Join, Mask, Placement, Point, Scratch, Stroke, Style, Transform},
-};
+use zeno::{Cap, Command, Fill, Join, Mask, Point, Scratch, Stroke, Style, Transform};
 
 use crate::{Icon, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
 
-use super::svg;
+use super::{RasterImage, RasterPlacement, svg};
 
 /// Raster dimensions for a fitted view box and its stroke overhang.
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +87,7 @@ impl std::fmt::Debug for IconRasterizer {
 
 impl IconRasterizer {
     /// Writes the mask into reusable image storage and reports whether it contains ink.
-    pub fn render(&mut self, icon: &Icon, size: IconRasterSize, image: &mut Image) -> bool {
+    pub fn render(&mut self, icon: &Icon, size: IconRasterSize, image: &mut RasterImage) -> bool {
         let view_box = icon.view_box();
         let origin = Transform::translation(-view_box.x, -view_box.y);
         let scale = [
@@ -114,7 +111,7 @@ impl IconRasterizer {
         let gutter = u32::from(pad_x > 0);
         image.clear();
         image.data.resize(len, 0);
-        image.placement = Placement {
+        image.placement = RasterPlacement {
             width,
             height,
             ..Default::default()
@@ -209,7 +206,7 @@ mod tests {
     fn stroke_caps_and_joins_keep_their_coverage_inside_transparent_padding() {
         let view_box = Rect::new(8.0, 16.0, 24.0, 12.0);
         let mut raster = IconRasterizer::default();
-        let mut image = Image::default();
+        let mut image = RasterImage::default();
         let mut render = |data, cap, join, [x, y]: [i32; 2]| {
             let icon =
                 Icon::new([IconPath::new(data, IconStyle::Stroke { width: 8.0 })

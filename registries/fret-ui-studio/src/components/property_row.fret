@@ -1,11 +1,11 @@
 @fret(1)
-import { Icons } from "@fret_ui/icons"
+import { Icon, Icons } from "@fret_ui/icons"
 
 import { StudioTokens } from "../themes/dark.fret"
 
 import { StudioDensityTokens } from "../themes/density.fret"
 
-import { IconButton, StudioButtonSkin } from "./icon_button.fret"
+import { IconButton, StudioButtonSkin, StudioIconButtonSkin } from "./icon_button.fret"
 
 export enum KeyframeState { None, Keyed, Animated, Driven }
 
@@ -31,6 +31,15 @@ fn keyframe_ink(keyframe_state: KeyframeState) -> Color {
     }
 }
 
+fn keyframe_caption(keyframe_state: KeyframeState) -> String {
+    match keyframe_state {
+        .Keyed => "Keyed",
+        .Animated => "Animated",
+        .Driven => "Driven",
+        .None => "",
+    }
+}
+
 export component PropertyGroup(
     label: String,
     label_ratio: Ratio = 0.34,
@@ -41,7 +50,7 @@ export component PropertyGroup(
         gap: $StudioTokens.space.xs,
         skin: InspectorSurfaceSkin,
         ...root,
-        split_scope: { ratio: label_ratio, min: 72dp, max: 220dp, min_field: 96dp },
+        split_scope: { ratio: label_ratio, min: 72dp, max: 220dp, min_field: 96dp, leaf_min: 0dp },
         a11y_label: label,
     ) as export part group: Skin<Paint> {
         provide studio_aligned_labels: true
@@ -55,6 +64,43 @@ export component PropertyGroup(
             selectable: false,
         ) as export part group_label: Skin<Paint, Typography>
         slot
+    }
+}
+
+export(package) component PropertyEditor(...root: Props<Layout, Paint, A11y>) wraps headless::Field {
+    row(w: 1fr, align_y: .center, ...root) {
+        row(display: .contents) as part input {
+            slot
+        }
+    }
+}
+
+component PropertyActionButton(
+    label: String,
+    icon: AssetRef<Icon>,
+    disabled: Bool = false,
+    icon_color: Color = $StudioTokens.text.secondary,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event activate()
+
+    row &trigger(
+        w: $StudioDensityTokens.density.row,
+        h: $StudioDensityTokens.density.row,
+        skin: StudioIconButtonSkin,
+        align_x: .center,
+        align_y: .center,
+        ...root,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part trigger: Skin<Paint> {
+        on press => emit self::activate()
+        Icon(
+            glyph: icon,
+            size: 16px,
+            color: disabled ? $StudioTokens.text.disabled : icon_color,
+            a11y: .decorative,
+        )
     }
 }
 
@@ -81,10 +127,10 @@ export component PropertyRow(
 
     let standalone_label_width: Size = clamp(72dp, 34%, 220dp)
 
-    col(w: 1fr, ...root) as export part property: Skin<Paint> {
+    col &property(w: 1fr, ...root) as export part property: Skin<Paint> {
         row(
             w: 1fr,
-            h: clamp($StudioDensityTokens.density.row, .fit, 64dp),
+            h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
             gap: $StudioTokens.space.sm,
             align_y: .center,
         ) {
@@ -106,66 +152,113 @@ export component PropertyRow(
                     ) as export part label: Skin<Paint, Typography>
                 }
             }
-            row(w: 1fr, align_y: .center) as export part control: Skin<Paint> {
-                slot control(
-                    field_label: label,
-                    field_reason: reason,
-                    field_disabled: disabled,
-                    field_readonly: read_only,
-                )
+            if reason != "" {
+                PropertyEditor(described_by: &property_reason) as export part control: Skin<Paint> {
+                    slot control(
+                        field_label: label,
+                        field_reason: reason,
+                        field_disabled: disabled,
+                        field_readonly: read_only,
+                    )
+                }
+            } else {
+                row(w: 1fr, align_y: .center) as export part control: Skin<Paint> {
+                    slot control(
+                        field_label: label,
+                        field_reason: reason,
+                        field_disabled: disabled,
+                        field_readonly: read_only,
+                    )
+                }
             }
             if overridden && can_reset {
-                IconButton(
+                PropertyActionButton(
+                    key: "reset",
                     label: f"Revert {label}",
                     icon: $Icons.reset,
+                    icon_color: $StudioTokens.override.bar,
                     disabled: disabled || read_only,
-                ) {
+                )
+                    @visual_from(&property, .hover, .selected, .focus_visible)
+                    as export part reset = trigger: Skin<Paint> {
+                    override part trigger {
+                        opacity: 0.0
+                        when .hover || .selected || .focus_visible { opacity: 1.0 }
+                    }
                     on activate => emit self::reset()
                 }
             }
             if read_only {
                 if can_copy {
-                    IconButton(label: f"Copy {label}", icon: $Icons.copy, disabled: disabled) {
+                    IconButton(
+                        key: "copy",
+                        label: f"Copy {label}",
+                        icon: $Icons.copy,
+                        disabled: disabled,
+                    ) as export part copy = trigger: Skin<Paint> {
                         on activate => emit self::copy()
                     }
                 } else {
-                    icon(
-                        $Icons.lock,
-                        size: 13dp,
+                    Icon(
+                        glyph: $Icons.lock,
+                        size: 13px,
                         color: $StudioTokens.text.muted,
                         a11y_label: "Read only",
                     )
                 }
             }
             if can_keyframe {
-                IconButton(
+                PropertyActionButton(
+                    key: "keyframe",
                     label: f"Keyframe {label}",
                     icon: $Icons.keyframe,
                     icon_color: keyframe_ink(keyframe_state),
                     disabled: disabled || read_only || keyframe_state == .Driven,
-                ) {
+                )
+                    @visual_from(&property, .hover, .selected, .focus_visible)
+                    as export part keyframe = trigger: Skin<Paint> {
+                    override part trigger {
+                        opacity: keyframe_state == .None ? 0.0 : 1.0
+                        when .hover || .selected || .focus_visible { opacity: 1.0 }
+                    }
                     on activate => emit self::keyframe()
                 }
             } else if keyframe_state != .None {
-                icon(
-                    $Icons.keyframe,
-                    size: 13dp,
+                Icon(
+                    glyph: $Icons.keyframe,
+                    size: 13px,
                     color: keyframe_ink(keyframe_state),
                     a11y: .decorative,
                 )
             }
         }
-        if mixed || reason != "" || keyframe_state == .Driven {
+        if mixed || reason != "" || keyframe_state != .None {
             row(w: 1fr, gap: $StudioTokens.space.sm, color: $StudioTokens.text.secondary) {
                 if mixed {
-                    text("Mixed", color: $StudioTokens.status.warning, selectable: false)
+                    text(
+                        "Mixed",
+                        key: "mixed",
+                        color: $StudioTokens.status.warning,
+                        selectable: false,
+                        a11y_role: .status,
+                        a11y_label: f"{label}: Mixed values",
+                    )
                 }
-                if keyframe_state == .Driven {
-                    text("Driven", color: $StudioTokens.keyframe.driven, selectable: false)
+                if keyframe_state != .None {
+                    let status = keyframe_caption(keyframe_state)
+                    text(
+                        status,
+                        color: keyframe_ink(keyframe_state),
+                        selectable: false,
+                        a11y_role: .status,
+                        a11y_label: f"{label}: {status}",
+                    )
                 }
                 if reason != "" {
-                    text(reason, w: 1fr, overflow_wrap: .anywhere, selectable: true)
-                        as export part reason: Skin<Paint, Typography>
+                    slot reason(handle: &property_reason) {
+                        text(reason, w: 1fr, overflow_wrap: .anywhere, selectable: true)
+                            as export part reason: Skin<Paint, Typography>
+                    }
                 }
             }
         }
@@ -236,7 +329,12 @@ export component AssetReferenceField(
         a11y_description: reason,
     ) as export part picker: Skin<Paint> {
         on press => emit self::activate()
-        icon($Icons.folder, size: 14dp, color: $StudioTokens.text.secondary, a11y: .decorative)
+        Icon(
+            glyph: $Icons.folder,
+            size: 14px,
+            color: $StudioTokens.text.secondary,
+            a11y: .decorative,
+        )
         text(caption, w: 1fr, truncate: true, direction: .ltr, selectable: false)
             as export part caption: Skin<Paint, Typography>
     }

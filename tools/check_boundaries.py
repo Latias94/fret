@@ -19,7 +19,7 @@ import sys
 import tempfile
 import tomllib
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -277,6 +277,7 @@ def production_cfg(tokens: list[str]) -> bool | None:
 
 def scan_runtime_file(
     path: Path, source: str, files: set[Path],
+    extra_rule: Callable[[list[str], int], str | None] | None = None,
 ) -> tuple[list[tuple[int, str]], list[tuple[Path, bool]]]:
     violations: list[tuple[int, str]] = []
     # Record every external module edge, including test-only edges, so a file
@@ -352,6 +353,8 @@ def scan_runtime_file(
             if not test_only:
                 token = tokens[index]
                 suffix = tokens[index + 1:index + 3]
+                if extra_rule is not None and (api := extra_rule(tokens, index)):
+                    violations.append((lexed[index][1], api))
                 if token in {"Instant", "SystemTime"} and suffix == ["::", "now"]:
                     violations.append((lexed[index][1], f"{token}::now"))
                 if token in {"std", "tokio"} and suffix == ["::", "fs"]:
@@ -374,8 +377,16 @@ def scan_runtime_file(
 def check_runtime_sources(sources: dict[Path, str], errors: list[str]) -> None:
     if not any(RUNTIME_API.search(source) for source in sources.values()):
         return
+    for path, line, api in production_runtime_violations(sources):
+        report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path
+        errors.append(f"{report_path}:{line}: {api} is forbidden in hostless runtime source; inject time and assets")
+
+
+def production_runtime_violations(
+    sources: dict[Path, str], extra_rule: Callable[[list[str], int], str | None] | None = None,
+) -> Iterator[tuple[Path, int, str]]:
     files = set(sources)
-    scans = {path: scan_runtime_file(path, source, files) for path, source in sources.items()}
+    scans = {path: scan_runtime_file(path, source, files, extra_rule) for path, source in sources.items()}
     referenced = {target for _, modules in scans.values() for target, _ in modules}
     pending = list(files - referenced)
     production = set(pending)
@@ -386,9 +397,32 @@ def check_runtime_sources(sources: dict[Path, str], errors: list[str]) -> None:
                 production.add(target)
                 pending.append(target)
     for path in sorted(production):
-        report_path = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path
         for line, api in scans[path][0]:
-            errors.append(f"{report_path}:{line}: {api} is forbidden in hostless runtime source; inject time and assets")
+            yield path, line, api
+
+
+RAW_PRESENTATION_METHODS = {
+    "open_layer", "open_layer_for_seat", "open_layer_with_command_context",
+    "open_portal_overlay", "open_portal_overlay_for_seat", "open_presentation",
+    "replace_presentation",
+}
+
+
+def raw_presentation_call(tokens: list[str], index: int) -> str | None:
+    if tokens[index:index + 4] == ["Layer", "::", "new", "("]:
+        return "Layer::new"
+    token = tokens[index]
+    if (token in RAW_PRESENTATION_METHODS and index > 0
+            and tokens[index - 1] in {".", "::"} and tokens[index + 1:index + 2] == ["("]):
+        return token
+    return None
+
+
+def check_base_floating(sources: dict[Path, str], errors: list[str]) -> None:
+    controls = ROOT / "crates" / "fret-base" / "src" / "controls"
+    for path, line, api in production_runtime_violations(sources, raw_presentation_call):
+        if path.is_relative_to(controls) and api in RAW_PRESENTATION_METHODS | {"Layer::new"}:
+            errors.append(f"{path.relative_to(ROOT).as_posix()}:{line}: {api}; use BaseRuntime's floating subsystem")
 
 
 def read_manifest(path: Path) -> dict:
@@ -1013,7 +1047,21 @@ def collect_legacy_sources() -> dict[Path, str]:
         (ROOT / "tools" / "test_check_boundaries.py").resolve(),
     }
     sources: dict[Path, str] = {}
-    for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges", ROOT / "docs", ROOT / "tools"):
+    for base_dir in (
+        ROOT / "crates",
+        ROOT / "kits",
+        ROOT / "ffi",
+        ROOT / "bridges",
+        ROOT / "docs",
+        ROOT / "tools",
+        ROOT / "registries",
+        ROOT / "examples",
+        ROOT / "site",
+        ROOT / "benches",
+        ROOT / "editors",
+        ROOT / "fuzz",
+        ROOT / ".agents",
+    ):
         if not base_dir.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(base_dir):
@@ -1070,20 +1118,25 @@ def main() -> int:
     host = ROOT / "crates" / "fret-host" / "src"
     check_host_sources({path: path.read_text(encoding="utf-8") for path in host.rglob("*.rs")}, errors)
     base = ROOT / "crates" / "fret-base" / "src"
-    check_base_seat_hygiene({path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}, errors)
-    taffy_sources = {
-        path: path.read_text(encoding="utf-8")
-        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges")
+    base_sources = {path: path.read_text(encoding="utf-8") for path in base.rglob("*.rs")}
+    check_base_seat_hygiene(base_sources, errors)
+    check_base_floating(base_sources, errors)
+    taffy_scan_dirs = [
+        crate_dir
+        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges", ROOT / "benches", ROOT / "examples")
         if base_dir.is_dir()
         for crate_dir in base_dir.iterdir()
+        if crate_dir.is_dir()
+    ] + [ROOT / "fuzz", ROOT / "site" / "wasm-demos"]
+    taffy_sources = {
+        path: path.read_text(encoding="utf-8")
+        for crate_dir in taffy_scan_dirs
         if (crate_dir / "src").is_dir()
         for path in (crate_dir / "src").rglob("*.rs")
     }
     other_manifests = {
         manifest_path.relative_to(ROOT).as_posix(): read_manifest(manifest_path)
-        for base_dir in (ROOT / "crates", ROOT / "kits", ROOT / "ffi", ROOT / "bridges")
-        if base_dir.is_dir()
-        for crate_dir in base_dir.iterdir()
+        for crate_dir in taffy_scan_dirs
         for manifest_path in (crate_dir / "Cargo.toml",)
         if manifest_path.is_file() and manifest_path.relative_to(ROOT).as_posix() != "crates/fret-core/Cargo.toml"
     }

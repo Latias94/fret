@@ -2,50 +2,54 @@ use std::{f32::consts::PI, time::Duration};
 
 use fret_base::{PartId, UiSurfaceRuntime, WriteOutcome, WriteRejection};
 use fret_core::{
-    EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
-    PseudoState, UiAction,
+    EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState,
+    UiAction,
     input::{PointerPhase, ShortcutPlatform},
     layout::ViewportMetrics,
     paint::PaintCache,
+    semantics::SemanticsRole,
     text::TextLayoutCache,
 };
-use fret_data::SurfaceEnvironment;
-use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-    load_blueprint,
-};
 use fret_data::frame::{SettlementOutcome, SurfaceFrame};
+use fret_data::{DataStore, SurfaceEnvironment, UiValue};
 use fret_render::{Color, Corners};
 use fret_test::{Finder, FretTester};
-use fret_ui_assets::BuiltinAssetProvider;
+
+use super::common::unique;
 
 fn mount(palette: &str, declarations: &str, body: &str, width: f32) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    let uri = AssetUri::new("wave4b.fret").unwrap();
+    mount_with_store(palette, declarations, body, width, DataStore::new())
+}
+
+fn mount_with_store(
+    palette: &str,
+    declarations: &str,
+    body: &str,
+    width: f32,
+    store: DataStore,
+) -> FretTester {
     let palette_module = palette.replace('-', "_");
     let source = format!(
         r#"@fret(1)
-import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/{palette_module}.fret"
+import "@fret_ui/app"
+import {{ {palette_module} }} from "@fret_ui/app/themes/{palette_module}.fret"
 {declarations}
-export template Fixture {{
-    col {{ width: {width}px; align-items: "stretch"; bg: $(surface.base); gap: 8px; padding: 8px; {body} }}
+export component Fixture() {{
+    col(w: {width}px, pad: 8px, gap: 8px, bg: $AppTokens.surface.base)
+        @theme(apply: {palette_module}) {{
+        {body}
+    }}
 }}
 "#
     );
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("embedded App fixture must load synchronously");
-    };
-    let mut ui = FretTester::mount(
+    let blueprint = crate::package_fixtures::fixture(&source);
+    let mut ui = FretTester::mount_with_options(
         blueprint,
         "Fixture",
         (width, 720.0),
         fret_base::CONTROL_TAGS,
+        store,
+        Default::default(),
     )
     .unwrap();
     let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([width, 720.0]), 1.0, 1.0);
@@ -79,12 +83,14 @@ fn text_area_enter_inserts_a_newline_and_primary_enter_commits_and_submits() {
     for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
         let mut ui = mount(
             "light",
-            r#"state notes: String = "Draft"
-            action save(String) = "save""#,
+            r#"
+state notes: String = "Draft"
+action save(String) = "save"
+"#,
             r#"
             Form {
-                TextArea(value <=> notes, commit: "enter")
                 on submit => emit save(notes)
+                TextArea(value <=> notes, commit: "enter")
             }
             "#,
             240.0,
@@ -100,8 +106,12 @@ fn text_area_enter_inserts_a_newline_and_primary_enter_commits_and_submits() {
         ui.pump(Duration::ZERO).unwrap();
         let draft = ui.tree.text_edit(editor).unwrap().draft().to_owned();
         assert_eq!(draft.matches('\n').count(), 1, "{platform:?}");
-        let notes = ui.mounted().unwrap().namespace().qualify("notes");
-        let notes = ui.store.find_path(&notes).unwrap();
+        let notes = ui
+            .mounted()
+            .unwrap()
+            .write_binding(editor, "value")
+            .unwrap()
+            .path;
         assert_eq!(ui.store.get(notes).unwrap().as_str(), Some("Draft"));
         assert!(ui.take_output().actions.is_empty());
 
@@ -148,11 +158,11 @@ fn dark_read_only_editors_preserve_selection_contrast_and_distinct_fill() {
         "dark",
         "",
         r#"
-        Input(read_only: true, value: "Read only")
-        Input(value: "Editable")
-        TextArea(read_only: true, value: "Read only")
-        TextArea(value: "Editable")
-        "#,
+Input(read_only: true, value: "Read only")
+Input(value: "Editable")
+TextArea(read_only: true, value: "Read only")
+TextArea(value: "Editable")
+"#,
         240.0,
     );
     for (editor_key, frame_key) in [("input", "input_frame"), ("text_area", "text_area_frame")] {
@@ -184,22 +194,28 @@ fn field_and_text_area_errors_grow_and_allow_copying() {
         "light",
         r#"state message: String = "This value could not be saved. Review your changes and enter another value before trying again.""#,
         r#"
-        Input(value: "", error: message)
-        TextArea(value: "", error: message, height: 64)
-        "#,
+Input(value: "", error: message, test_id: "name-field")
+TextArea(value: "", error: message, height: 64, test_id: "notes-field")
+"#,
         210.0,
     );
-    let error = ui.tree.children(keyed(&ui, "field_error"))[0];
-    for node in [error, keyed(&ui, "text_area_hint")] {
+    for field in ["name-field", "notes-field"] {
+        let node = unique(
+            &ui,
+            Finder::Key("field_hint")
+                .within(Finder::Key("field_error").within(Finder::TestId(field))),
+        );
         assert!(
             ui.tree.bounds(node).unwrap().height > 36.0,
             "{:?}",
             ui.tree.bounds(node)
         );
         assert!(ui.tree.is_text_selectable(node));
-    }
-    for key in ["field_label", "text_area_label"] {
-        assert!(!ui.tree.is_text_selectable(keyed(&ui, key)));
+        let label = unique(
+            &ui,
+            Finder::Key("field_label").within(Finder::TestId(field)),
+        );
+        assert!(!ui.tree.is_text_selectable(label));
     }
 }
 
@@ -209,17 +225,19 @@ fn visible_descriptions_are_selectable_and_labels_are_not() {
         "light",
         "",
         r#"
-        Input(value: "", description: "Instructions for the name")
-        TextArea(value: "", description: "Instructions for the notes")
-        "#,
+Input(value: "", description: "Instructions for the name", test_id: "name-field")
+TextArea(value: "", description: "Instructions for the notes", test_id: "notes-field")
+"#,
         240.0,
     );
-    for (hint, label) in [
-        ("field_hint", "field_label"),
-        ("text_area_hint", "text_area_label"),
-    ] {
-        assert!(ui.tree.is_text_selectable(keyed(&ui, hint)));
-        assert!(!ui.tree.is_text_selectable(keyed(&ui, label)));
+    for field in ["name-field", "notes-field"] {
+        let hint = unique(&ui, Finder::Key("field_hint").within(Finder::TestId(field)));
+        let label = unique(
+            &ui,
+            Finder::Key("field_label").within(Finder::TestId(field)),
+        );
+        assert!(ui.tree.is_text_selectable(hint));
+        assert!(!ui.tree.is_text_selectable(label));
     }
 }
 
@@ -278,9 +296,18 @@ fn text_area_editor_colors_and_stationary_danger_ring_cover_all_palettes() {
 fn runtime_field_validation_moves_the_danger_style_to_the_frame() {
     for (skin, editor_key, frame_key) in [
         (r#"Input(value: "draft")"#, "input", "input_frame"),
-        ("PasswordInput()", "password_input", "password_frame"),
+        (
+            "PasswordInput(value <=> password)",
+            "password_input",
+            "password_frame",
+        ),
     ] {
-        let mut ui = mount("dark", "", skin, 240.0);
+        let mut ui = mount(
+            "dark",
+            r#"state password: Secret<String> = """#,
+            skin,
+            240.0,
+        );
         let editor = keyed(&ui, editor_key);
         let frame = keyed(&ui, frame_key);
         assert!(ui.tree.set_focus_in(ui.root(), editor));
@@ -317,15 +344,15 @@ fn number_frame_uses_danger_halo_and_disabled_steps_are_muted() {
     let mut ui = mount(
         "dark",
         r#"
-        state mid: Number = 5
-        state low: Number = 0
-        state high: Number = 100
-        "#,
+state mid: Number? = 5.0
+state low: Number? = 0.0
+state high: Number? = 100.0
+"#,
         r#"
-        NumberField(value <=> mid)
-        NumberField(value <=> low)
-        NumberField(value <=> high)
-        "#,
+NumberField(value <=> mid)
+NumberField(value <=> low)
+NumberField(value <=> high)
+"#,
         240.0,
     );
     let frame = keyed(&ui, "number_frame");
@@ -389,15 +416,16 @@ fn number_frame_uses_danger_halo_and_disabled_steps_are_muted() {
 
 #[test]
 fn number_field_renders_one_selectable_rejection_message() {
-    let mut ui = mount(
+    let mut store = DataStore::new();
+    let amount = store.path("amount");
+    assert!(store.set(amount, 5.0.into()));
+    let mut ui = mount_with_store(
         "dark",
-        "extern amount: Number",
+        "extern amount: Number?",
         "NumberField(value <=> amount)",
         240.0,
+        store,
     );
-    let amount = ui.store.find_path("amount").unwrap();
-    assert!(ui.store.set(amount, 5.into()));
-    ui.pump(Duration::ZERO).unwrap();
     ui.click(&Finder::Key("number_increase"), true).unwrap();
     let output = ui.take_output();
     let write = output.actions.iter().find(|action| {
@@ -419,7 +447,7 @@ fn number_field_renders_one_selectable_rejection_message() {
     let messages: Vec<_> = ui
         .tree
         .node_ids()
-        .filter(|&node| matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == message))
+        .filter(|&node| matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == message))
         .collect();
     assert_eq!(messages, [*error]);
     assert!(ui.tree.bounds(*error).unwrap().height > 0.0);
@@ -460,29 +488,28 @@ fn search_hover_keeps_the_focus_border_with_a_direct_high_contrast_import() {
 fn input_affixes_and_stepper_labels_are_readable_in_dark_and_embedded_buttons_are_concentric() {
     let ui = mount(
         "dark",
-        "",
+        r#"state password: Secret<String> = """#,
         r#"
-        InputGroup(prefix_text: "Workspace", suffix_text: "Projects")
-        Stepper(steps: [{ id: "setup", label: "Setup" }], current: "setup")
-        SearchInput(query: "Workspace")
-        PasswordInput(show_submit: true)
-        Input(read_only: true, value: "Read only")
-        "#,
+InputGroup(prefix_text: "Workspace", suffix_text: "Projects")
+Stepper(steps: [{ id: 1u64, label: "Setup" }], current: 1u64, key: "stepper")
+SearchInput(query: "Workspace")
+PasswordInput(value <=> password, show_submit: true)
+Input(read_only: true, value: "Read only")
+"#,
         300.0,
     );
-    for (key, frame) in [
-        ("search_clear", "search_input"),
-        ("password_submit", "password_frame"),
+    for (label, outer) in [
+        (
+            "Clear search",
+            ui.tree.parent(keyed(&ui, "search_input")).unwrap(),
+        ),
+        ("Submit", keyed(&ui, "password_frame")),
     ] {
-        assert_eq!(
-            ui.tree.style(keyed(&ui, key)).unwrap().corners,
-            Corners::all(4.0)
+        let button = unique(
+            &ui,
+            Finder::Label(label).and(Finder::Role(SemanticsRole::Button)),
         );
-        let outer = if key == "search_clear" {
-            ui.tree.parent(keyed(&ui, frame)).unwrap()
-        } else {
-            keyed(&ui, frame)
-        };
+        assert_eq!(ui.tree.style(button).unwrap().corners, Corners::all(4.0));
         assert_eq!(ui.tree.style(outer).unwrap().corners, Corners::all(8.0));
     }
     for (label, frame) in [
@@ -490,10 +517,12 @@ fn input_affixes_and_stepper_labels_are_readable_in_dark_and_embedded_buttons_ar
         ("Projects", "input_group"),
         ("Setup", "stepper"),
     ] {
-        let text = ui.tree.children(keyed(&ui, frame)).iter().copied()
-            .flat_map(|node| std::iter::once(node).chain(ui.tree.children(node).iter().copied()))
-            .find(|&node| matches!(ui.tree.kind(node).and_then(fret_core::NodeKind::text_content), Some(fret_core::text::TextContent::Plain(value)) if value == label))
-            .unwrap();
+        let frame = keyed(&ui, frame);
+        let text = ui.tree.node_ids().find(|&node| {
+            matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(value)) if value == label)
+                && std::iter::successors(ui.tree.parent(node), |&parent| ui.tree.parent(parent))
+                    .any(|parent| parent == frame)
+        }).unwrap();
         assert!(
             luminance(ui.tree.style(text).unwrap().text_color) > 0.5,
             "{label}"
@@ -520,10 +549,10 @@ fn tabs_keep_labels_and_close_geometry_when_the_strip_scrolls() {
         "high-contrast",
         r#"action close(RowKey) = "close-tab""#,
         r#"
-        Tabs(selected: "first", items: [{ id: "first", label: "First section", closable: true }, { id: "second", label: "Second section" }]) {
-            on close(key) => emit close(key)
-        }
-        "#,
+Tabs(selected: 1u64, items: [{ id: 1u64, label: "First section", closable: true }, { id: 2u64, label: "Second section" }]) {
+    on close(key) => emit close(key)
+}
+"#,
         150.0,
     );
     let strip = keyed(&ui, "tabs_list");
@@ -540,8 +569,12 @@ fn tabs_keep_labels_and_close_geometry_when_the_strip_scrolls() {
     assert_eq!(ui.tree.bounds(first).unwrap(), first_bounds);
     assert_eq!(ui.tree.bounds(close).unwrap(), close_bounds);
     ui.click(&Finder::Key("tab_close"), true).unwrap();
-    assert!(ui.take_output().actions.iter().any(|action| matches!(action,
-        fret_core::UiAction::Trigger { payload: Some(key), .. } if key.as_str() == Some("first")
+    assert!(ui.take_output().actions.iter().any(|action| matches!(
+        action,
+        UiAction::Trigger {
+            payload: Some(fret_core::UiValue::U64(1)),
+            ..
+        }
     )));
     assert!(
         ui.tree.set_scroll_offset(strip, [400.0, 0.0]),
@@ -570,7 +603,11 @@ fn vertical_tabs_place_the_panel_beside_the_strip() {
     let ui = mount(
         "light",
         "",
-        r#"Tabs(selected: "first", orientation: "vertical", items: [{ id: "first", label: "First", content: "Panel content" }])"#,
+        r#"Tabs(
+    selected: 1u64,
+    orientation: "vertical",
+    items: [{ id: 1u64, label: "First", content: "Panel content" }],
+)"#,
         320.0,
     );
     let strip = ui.tree.bounds(keyed(&ui, "tabs_list")).unwrap();
@@ -587,14 +624,16 @@ fn vertical_tabs_place_the_panel_beside_the_strip() {
 fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
     for (body, declaration, path, value, glyph_key) in [
         (
-            r#"Accordion(expanded: opened, items: [{ id: "details", label: "Details", content: "Body" }])"#,
-            r#"extern opened: String?"#,
+            r#"Accordion::<RowKey>(expanded: opened, items: [{ id: 1u64, label: "Details", content: "Body" }])"#,
+            r#"extern opened: RowKey?"#,
             "opened",
-            fret_data::UiValue::from("details"),
+            fret_data::UiValue::from(1_u64),
             "accordion_glyph",
         ),
         (
-            r#"Collapsible(open: opened) { text("Body") }"#,
+            r#"Collapsible(open: opened) {
+    text("Body")
+}"#,
             r#"extern opened: Bool"#,
             "opened",
             fret_data::UiValue::from(true),
@@ -602,13 +641,20 @@ fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
         ),
     ] {
         for reduced_motion in [false, true] {
-            let mut ui = mount("light", declaration, body, 300.0);
+            let mut store = DataStore::new();
+            let opened = store.path(path);
+            let closed = if matches!(value, UiValue::Bool(_)) {
+                false.into()
+            } else {
+                UiValue::Null
+            };
+            let _ = store.set(opened, closed);
+            let mut ui = mount_with_store("light", declaration, body, 300.0, store);
             let glyph = keyed(&ui, glyph_key);
             let angle =
                 |ui: &FretTester| ui.tree.transform(glyph).map_or(0.0, |value| value.rotation);
             assert_eq!(angle(&ui), 0.0);
             ui.tree.set_reduced_motion(reduced_motion);
-            let opened = ui.store.find_path(path).unwrap();
             assert!(ui.store.set(opened, value.clone()));
             ui.pump(Duration::ZERO).unwrap();
             ui.pump(Duration::from_millis(80)).unwrap();
@@ -631,14 +677,16 @@ fn disclosure_chevrons_rotate_with_the_accepted_open_state() {
 fn high_contrast_press_and_hover_differ_from_the_strip_and_card() {
     let mut ui = mount(
         "high-contrast",
-        "",
+        "state details_open: Bool = false",
         r#"
-        Tabs(selected: "a", items: [{ id: "a", label: "One" }, { id: "b", label: "Two" }])
-        Card {
-            Accordion(items: [{ id: "details", label: "Details" }])
-            Collapsible(open: false) { text("Details") }
-        }
-        "#,
+Tabs(selected: 1u64, items: [{ id: 1u64, label: "One" }, { id: 2u64, label: "Two" }])
+Card() {
+    Accordion::<RowKey>(items: [{ id: 1u64, label: "Details" }])
+    Collapsible(open <=> details_open) {
+        text("Details")
+    }
+}
+"#,
         350.0,
     );
     let strip = ui.tree.style(keyed(&ui, "tabs_list")).unwrap().background;
@@ -672,9 +720,24 @@ fn high_contrast_press_and_hover_differ_from_the_strip_and_card() {
         ui.dispatch(PointerPhase::Down(button).at(PointerId::Mouse, point));
         ui.pump(Duration::ZERO).unwrap();
         let pressed = ui.tree.style(target).unwrap().background;
-        assert_ne!(pressed, container);
-        assert_ne!(pressed, resting);
+        assert_ne!(
+            pressed,
+            container,
+            "{}: {:?}, bounds={:?}, hit={:?}",
+            ui.tree.key(target).unwrap(),
+            ui.tree.pseudo_state(target),
+            ui.tree.visual_bounds(target),
+            ui.tree.hit_test(ui.root(), point)
+        );
+        assert_ne!(
+            pressed,
+            resting,
+            "{}: {:?}",
+            ui.tree.key(target).unwrap(),
+            ui.tree.pseudo_state(target)
+        );
         assert!(contrast(luminance(Color::WHITE), luminance(pressed)) >= 7.0);
         ui.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
+        ui.pump(Duration::from_millis(200)).unwrap();
     }
 }

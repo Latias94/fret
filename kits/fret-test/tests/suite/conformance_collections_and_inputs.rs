@@ -63,44 +63,26 @@ fn assert_surface_clean(ui: &FretTester) {
 #[test]
 fn combobox_ime_guards_enter_and_escape_and_skips_disabled_options() {
     let source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state picked: RowKey? = null
-    col {
-        width: 360px
-        height: 260px
-        padding: 12px
-        combobox {
-            key: "combo"
-            value <=> picked
-            text_input @part(input) {
-                key: "combo_input"
-                aria-label: "Framework"
-                width: 220px
-                height: 32px
-            }
-            col @part(content) {
-                key: "combo_popup"
-                width: 220px
-                box @part(option) {
-                    key: "opt_alpha"
-                    item-key: "alpha"
-                    aria-label: "Alpha"
-                    height: 30px
+    col(w: 360px, h: 260px, pad: 12px) {
+        combobox(key: "combo", value <=> picked) {
+            text_input(key: "combo_input", a11y_label: "Framework", w: 220px, h: 32px) as part input
+            col(key: "combo_popup", w: 220px) as part content {
+                frame(key: "opt_alpha", item_key: "alpha", a11y_label: "Alpha", h: 30px) as part option {
                     text("Alpha")
                 }
-                box @part(option) {
-                    key: "opt_beta"
-                    item-key: "beta"
-                    disabled: true
-                    aria-label: "Beta (Disabled)"
-                    height: 30px
+                frame(
+                    key: "opt_beta",
+                    item_key: "beta",
+                    disabled: true,
+                    a11y_label: "Beta (Disabled)",
+                    h: 30px,
+                ) as part option {
                     text("Beta")
                 }
-                box @part(option) {
-                    key: "opt_gamma"
-                    item-key: "gamma"
-                    aria-label: "Gamma"
-                    height: 30px
+                frame(key: "opt_gamma", item_key: "gamma", a11y_label: "Gamma", h: 30px) as part option {
                     text("Gamma")
                 }
             }
@@ -190,68 +172,36 @@ template Main {
 #[test]
 fn select_skips_disabled_ends_resets_typeahead_and_escape_restores_trigger() {
     let source = r#"@fret(1)
-extern tree_kind: RowKey
-template Main {
-    col {
-        width: 340px
-        height: 280px
-        padding: 12px
-        select {
-            key: "sel"
-            value <=> tree_kind
-            button @part(trigger) {
-                key: "sel_trigger"
-                aria-label: "Tree"
-                value: "Birch"
-                width: 160px
-                height: 32px
-            }
-            col @part(content) {
-                key: "sel_popup"
-                width: 160px
-                box @part(option) {
-                    key: "opt_disabled_first"
-                    item-key: "acacia"
-                    disabled: true
-                    aria-label: "Acacia"
-                    height: 28px
+
+extern tree_kind: String
+
+export component Main() {
+    col(w: 340px, h: 280px, pad: 12px) {
+        select(key: "sel", value <=> tree_kind) {
+            button(key: "sel_trigger", a11y_label: "Tree", label: "Birch", w: 160px, h: 32px) as part trigger
+            col(key: "sel_popup", w: 160px) as part content {
+                frame(
+                    key: "opt_disabled_first",
+                    item_key: "acacia",
+                    disabled: true,
+                    a11y_label: "Acacia",
+                    h: 28px,
+                ) as part option {
                     text("Acacia")
                 }
-                box @part(option) {
-                    key: "opt_alder"
-                    item-key: "alder"
-                    aria-label: "Alder"
-                    height: 28px
+                frame(key: "opt_alder", item_key: "alder", a11y_label: "Alder", h: 28px) as part option {
                     text("Alder")
                 }
-                box @part(option) {
-                    key: "opt_birch"
-                    item-key: "birch"
-                    aria-label: "Birch"
-                    height: 28px
+                frame(key: "opt_birch", item_key: "birch", a11y_label: "Birch", h: 28px) as part option {
                     text("Birch")
                 }
-                box @part(option) {
-                    key: "opt_cedar"
-                    item-key: "cedar"
-                    disabled: true
-                    aria-label: "Cedar"
-                    height: 28px
+                frame(key: "opt_cedar", item_key: "cedar", disabled: true, a11y_label: "Cedar", h: 28px) as part option {
                     text("Cedar")
                 }
-                box @part(option) {
-                    key: "opt_dogwood"
-                    item-key: "dogwood"
-                    aria-label: "Dogwood"
-                    height: 28px
+                frame(key: "opt_dogwood", item_key: "dogwood", a11y_label: "Dogwood", h: 28px) as part option {
                     text("Dogwood")
                 }
-                box @part(option) {
-                    key: "opt_disabled_last"
-                    item-key: "elm"
-                    disabled: true
-                    aria-label: "Elm"
-                    height: 28px
+                frame(key: "opt_disabled_last", item_key: "elm", disabled: true, a11y_label: "Elm", h: 28px) as part option {
                     text("Elm")
                 }
             }
@@ -350,55 +300,29 @@ template Main {
 #[test]
 fn slider_respects_rtl_arrow_reversal_clamping_and_disabled_guard() {
     let source = r#"@fret(1)
-template Main {
+
+export component Main() {
     state vol: Number = 50
     state locked_vol: Number = 40
-    col {
-        width: 360px
-        height: 180px
-        padding: 16px
-        gap: 20px
-        slider {
-            key: "vol_slider"
-            value <=> vol
-            min: 0
-            max: 100
-            step: 5
-            large-step: 20
-            width: 240px
-            height: 28px
-            box @part(track) {
-                key: "vol_track"
-                width: 240px
-                height: 8px
-                box @part(fill) { height: 8px }
-                box @part(thumb) {
-                    key: "vol_thumb"
-                    aria-label: "Volume"
-                    width: 18px
-                    height: 18px
-                }
+    col(w: 360px, h: 180px, pad: 16px, gap: 20px) {
+        slider(key: "vol_slider", value <=> vol, min: 0, max: 100, step: 5, large_step: 20, w: 240px, h: 28px) {
+            row(key: "vol_track", w: 240px, h: 8px) as part track {
+                frame(h: 8px) as part fill
+                frame(key: "vol_thumb", a11y_label: "Volume", w: 18px, h: 18px) as part thumb
             }
         }
-        slider {
-            key: "disabled_slider"
-            value <=> locked_vol
-            disabled: true
-            min: 0
-            max: 100
-            step: 5
-            width: 240px
-            height: 28px
-            box @part(track) {
-                key: "disabled_track"
-                width: 240px
-                height: 8px
-                box @part(thumb) {
-                    key: "disabled_thumb"
-                    aria-label: "Locked Volume"
-                    width: 18px
-                    height: 18px
-                }
+        slider(
+            key: "disabled_slider",
+            value <=> locked_vol,
+            disabled: true,
+            min: 0,
+            max: 100,
+            step: 5,
+            w: 240px,
+            h: 28px,
+        ) {
+            frame(key: "disabled_track", w: 240px, h: 8px) as part track {
+                frame(key: "disabled_thumb", a11y_label: "Locked Volume", w: 18px, h: 18px) as part thumb
             }
         }
     }
@@ -493,58 +417,61 @@ template Main {
 #[test]
 fn tabs_radio_group_and_nested_accordion_honor_rtl_disabled_skip_and_isolation() {
     let source = r#"@fret(1)
-template Main {
-    state tab_val: RowKey = "one"
-    state radio_val: RowKey = "a"
-    col {
-        width: 460px
-        height: 360px
-        padding: 12px
-        gap: 12px
-        tabs {
-            key: "tabs"
-            value <=> tab_val
-            row @part(list) {
-                gap: 6px
-                button @part(tab) { key: "t1"; item-key: "one"; value: "One"; width: 70px; height: 28px }
-                button @part(tab) { key: "t2"; item-key: "two"; disabled: true; value: "Two"; width: 70px; height: 28px }
-                button @part(tab) { key: "t3"; item-key: "three"; value: "Three"; width: 70px; height: 28px }
+
+export component Main() {
+    state tab_val: String = "one"
+    state radio_val: String = "a"
+    col(w: 460px, h: 360px, pad: 12px, gap: 12px) {
+        tabs(key: "tabs", value <=> tab_val) {
+            row(gap: 6px) as part list {
+                button(key: "t1", item_key: "one", a11y_label: "One", w: 70px, h: 28px) as part tab
+                button(key: "t2", item_key: "two", disabled: true, a11y_label: "Two", w: 70px, h: 28px) as part tab
+                button(key: "t3", item_key: "three", a11y_label: "Three", w: 70px, h: 28px) as part tab
             }
-            box @part(panel) { item-key: "one"; text("P1") }
-            box @part(panel) { item-key: "two"; text("P2") }
-            box @part(panel) { item-key: "three"; text("P3") }
-        }
-        radio_group {
-            key: "radios"
-            orientation: "horizontal"
-            value <=> radio_val
-            row {
-                gap: 8px
-                box @part(item) { key: "r1"; item-key: "a"; aria-label: "A"; width: 60px; height: 28px; text("A") }
-                box @part(item) { key: "r2"; item-key: "b"; disabled: true; aria-label: "B"; width: 60px; height: 28px; text("B") }
-                box @part(item) { key: "r3"; item-key: "c"; aria-label: "C"; width: 60px; height: 28px; text("C") }
+            frame(item_key: "one") as part panel {
+                text("P1")
+            }
+            frame(item_key: "two") as part panel {
+                text("P2")
+            }
+            frame(item_key: "three") as part panel {
+                text("P3")
             }
         }
-        accordion {
-            key: "outer_acc"
-            col {
-                gap: 4px
-                button @part(trigger) { key: "oa1"; item-key: "s1"; value: "Outer 1"; width: 140px; height: 28px }
-                col @part(content) {
-                    item-key: "s1"
-                    accordion {
-                        key: "inner_acc"
-                        col {
-                            gap: 4px
-                            button @part(trigger) { key: "ia1"; item-key: "i1"; value: "Inner 1"; width: 120px; height: 26px }
-                            box @part(content) { item-key: "i1"; text("Inner body 1") }
-                            button @part(trigger) { key: "ia2"; item-key: "i2"; value: "Inner 2"; width: 120px; height: 26px }
-                            box @part(content) { item-key: "i2"; text("Inner body 2") }
+        radio_group(key: "radios", orientation: .horizontal, value <=> radio_val) {
+            row(gap: 8px) {
+                frame(key: "r1", item_key: "a", a11y_label: "A", w: 60px, h: 28px) as part item {
+                    text("A")
+                }
+                frame(key: "r2", item_key: "b", disabled: true, a11y_label: "B", w: 60px, h: 28px) as part item {
+                    text("B")
+                }
+                frame(key: "r3", item_key: "c", a11y_label: "C", w: 60px, h: 28px) as part item {
+                    text("C")
+                }
+            }
+        }
+        accordion(key: "outer_acc") {
+            col(gap: 4px) {
+                button(key: "oa1", item_key: "s1", a11y_label: "Outer 1", w: 140px, h: 28px) as part trigger
+                col(item_key: "s1") as part content {
+                    accordion(key: "inner_acc") {
+                        col(gap: 4px) {
+                            button(key: "ia1", item_key: "i1", a11y_label: "Inner 1", w: 120px, h: 26px) as part trigger
+                            frame(item_key: "i1") as part content {
+                                text("Inner body 1")
+                            }
+                            button(key: "ia2", item_key: "i2", a11y_label: "Inner 2", w: 120px, h: 26px) as part trigger
+                            frame(item_key: "i2") as part content {
+                                text("Inner body 2")
+                            }
                         }
                     }
                 }
-                button @part(trigger) { key: "oa2"; item-key: "s2"; value: "Outer 2"; width: 140px; height: 28px }
-                box @part(content) { item-key: "s2"; text("Outer body 2") }
+                button(key: "oa2", item_key: "s2", a11y_label: "Outer 2", w: 140px, h: 28px) as part trigger
+                frame(item_key: "s2") as part content {
+                    text("Outer body 2")
+                }
             }
         }
     }
@@ -624,43 +551,19 @@ template Main {
 #[test]
 fn drag_number_mixed_math_wrap_around_and_ime_preedit_guard() {
     let source = r#"@fret(1)
+
 extern mixed_val: Number
-template Main {
+
+export component Main() {
     state angle: Number = 355
-    col {
-        width: 340px
-        height: 160px
-        padding: 12px
-        gap: 12px
-        drag_number {
-            key: "mixed_num"
-            value <=> mixed_val
-            relative: true
-            min: -1000
-            max: 1000
-            step: 1
-            text_input @part(input) {
-                key: "mixed_input"
-                aria-label: "Mixed Scale"
-                width: 140px
-                height: 28px
-            }
-            box @part(handle) { key: "mixed_handle"; width: 32px; height: 28px }
+    col(w: 340px, h: 160px, pad: 12px, gap: 12px) {
+        drag_number(key: "mixed_num", value <=> mixed_val, relative: true, min: -1000, max: 1000, step: 1) {
+            text_input(key: "mixed_input", a11y_label: "Mixed Scale", w: 140px, h: 28px) as part input
+            frame(key: "mixed_handle", w: 32px, h: 28px) as part handle
         }
-        drag_number {
-            key: "angle_num"
-            value <=> angle
-            wrap-around: true
-            min: 0
-            max: 360
-            step: 10
-            text_input @part(input) {
-                key: "angle_input"
-                aria-label: "Angle"
-                width: 140px
-                height: 28px
-            }
-            box @part(handle) { key: "angle_handle"; width: 32px; height: 28px }
+        drag_number(key: "angle_num", value <=> angle, wrap_around: true, min: 0, max: 360, step: 10) {
+            text_input(key: "angle_input", a11y_label: "Angle", w: 140px, h: 28px) as part input
+            frame(key: "angle_handle", w: 32px, h: 28px) as part handle
         }
     }
 }
@@ -792,30 +695,18 @@ template Main {
 #[test]
 fn virtualized_combobox_1000_items_offscreen_pin_and_deleted_key_never_commits() {
     let source = r#"@fret(1)
+
+extern readonly combobox_options: VirtualAdapter<u64> = "combobox.options"
 action create_item(String) = "create_item"
-template Main {
-    col {
-        width: 360px
-        height: 280px
-        padding: 12px
-        combobox @virtual(adapter: "combobox.options", when: true) {
-            key: "vcombo"
-            local-filter: false
+
+export component Main() {
+    col(w: 360px, h: 280px, pad: 12px) {
+        combobox(key: "vcombo", local_filter: false) {
             on create(val) => emit create_item(val)
-            text_input @part(input) {
-                key: "vcombo_input"
-                aria-label: "Thousand Items"
-                width: 220px
-                height: 30px
-            }
-            scroll_view @part(content) {
-                key: "vcombo_popup"
-                width: 220px
-                height: 160px
-                for item @virtual(adapter: "combobox.options", capacity: 16) {
-                    box @part(option) {
-                        item-key: item
-                        height: 28px
+            text_input(key: "vcombo_input", a11y_label: "Thousand Items", w: 220px, h: 30px) as part input
+            scroll_view(key: "vcombo_popup", w: 220px, h: 160px, axis: .y) as part content {
+                for item in @virtual(combobox_options, extent: 24px, capacity: 16) {
+                    frame(item_key: item, h: 28px) as part option {
                         text("Item")
                     }
                 }

@@ -312,11 +312,10 @@ impl UiTree {
         {
             return false;
         }
-        self.text_styles
-            .entry(id)
-            .expect("live text node")
-            .or_default()
-            .text_modifier_range = modifier;
+        let Some(entry) = self.text_styles.entry(id) else {
+            return false;
+        };
+        entry.or_default().text_modifier_range = modifier;
         self.mark_dirty(id, DirtyFlags::PAINT);
         true
     }

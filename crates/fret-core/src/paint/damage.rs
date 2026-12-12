@@ -7,13 +7,13 @@ use std::{
 
 use fret_render::{
     Affine2d, BlendMode, ClipContour, ClipShape, DamageRegion, DrawCmd, DrawList, FontResolver,
-    FontScope, GlyphRunSource, PixelSnap, Rect,
+    FontScope, GlyphRunSource, PixelSnap, Rect, SnapMode,
 };
 use rustc_hash::FxHashMap;
 
 use crate::{NodeId, TreeId, spatial::TransformSpace, text::TextLayoutCache};
 
-use super::quad_outsets;
+use super::{FullDamageReason, PaintDamagePath, quad_outsets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PaintKey {
@@ -62,13 +62,24 @@ impl PaintDamage {
 
     /// Labels the commands just emitted by the existing paint walk.
     pub(super) fn mark(&mut self, key: PaintKey, list: &DrawList) {
-        let end = list.commands().len();
+        self.mark_at(key, list.commands().len());
+    }
+
+    pub(super) fn mark_at(&mut self, key: PaintKey, end: usize) {
         if end != self.marks.last().map_or(0, |&(end, _)| end) {
             self.marks.push((end, key));
         }
     }
 
-    pub(super) fn remove_surface(&mut self, key: (TreeId, NodeId)) {
+    pub(super) fn mark_count(&self) -> usize {
+        self.marks.len()
+    }
+
+    pub(super) fn marks_from(&self, start: usize) -> &[(usize, PaintKey)] {
+        &self.marks[start..]
+    }
+
+    pub(super) fn remove_surface(&mut self, key: (TreeId, NodeId)) -> PaintDamagePath {
         self.region = DamageRegion::EMPTY;
         if let Some(previous) = self.surfaces.remove(&key) {
             self.forgotten.remove(&key);
@@ -78,7 +89,9 @@ impl PaintDamage {
         } else if self.forgotten.remove(&key) {
             // Another surface's extraction pruned this retired root before its own removal extract.
             self.region = DamageRegion::FULL;
+            return PaintDamagePath::Full(FullDamageReason::SurfaceForgotten);
         }
+        self.path(None)
     }
 
     pub(super) fn forget_surface(&mut self, key: (TreeId, NodeId)) {
@@ -104,24 +117,32 @@ impl PaintDamage {
         list: &DrawList,
         text: &TextLayoutCache,
         scale: f32,
-    ) {
+    ) -> PaintDamagePath {
         let commands = Commands { list, text, scale };
         if !self.scan.collect(&commands, &mut self.marks) {
             self.surfaces.remove(&key);
             self.region = DamageRegion::FULL;
-            return;
+            return PaintDamagePath::Full(FullDamageReason::UnboundedOrScanFallback);
         }
 
         self.region = DamageRegion::EMPTY;
+        let forgotten = self.forgotten.remove(&key);
+        let mut reason = None;
         let previous = match self.surfaces.entry(key) {
             Entry::Vacant(slot) => {
                 self.region = DamageRegion::FULL;
+                reason = Some(if forgotten {
+                    FullDamageReason::SurfaceForgotten
+                } else {
+                    FullDamageReason::FirstFrame
+                });
                 slot.insert(Snapshot::default())
             }
             Entry::Occupied(slot) => slot.into_mut(),
         };
-        if previous.scale != scale.to_bits() {
+        if reason.is_none() && previous.scale != scale.to_bits() {
             self.region = DamageRegion::FULL;
+            reason = Some(FullDamageReason::ScaleChanged);
         }
         if !self.region.is_full() {
             self.region = compare(
@@ -144,6 +165,26 @@ impl PaintDamage {
         }
         previous.scale = scale.to_bits();
         std::mem::swap(&mut previous.records, &mut self.scan.records);
+        self.path(reason)
+    }
+
+    fn path(&self, reason: Option<FullDamageReason>) -> PaintDamagePath {
+        if self.region.is_full() {
+            PaintDamagePath::Full(reason.unwrap_or(FullDamageReason::UnboundedOrScanFallback))
+        } else {
+            PaintDamagePath::Incremental
+        }
+    }
+
+    pub(super) fn verification_baseline(&self, key: (TreeId, NodeId)) -> Self {
+        let mut copy = Self::default();
+        if let Some(snapshot) = self.surfaces.get(&key) {
+            copy.surfaces.insert(key, snapshot.clone());
+        }
+        if self.forgotten.contains(&key) {
+            copy.forgotten.insert(key);
+        }
+        copy
     }
 }
 
@@ -176,7 +217,7 @@ impl super::PaintCache {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Snapshot {
     scale: u32,
     records: Vec<PaintRecord>,
@@ -188,7 +229,7 @@ enum RecordKey {
     Layer(PaintKey, usize),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PaintRecord {
     key: RecordKey,
     fingerprint: u64,
@@ -337,15 +378,17 @@ impl Footprint {
 struct Transform {
     world: TransformSpace,
     fingerprint: u64,
+    snap: SnapMode,
 }
 
 impl Transform {
     const ROOT: Self = Self {
         world: TransformSpace::IDENTITY,
         fingerprint: 0,
+        snap: SnapMode::Pixel,
     };
 
-    fn push(self, matrix: [[f32; 4]; 4], fingerprint: u64) -> Self {
+    fn push(self, matrix: [[f32; 4]; 4], fingerprint: u64, snap: SnapMode) -> Self {
         let [x, y, z, t] = matrix;
         let local = if [x[2], x[3], y[2], y[3], t[2], t[3]] == [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
             && z == [0.0, 0.0, 1.0, 0.0]
@@ -361,6 +404,7 @@ impl Transform {
         Self {
             world: self.world.compose(local),
             fingerprint,
+            snap: self.snap.inherit(snap),
         }
     }
 
@@ -463,9 +507,11 @@ impl CommandScan {
                 hash.finish()
             };
             match *command {
-                DrawCmd::PushTransform(id) => self
-                    .transforms
-                    .push(transform.push(*frame.list.transform(id)?, fingerprint())),
+                DrawCmd::PushTransform(id) => self.transforms.push(transform.push(
+                    *frame.list.transform(id)?,
+                    fingerprint(),
+                    frame.list.transform_snap(id)?,
+                )),
                 DrawCmd::PopTransform => {
                     self.transforms.pop()?;
                 }
@@ -551,6 +597,11 @@ impl CommandScan {
                     }
                     paint.bounds = paint.bounds.union(bounds);
                     context.hash(&mut paint.hash);
+                    frame
+                        .list
+                        .pixel_origin()
+                        .map(f32::to_bits)
+                        .hash(&mut paint.hash);
                     frame.list.hash_command(command, &mut paint.hash);
                     let mut extent = bounds;
                     let is_blur = if let DrawCmd::BackdropBlur { radius, .. } = *command {
@@ -631,12 +682,23 @@ impl Commands<'_> {
             }
         };
         let unsnapped = projected(contour);
-        Some(match (shape, PixelSnap::new(self.scale, world)) {
+        Some(match (shape, self.snap(transform)) {
             (ClipShape::Box(clip), Some(snap)) => {
                 unsnapped.union(projected(clip.resolve(Some(snap))))
             }
             _ => unsnapped,
         })
+    }
+
+    fn snap(&self, transform: Transform) -> Option<PixelSnap> {
+        if transform.snap != SnapMode::Pixel {
+            return None;
+        }
+        PixelSnap::with_origin(
+            self.scale,
+            transform.world.affine()?,
+            self.list.pixel_origin(),
+        )
     }
 
     fn paint_bounds(
@@ -647,10 +709,7 @@ impl Commands<'_> {
         fonts: &mut FontBounds,
     ) -> Footprint {
         let pixel = self.pixel();
-        let snap = transform
-            .world
-            .affine()
-            .and_then(|world| PixelSnap::new(self.scale, world));
+        let snap = self.snap(transform);
         let projected = |rect: Rect, padding: f32| {
             let bound = |rect: Rect| transform.project(rect.outset(Default::default(), padding));
             let raw = bound(rect);
@@ -811,35 +870,31 @@ impl FontBounds {
 
 fn font_ink_bounds(fonts: &TextLayoutCache, id: u32) -> Option<Rect> {
     let source = fonts.resolve_font(id)?;
-    let face = swash::FontRef::from_index(source.data, source.index as usize)?;
-    let table = |tag| face.table(swash::tag_from_bytes(tag));
+    use skrifa::{FontRef, Tag, raw::TableProvider};
+
+    let face = FontRef::from_index(source.data, source.index).ok()?;
+    let table = |tag| face.table_data(Tag::new(tag)).is_some();
     // The OpenType head box encloses unhinted default-location outlines. Bitmap
     // strikes, color transforms and nondefault variable outlines can escape it.
     if source.normalized_coords.iter().any(|&coord| coord != 0)
-        || table(b"COLR").is_some()
-        || table(b"SVG ").is_some()
-        || face.color_strikes().next().is_some()
-        || face.alpha_strikes().next().is_some()
+        || [b"COLR", b"SVG ", b"sbix", b"CBDT", b"EBDT"]
+            .into_iter()
+            .any(table)
     {
         return None;
     }
-    let head = table(b"head")?;
-    let units = u16::from_be_bytes(head.get(18..20)?.try_into().ok()?);
+    let head = face.head().ok()?;
+    let units = head.units_per_em();
     if units == 0 {
         return None;
     }
-    let edges = head.get(36..44)?;
-    let [left, bottom, right, top] = std::array::from_fn(|i| {
-        f32::from(i16::from_be_bytes([edges[i * 2], edges[i * 2 + 1]])) / f32::from(units)
-    });
+    let [left, bottom, right, top] = [head.x_min(), head.y_min(), head.x_max(), head.y_max()]
+        .map(|edge| f32::from(edge) / f32::from(units));
     if left >= right || bottom >= top {
         return None;
     }
-    let bounds = Rect::new(left, -top, right - left, top - bottom);
+    let bounds = Rect::new(left, -top, right - left, top - bottom)
+        .outset(Default::default(), source.embolden_outset_em());
     let skew = -source.skew_degrees.unwrap_or(0.0).to_radians().tan();
-    let bounds = Affine2d::from_cols([1.0, 0.0], [skew, 1.0], [0.0; 2]).bounds(bounds);
-    Some(bounds.outset(
-        Default::default(),
-        if source.embolden { 1.0 / 16.0 } else { 0.0 },
-    ))
+    Some(Affine2d::from_cols([1.0, 0.0], [skew, 1.0], [0.0; 2]).bounds(bounds))
 }

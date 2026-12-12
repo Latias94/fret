@@ -1,0 +1,166 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudFill, HudPanelSkin, HudTypography } from "./primitives.fret"
+
+export enum ResourceKind { Health, Mana, Stamina, Shield }
+
+export enum PromptTone { Default, Primary, Danger }
+
+export fn resource_ink(kind: ResourceKind) -> Color {
+    match kind {
+        .Health => $GameTokens.resource.health,
+        .Mana => $GameTokens.resource.mana,
+        .Stamina => $GameTokens.resource.stamina,
+        .Shield => $GameTokens.resource.shield,
+    }
+}
+
+component VitalTrack(
+    current: Number,
+    ghost: Number,
+    shield: Number,
+    ink: Color,
+    critical: Bool,
+    ...root: Props<Layout, Paint>,
+) {
+    stack &track(
+        h: 12dp * $GameViewportTokens.scale,
+        bg: $GameTokens.track,
+        border: {
+            width: $GameTokens.outline_width,
+            color: critical ? $GameTokens.signal.danger : $GameTokens.outline,
+        },
+        border_style: critical ? .dashed : .solid,
+        radius: $GameTokens.radius / 2,
+        overflow: .clip,
+        ...root,
+    ) as export part segment: Skin<Paint> {
+        HudFill(fraction: ghost, ink: $GameTokens.damage_ghost)
+        HudFill(fraction: current, ink: ink) as export part current = ink: Skin<Paint>
+        if shield > 0.0 {
+            HudFill(
+                fraction: shield,
+                ink: $GameTokens.resource.shield,
+                h: 3dp * $GameViewportTokens.scale,
+            )
+        }
+    }
+}
+
+export component VitalBar(
+    label: String = "Health",
+    kind: ResourceKind = .Health,
+    current: Number = 1.0,
+    ghost: Number? = null,
+    shield: Number = 0.0,
+    readout: String = "",
+    segmented: Bool = false,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    let fraction = clamp(0.0, current, 1.0)
+    let trail = max(fraction, clamp(0.0, ghost ?? fraction, 1.0))
+    let critical = kind == .Health && fraction <= 0.25
+    let ink = critical ? $GameTokens.signal.danger : resource_ink(kind)
+    col &vital(
+        skin: HudTypography,
+        gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+        hit: .none,
+        role: .progressbar,
+        a11y_label: critical ? f"{label}, Critical" : label,
+        aria_valuenow: fraction * 100.0,
+        aria_valuetext: readout,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        row(w: .fill, align_x: .space_between, align_y: .baseline, gap: $GameTokens.space_sm) {
+            text(
+                label,
+                w: 1fr,
+                color: critical ? ink : $GameTokens.ink,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            )
+            if readout != "" {
+                text(
+                    readout,
+                    font_numeric: .tabular,
+                    direction: .ltr,
+                    color: $GameTokens.muted,
+                    selectable: false,
+                ) as export part readout: Skin<Paint, Typography>
+            }
+        }
+        row &track(
+            w: .fill,
+            gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+            a11y: .decorative,
+        ) as export part track: Skin<Paint> {
+            if segmented {
+                for segment in [0, 1, 2, 3] key segment {
+                    VitalTrack(
+                        w: 1fr,
+                        current: fraction * 4 - segment,
+                        ghost: trail * 4 - segment,
+                        shield: shield * 4 - segment,
+                        ink: ink,
+                        critical: critical,
+                    ) {
+                        export part segment = segment: Skin<Paint>
+                        export part current = current: Skin<Paint>
+                    }
+                }
+            } else {
+                VitalTrack(
+                    w: 1fr,
+                    current: fraction,
+                    ghost: trail,
+                    shield: shield,
+                    ink: ink,
+                    critical: critical,
+                ) {
+                    export part segment = segment: Skin<Paint>
+                    export part current = current: Skin<Paint>
+                }
+            }
+        }
+    }
+}
+
+export component ActionPromptChip(
+    glyph: String = "A",
+    action_label: String = "Interact",
+    tone: PromptTone = .Default,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    let ink = match tone {
+        .Default => $GameTokens.accent,
+        .Primary => $GameTokens.resource.health,
+        .Danger => $GameTokens.signal.danger,
+    }
+    row &chip(
+        skin: HudPanelSkin,
+        pad_x: $GameTokens.space_sm * $GameViewportTokens.scale,
+        pad_y: $GameTokens.space_xs * $GameViewportTokens.scale,
+        align_y: .center,
+        hit: .none,
+        role: .group,
+        a11y_label: f"{glyph} {action_label}",
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        text(
+            glyph,
+            direction: .ltr,
+            pad_x: 6dp,
+            bg: $GameTokens.band,
+            radius: $GameTokens.radius / 2,
+            color: ink,
+            font_weight: 700,
+            selectable: false,
+            a11y: .decorative,
+        ) as export part glyph: Skin<Paint, Typography>
+        text(action_label, truncate: true, selectable: false, a11y: .decorative)
+    }
+}

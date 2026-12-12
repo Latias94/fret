@@ -630,6 +630,7 @@ pub(super) fn compose_pane(
                                 shadows: view.shadows.iter().copied().collect(),
                                 gradient: view.gradient.map(own_gradient),
                                 border_style: view.border_style,
+                                border_colors: view.border_colors,
                                 background_clip: view.background_clip,
                             })
                         });

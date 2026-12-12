@@ -244,6 +244,9 @@ pub const VIRTUAL_ROW_RESET: ResetSpec = ResetSpec {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TagMetadata {
     pub coercions: &'static [PropertyCoercionSpec],
+    /// Conversions for properties whose compiler type accepts both numbers and lengths.
+    /// TagSpec's authored coercions admit only one value kind at bundle mount time.
+    pub scalar_coercions: &'static [PropertyCoercionSpec],
     pub port_domains: &'static [PortDomainSpec],
     pub template_ref_props: &'static [&'static str],
     pub reset: Option<ResetSpec>,
@@ -252,6 +255,7 @@ pub(crate) struct TagMetadata {
 impl TagMetadata {
     pub const EMPTY: Self = Self {
         coercions: &[],
+        scalar_coercions: &[],
         port_domains: &[],
         template_ref_props: &[],
         reset: None,
@@ -336,6 +340,7 @@ impl ControlSpec {
             .with_control_behavior(self.control_metadata())
             .with_projected_contract("fret-base", 1)
             .with_property_coercions(self.metadata.coercions)
+            .with_scalar_coercions(self.metadata.scalar_coercions)
             .with_port_domains(self.metadata.port_domains)
             .with_template_ref_props(self.metadata.template_ref_props);
         let tag = if let Some(reset) = self.metadata.reset {

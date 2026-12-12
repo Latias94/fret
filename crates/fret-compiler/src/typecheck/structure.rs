@@ -3,32 +3,46 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fret_syntax::ast::{self, AstNode, BindingMode, Expr, ParamMode};
+use fret_syntax::ast::{self, AstNode, Expr, ParamMode};
 use fret_syntax::{BuiltinDirective, SyntaxKind as K, SyntaxNode};
 
 use crate::linker::LinkedProgram;
 use crate::{CompilerDiagnostic, PackageRole};
 
-use super::expr::PSEUDO_STATES;
-
+mod channels;
+mod handles;
 #[path = "lints.rs"]
 mod lints;
+use handles::{check_handles, lacks_portal_host};
+mod motion;
+mod slots;
 
-pub(crate) const CAP_LAYOUT: u8 = 1 << 0;
-pub(crate) const CAP_PAINT: u8 = 1 << 1;
-pub(crate) const CAP_COMPOSITE: u8 = 1 << 2;
-pub(crate) const CAP_TYPOGRAPHY: u8 = 1 << 3;
-pub(crate) const CAP_TRANSFORM: u8 = 1 << 4;
-pub(crate) const CAP_MOTION: u8 = 1 << 5;
-pub(crate) const CAP_A11Y: u8 = 1 << 6;
-pub(crate) const CAP_HIT: u8 = 1 << 7;
+pub(super) use channels::place_name;
+use channels::{Channel, Channels};
+
+pub(super) use slots::parent_nodes;
+use slots::{Flow, Slots, check_fills, check_slot_root, collect_slots, repeated_fills, root_style};
+
+use motion::{
+    Frames, check_track_limit, collect_frames, directive_caps, split_numeric, track_peak,
+};
+pub(super) use motion::{measure, milliseconds};
+pub(crate) use motion::{mod_track_peak, motion_timing, motion_track_name};
+
+use fret_loader::schema::{BuiltinProp, MOD_ALLOWED_CAPS as MOD_CAPS};
+pub(crate) use fret_loader::schema::{
+    CAP_A11Y, CAP_COMPOSITE, CAP_HIT, CAP_LAYOUT, CAP_MOTION, CAP_PAINT, CAP_TRANSFORM,
+    CAP_TYPOGRAPHY,
+};
 
 const NATIVE_PART_CAPS: u8 = CAP_PAINT | CAP_TYPOGRAPHY | CAP_MOTION;
-const MOD_CAPS: u8 = CAP_PAINT | CAP_COMPOSITE | CAP_TYPOGRAPHY | CAP_TRANSFORM | CAP_MOTION;
 
 #[derive(Debug, Default)]
 pub(crate) struct Structure {
     pub(crate) entries: BTreeMap<Site, Vec<String>>,
+    pub(crate) row_template_entries: BTreeMap<Site, Vec<String>>,
+    pub(crate) row_templates: Vec<(usize, String, String)>,
+    pub(crate) internal_row_entries: BTreeSet<String>,
     pub(crate) export_parts: BTreeMap<(String, String), u8>,
     pub(crate) overrides: Vec<Override>,
     pub(super) verified_roots: BTreeMap<Site, ast::Node>,
@@ -221,64 +235,31 @@ fn capabilities(
 }
 
 pub(super) fn property_caps(property: &str, expression: Option<&Expr>) -> u8 {
-    match property {
-        "bg" | "bg_image" | "outline" | "opacity" | "fill" | "fit" | "sampling" | "pixel_snap"
-        | "cursor" | "visible" | "border_style" => CAP_PAINT,
-        "backdrop_blur"
-        | "backdrop_saturation"
-        | "box_shadow"
-        | "clip_path"
-        | "blend_mode"
-        | "isolation"
-        | "color_matrix"
-        | "filter" => CAP_COMPOSITE,
-        "color" | "font_family" | "font_size" | "font_weight" | "line_height" | "text_align"
-        | "font_style" | "font_numeric" | "letter_spacing" | "lang" | "overflow_wrap"
-        | "text_style" | "max_lines" | "truncate" | "text_outline" | "text_shadow"
-        | "visible_ratio" | "visible_chars" | "visible_chars_mode" | "text_effect" => {
-            CAP_TYPOGRAPHY
-        }
-        "transform" | "x" | "y" | "rotate" | "scale" | "scale_x" | "scale_y" | "pivot" => {
-            CAP_TRANSFORM
-        }
-        "a11y" | "role" | "tab_index" => CAP_A11Y,
-        "hit" => CAP_HIT,
-        "w" | "h" | "size" | "len" | "min" | "max" | "aspect_ratio" | "display" | "overflow"
-        | "overflow_x" | "overflow_y" | "direction" | "dir" | "wrap" | "z_index" | "align_x"
-        | "align_y" | "distribute" | "cross_stretch" | "align" | "self_align" | "self_align_x"
-        | "self_align_y" | "self_cross_align" | "anchor" | "offset_x" | "offset_y" | "cols"
-        | "rows" | "grid_col" | "grid_row" | "col_span" | "row_span" | "split_scope" | "pad"
-        | "padding" | "margin" | "gap" | "safe_area" | "axis" | "overscroll"
-        | "ensure_visible_key" => CAP_LAYOUT,
-        name if name.starts_with("aria_") || name.starts_with("a11y_") => CAP_A11Y,
-        name if name.starts_with("radius") => CAP_PAINT,
-        name if name.starts_with("pad_")
-            || name.starts_with("margin_")
-            || name.starts_with("gap_") =>
-        {
-            CAP_LAYOUT
-        }
-        name if name == "border" || name.starts_with("border_") => {
-            if name.ends_with("_color") {
-                CAP_PAINT
-            } else if name.ends_with("_width") {
-                CAP_LAYOUT
-            } else if let Some(Expr::Record(record)) = expression.cloned().and_then(ungroup) {
-                record.items().fold(0, |caps, field| {
-                    caps | match field {
-                        ast::RecordEntry::Field(field) => match key(field.key()).as_deref() {
-                            Some("color") => CAP_PAINT,
-                            Some("width") => CAP_LAYOUT,
-                            _ => CAP_PAINT | CAP_LAYOUT,
-                        },
-                        ast::RecordEntry::Spread(_) => CAP_PAINT | CAP_LAYOUT,
-                    }
-                })
-            } else {
-                CAP_PAINT | CAP_LAYOUT
+    let prop = BuiltinProp::from_name(property);
+    let caps = prop.map_or(0, BuiltinProp::mod_caps);
+    if matches!(
+        prop,
+        Some(
+            BuiltinProp::Border
+                | BuiltinProp::BorderStart
+                | BuiltinProp::BorderEnd
+                | BuiltinProp::BorderTop
+                | BuiltinProp::BorderBottom
+        )
+    ) && let Some(Expr::Record(record)) = expression.cloned().and_then(ungroup)
+    {
+        record.items().fold(0, |mask, field| {
+            mask | match field {
+                ast::RecordEntry::Field(field) => match key(field.key()).as_deref() {
+                    Some("color" | "style") => CAP_PAINT,
+                    Some("width") => CAP_LAYOUT,
+                    _ => caps,
+                },
+                ast::RecordEntry::Spread(_) => caps,
             }
-        }
-        _ => 0,
+        })
+    } else {
+        caps
     }
 }
 
@@ -296,303 +277,6 @@ fn subset(
             node,
             format!("style capabilities {requested:#04x} exceed the granted set {granted:#04x}"),
         );
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Channel {
-    Writable,
-    MaybeWritable,
-    Value,
-}
-
-fn binders(node: &SyntaxNode) -> impl Iterator<Item = String> {
-    node.descendants()
-        .filter_map(ast::LocalBind::cast)
-        .filter_map(|binder| {
-            let identifier = binder.identifier()?;
-            (identifier.text() != "_").then(|| identifier.text().to_owned())
-        })
-}
-
-pub(super) fn place_name(mut expression: Expr) -> Option<String> {
-    loop {
-        expression = match expression {
-            Expr::Group(group) => group.expression()?,
-            Expr::Field(field) if !field.is_optional() => field.receiver()?,
-            Expr::Index(index) if !index.is_optional() => index.receiver()?,
-            Expr::Name(value) => return value.name().map(name),
-            _ => return None,
-        };
-    }
-}
-
-struct Channels<'a, 'd> {
-    source: Source<'a>,
-    components: &'d Components,
-    diagnostics: &'d mut Vec<CompilerDiagnostic>,
-    scopes: Vec<BTreeMap<String, Channel>>,
-}
-
-impl Channels<'_, '_> {
-    fn resolve(&self, name: &str) -> Channel {
-        if let Some(channel) = self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
-            return *channel;
-        }
-        match self
-            .source
-            .resolve(name)
-            .map(|(_, definition)| definition.clone())
-        {
-            Some(definition) if definition.kind() == K::State => Channel::Writable,
-            Some(definition)
-                if ast::Extern::cast(definition.clone())
-                    .is_some_and(|value| !value.is_readonly()) =>
-            {
-                Channel::Writable
-            }
-            _ => Channel::Value,
-        }
-    }
-
-    fn error(&mut self, node: &SyntaxNode, message: impl Into<String>) {
-        self.source.error(self.diagnostics, "E407", node, message);
-    }
-
-    fn binding(
-        &mut self,
-        node: &SyntaxNode,
-        mode: BindingMode,
-        place: Option<ast::Writable>,
-        expr: Option<Expr>,
-    ) {
-        match mode {
-            BindingMode::Write => {
-                if place
-                    .and_then(|place| place.root())
-                    .map(name)
-                    .is_none_or(|root| self.resolve(&root) != Channel::Writable)
-                {
-                    self.error(node, "<=> requires an unconditionally writable place");
-                }
-            }
-            BindingMode::Forward => {
-                let mut tail = expr;
-                while let Some(Expr::Binary(binary)) = tail.and_then(ungroup) {
-                    if binary
-                        .operator()
-                        .is_none_or(|operator| operator.kind() != K::Coalesce)
-                    {
-                        break;
-                    }
-                    let mut operands = binary.operands();
-                    let Some(head) = operands.next() else { break };
-                    match place_name(head.clone()).map(|root| self.resolve(&root)) {
-                        Some(Channel::Writable) => {
-                            self.error(
-                                head.syntax(),
-                                "a writable channel makes the following ?? branch unreachable",
-                            );
-                            break;
-                        }
-                        Some(Channel::MaybeWritable) => tail = operands.next(),
-                        _ => break, // The remaining expression is ordinary nullable coalescing.
-                    }
-                }
-            }
-            BindingMode::Read => {}
-        }
-    }
-
-    fn call(&mut self, node: &ast::Node) {
-        let callee = self
-            .source
-            .component(node)
-            .and_then(|site| self.components.get(&site));
-        let mut supplied = BTreeSet::new();
-        for value in node.actuals().iter().flat_map(ast::Actuals::arguments) {
-            let Some(binding) = value.binding() else {
-                continue;
-            };
-            let Some(mode) = binding.mode() else { continue };
-            if let Some(key) = key(value.key()) {
-                let formal = callee.and_then(|callee| callee.params.get(&key));
-                match formal {
-                    Some(ParamMode::RequiredInout) if mode != BindingMode::Write => {
-                        self.error(
-                            binding.syntax(),
-                            format!("required inout `{key}` accepts only <=>"),
-                        );
-                    }
-                    Some(ParamMode::Input) if mode != BindingMode::Read => {
-                        self.error(
-                            binding.syntax(),
-                            format!("input `{key}` accepts only a read binding"),
-                        );
-                    }
-                    _ => {}
-                }
-                supplied.insert(key);
-            }
-            self.binding(
-                binding.syntax(),
-                mode,
-                binding.writable(),
-                binding.expression(),
-            );
-        }
-        if let Some(callee) = callee {
-            for (parameter, mode) in &callee.params {
-                if *mode == ParamMode::RequiredInout && !supplied.contains(parameter) {
-                    self.error(
-                        node.syntax(),
-                        format!("required inout `{parameter}` must be bound with <=>"),
-                    );
-                }
-            }
-        }
-    }
-
-    fn write_intent(&mut self, target: &ast::ChannelTarget) {
-        let mut places = target.places().peekable();
-        while let Some(place) = places.next() {
-            match place.root().map(name).map(|root| self.resolve(&root)) {
-                Some(Channel::Writable) if places.peek().is_some() => {
-                    self.error(
-                        place.syntax(),
-                        "a writable channel makes the following ?? branch unreachable",
-                    );
-                    break;
-                }
-                Some(Channel::Writable | Channel::MaybeWritable) => {}
-                _ => self.error(
-                    place.syntax(),
-                    "write_intent requires a writable or optional channel",
-                ),
-            }
-        }
-    }
-
-    fn local(&mut self, name: String, channel: Channel) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, channel);
-        }
-    }
-
-    fn block(&mut self, body: &SyntaxNode, locals: impl IntoIterator<Item = String>) {
-        self.scopes.push(
-            locals
-                .into_iter()
-                .map(|name| (name, Channel::Value))
-                .collect(),
-        );
-        for node in body.children() {
-            self.walk(node);
-        }
-        self.scopes.pop();
-    }
-
-    fn walk(&mut self, node: SyntaxNode) {
-        match node.kind() {
-            K::Node => {
-                if let Some(node) = ast::Node::cast(node) {
-                    self.call(&node);
-                    if let Some(body) = node.body() {
-                        self.block(body.syntax(), []);
-                    }
-                }
-            }
-            K::Provide => {
-                if let Some(provide) = ast::Provide::cast(node)
-                    && let Some(mode) = provide.binding_mode()
-                {
-                    self.binding(
-                        provide.syntax(),
-                        mode,
-                        provide.writable(),
-                        provide.expression(),
-                    );
-                }
-            }
-            K::Consume => {
-                if let Some(consume) = ast::Consume::cast(node)
-                    && let Some(local) = consume.local_name()
-                {
-                    let channel = if consume.is_inout() {
-                        Channel::MaybeWritable
-                    } else {
-                        Channel::Value
-                    };
-                    self.local(name(local), channel);
-                }
-            }
-            K::Let => {
-                if let Some(pattern) = ast::Let::cast(node).and_then(|value| value.pattern()) {
-                    for binder in binders(pattern.syntax()) {
-                        self.local(binder, Channel::Value);
-                    }
-                }
-            }
-            K::EmitOp => {
-                if let Some(target) = ast::EmitOp::cast(node).and_then(|emit| emit.channel_target())
-                {
-                    self.write_intent(&target);
-                }
-            }
-            K::Slot | K::ElseNode | K::ElseHandler | K::MatchNode | K::MatchHandler => {
-                for child in node.children() {
-                    self.walk(child);
-                }
-            }
-            K::ForNode
-            | K::IfNode
-            | K::IfHandler
-            | K::NodeArm
-            | K::HandlerArm
-            | K::FillSlot
-            | K::On => {
-                let locals: Vec<_> = node
-                    .children()
-                    .filter(|child| {
-                        matches!(
-                            child.kind(),
-                            K::LetPattern | K::IfCond | K::Pattern | K::FillArg | K::BindField
-                        )
-                    })
-                    .flat_map(|child| {
-                        if let Some(condition) = ast::IfCond::cast(child.clone()) {
-                            return condition
-                                .let_condition()
-                                .and_then(|value| value.pattern())
-                                .map(|pattern| binders(pattern.syntax()).collect())
-                                .unwrap_or_default();
-                        }
-                        binders(&child).collect::<Vec<_>>()
-                    })
-                    .collect();
-                self.scopes.push(
-                    locals
-                        .into_iter()
-                        .map(|name| (name, Channel::Value))
-                        .collect(),
-                );
-                for child in node
-                    .children()
-                    .filter(|child| !matches!(child.kind(), K::ElseNode | K::ElseHandler))
-                {
-                    self.walk(child);
-                }
-                self.scopes.pop();
-                for child in node
-                    .children()
-                    .filter(|child| matches!(child.kind(), K::ElseNode | K::ElseHandler))
-                {
-                    self.walk(child);
-                }
-            }
-            K::Body | K::Handler => self.block(&node, []),
-            _ => {}
-        }
     }
 }
 
@@ -622,31 +306,12 @@ impl Cardinality {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SlotConfig {
-    anchor: bool,
-    handle: Option<String>,
-    part: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct Slot {
-    config: SlotConfig,
-    params: Vec<(String, Option<String>)>,
-    repeated: bool,
-    exact: bool,
-    can_omit: bool,
-    part_caps: u8,
-    fallback: Cardinality,
-}
-
-type Slots = BTreeMap<String, Slot>;
-
 #[derive(Debug)]
 struct Component {
     params: BTreeMap<String, ParamMode>,
     root_caps: Option<u8>,
     verified_root: Option<u32>,
+    root_lacks_portal_host: bool,
     slots: Slots,
     parts: BTreeMap<String, u8>,
     roots: Cardinality,
@@ -688,1069 +353,15 @@ pub(super) fn branches(node: &SyntaxNode) -> impl Iterator<Item = Option<SyntaxN
         .into_iter()
 }
 
-#[derive(Debug)]
-struct Fill {
-    name: String,
-    explicit: Option<ast::FillSlot>,
-    nodes: Vec<SyntaxNode>,
-}
-
-impl Fill {
-    fn span(&self) -> Option<(u32, u32)> {
-        Some((
-            self.nodes.first()?.range().start,
-            self.nodes.last()?.range().end,
-        ))
+pub(super) fn node_directives(node: &ast::Node) -> Vec<ast::DirectiveAttachment> {
+    let mut directives = node.directives().collect::<Vec<_>>();
+    if let Some(body) = node.body() {
+        directives.extend(body.syntax().children().filter_map(|item| {
+            ast::DirectiveAttachment::cast(item.clone())
+                .or_else(|| ast::Directive::cast(item)?.attachment())
+        }));
     }
-
-    fn relay(&self) -> bool {
-        self.explicit
-            .as_ref()
-            .is_some_and(|fill| fill.arguments().any(|arg| arg.is_relay()))
-    }
-}
-
-fn fills(node: &ast::Node) -> Vec<Fill> {
-    let mut fills = Vec::new();
-    let Some(body) = node.body() else {
-        return fills;
-    };
-    let mut free = Vec::new();
-    let mut has_items = false;
-    for item in body.items() {
-        has_items = true;
-        if let Some(explicit) = ast::FillSlot::cast(item.syntax().clone()) {
-            let nodes = explicit
-                .body()
-                .into_iter()
-                .flat_map(|body| body.syntax().children().collect::<Vec<_>>())
-                .collect();
-            fills.push(Fill {
-                name: key(explicit.name()).unwrap_or_default(),
-                explicit: Some(explicit),
-                nodes,
-            });
-        } else if flow_item(item.syntax()) {
-            free.push(item.syntax().clone());
-        }
-    }
-    if !free.is_empty() || !has_items {
-        fills.push(Fill {
-            name: String::new(),
-            explicit: None,
-            nodes: free,
-        });
-    }
-    fills
-}
-
-struct Flow<'a, 's> {
-    source: Source<'a>,
-    components: &'s Components,
-    slots: &'s Slots,
-}
-
-impl Flow<'_, '_> {
-    fn items(&self, items: impl IntoIterator<Item = SyntaxNode>) -> Cardinality {
-        items
-            .into_iter()
-            .fold(Cardinality::ZERO, |count, item| count.add(self.one(&item)))
-    }
-
-    fn one(&self, node: &SyntaxNode) -> Cardinality {
-        match node.kind() {
-            K::Node => {
-                ast::Node::cast(node.clone()).map_or(Cardinality::ANY, |node| self.node(&node))
-            }
-            K::IfNode | K::MatchNode => branches(node)
-                .map(|body| body.map_or(Cardinality::ZERO, |body| self.one(&body)))
-                .reduce(Cardinality::either)
-                .unwrap_or(Cardinality::ZERO),
-            K::Body | K::NodeBody | K::ComponentBody => self.items(node.children()),
-            K::ForNode => Cardinality::ANY,
-            K::Slot => ast::Slot::cast(node.clone()).map_or(Cardinality::ANY, |slot| {
-                let name = key(slot.key()).unwrap_or_default();
-                if self.slots.get(&name).is_some_and(|contract| contract.exact) {
-                    Cardinality::ONE
-                } else {
-                    Cardinality::ANY
-                }
-            }),
-            _ => Cardinality::ZERO,
-        }
-    }
-
-    fn node(&self, node: &ast::Node) -> Cardinality {
-        if has_directive(node, BuiltinDirective::Portal) {
-            return Cardinality::ZERO;
-        }
-        if actual(node, "display")
-            .and_then(|value| dot(&value))
-            .as_deref()
-            == Some("contents")
-        {
-            return node
-                .body()
-                .map_or(Cardinality::ZERO, |body| self.one(body.syntax()));
-        }
-        self.source
-            .component(node)
-            .and_then(|callee| self.components.get(&callee))
-            .map_or(Cardinality::ONE, |callee| {
-                if let Some(slot) = &callee.root_slot {
-                    if let Some(fill) = fills(node).into_iter().find(|fill| fill.name == *slot) {
-                        return self.items(fill.nodes);
-                    }
-                    return callee
-                        .slots
-                        .get(slot)
-                        .map_or(Cardinality::ANY, |slot| slot.fallback);
-                }
-                callee.roots
-            })
-    }
-}
-
-fn slot_label(name: &str) -> &str {
-    if name.is_empty() { "(default)" } else { name }
-}
-
-// This check compares known storage types. Nominal and expression checking
-// remains responsible for contextual typing and unknown types.
-fn slot_value_type(source: Source<'_>, component: &ast::Component, expr: Expr) -> Option<String> {
-    let value = ungroup(expr)?;
-    let ty = match value {
-        Expr::Literal(value) => {
-            let token = value.value()?;
-            match token.kind() {
-                K::String | K::Raw => "String",
-                K::Color => "Color",
-                K::Ident if token.text() != "null" => "Bool",
-                K::NumCandidate => match split_numeric(token.text())?.1 {
-                    "u64" => "u64",
-                    "ms" | "s" => "Duration",
-                    "deg" | "rad" | "turn" => "Angle",
-                    "x" => "RatioScale",
-                    "px" | "dp" | "rem" | "vw" | "vh" | "vmin" | "vmax" => "Length",
-                    "" if token.text().contains('.') => "Number",
-                    "" => "Int",
-                    _ => return None,
-                },
-                _ => return None,
-            }
-        }
-        Expr::Name(value) => {
-            let identifier = name(value.name()?);
-            let ty = component
-                .parameters()
-                .into_iter()
-                .flat_map(|params| params.parameters().collect::<Vec<_>>())
-                .find(|param| param.name().map(name).as_ref() == Some(&identifier))
-                .and_then(|param| param.type_expr())
-                .or_else(|| {
-                    source
-                        .resolve(&identifier)
-                        .and_then(|(_, node)| ast::child::<ast::TypeExpr>(node))
-                })?;
-            let type_name = name(ty.name()?);
-            let nullable = ty.is_nullable();
-            // A source spelling alone cannot equate or distinguish nominal aliases.
-            return matches!(
-                type_name.as_str(),
-                "String"
-                    | "Color"
-                    | "Bool"
-                    | "u64"
-                    | "Int"
-                    | "Number"
-                    | "Duration"
-                    | "Angle"
-                    | "Ratio"
-                    | "RatioScale"
-                    | "Length"
-            )
-            .then(|| {
-                if nullable {
-                    format!("{type_name}?")
-                } else {
-                    type_name
-                }
-            });
-        }
-        Expr::Prefix(value) if value.operator()?.kind() == K::Bang => "Bool",
-        Expr::Prefix(value) => return slot_value_type(source, component, value.operand()?),
-        Expr::Binary(value)
-            if matches!(
-                value.operator()?.kind(),
-                K::And | K::Or | K::Lt | K::Le | K::Gt | K::Ge | K::EqEq | K::NotEq
-            ) =>
-        {
-            "Bool"
-        }
-        Expr::Format(_) => "String",
-        _ => return None,
-    };
-    Some(ty.to_owned())
-}
-
-fn slot_from_decl(
-    source: Source<'_>,
-    component: &ast::Component,
-    declaration: &ast::Slot,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) -> Slot {
-    let mut config = SlotConfig::default();
-    let mut params = Vec::new();
-    let mut keys = BTreeSet::new();
-    for arg in declaration
-        .arguments()
-        .into_iter()
-        .flat_map(|args| args.arguments().collect::<Vec<_>>())
-    {
-        let Some(parameter) = key(arg.key()).or_else(|| arg.parameter().map(name)) else {
-            continue;
-        };
-        if !keys.insert(parameter.clone()) {
-            source.error(
-                diagnostics,
-                "E410",
-                arg.syntax(),
-                format!("duplicate slot argument `{parameter}`"),
-            );
-        }
-        match parameter.as_str() {
-            "anchor" => config.anchor = arg.is_anchor(),
-            "handle" => {
-                config.handle = arg
-                    .reference()
-                    .and_then(|reference| reference.name())
-                    .map(|token| token.text().to_owned())
-            }
-            "part" => config.part = key(arg.part()),
-            "relay" => source.error(
-                diagnostics,
-                "E410",
-                arg.syntax(),
-                "relay is reserved for fill arguments",
-            ),
-            _ => params.push((
-                parameter,
-                arg.expression()
-                    .and_then(|expr| slot_value_type(source, component, expr)),
-            )),
-        }
-    }
-    let exact = config.anchor || config.handle.is_some() || config.part.is_some();
-    Slot {
-        config,
-        params,
-        exact,
-        repeated: false,
-        can_omit: declaration.body().is_some(),
-        part_caps: 0,
-        fallback: Cardinality::ZERO,
-    }
-}
-
-fn merge_slots(
-    source: Source<'_>,
-    site: &SyntaxNode,
-    slots: &mut Slots,
-    other: Slots,
-    exclusive: bool,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    for (name, mut incoming) in other {
-        if let Some(known) = slots.get_mut(&name) {
-            let compatible =
-                known.config == incoming.config
-                    && known.params.len() == incoming.params.len()
-                    && known.params.iter().zip(&incoming.params).all(
-                        |((left, lhs), (right, rhs))| {
-                            left == right && (lhs.is_none() || rhs.is_none() || lhs == rhs)
-                        },
-                    );
-            if !exclusive || !compatible {
-                let label = slot_label(&name);
-                let message = if exclusive {
-                    format!("slot `{label}` has different contracts across branches")
-                } else {
-                    format!("slot `{label}` can occur at multiple sites in the same branch")
-                };
-                source.error(diagnostics, "E410", site, message);
-            }
-            for ((_, lhs), (_, rhs)) in known.params.iter_mut().zip(&mut incoming.params) {
-                if lhs.is_none() {
-                    *lhs = rhs.take();
-                }
-            }
-            known.repeated |= incoming.repeated;
-            known.exact |= incoming.exact;
-            known.can_omit &= incoming.can_omit;
-        } else {
-            slots.insert(name, incoming);
-        }
-    }
-}
-
-fn collect_slots(
-    source: Source<'_>,
-    component: &ast::Component,
-    node: &SyntaxNode,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) -> Slots {
-    let mut slots = Slots::new();
-    let alternatives = matches!(node.kind(), K::IfNode | K::MatchNode);
-    if let Some(slot) = ast::Slot::cast(node.clone()) {
-        slots.insert(
-            key(slot.key()).unwrap_or_default(),
-            slot_from_decl(source, component, &slot, diagnostics),
-        );
-    }
-    let children: Vec<_> = if alternatives {
-        branches(node).flatten().collect()
-    } else {
-        node.children()
-            .filter(|child| {
-                flow_item(child) || matches!(child.kind(), K::Body | K::NodeBody | K::FillSlot)
-            })
-            .collect()
-    };
-    for child in children {
-        let other = collect_slots(source, component, &child, diagnostics);
-        merge_slots(source, &child, &mut slots, other, alternatives, diagnostics);
-    }
-    if node.kind() == K::ForNode {
-        for slot in slots.values_mut() {
-            slot.repeated = true;
-        }
-    }
-    slots
-}
-
-fn validate_fill_params(
-    source: Source<'_>,
-    fill: &ast::FillSlot,
-    slot: &Slot,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    let mut named = BTreeSet::new();
-    let mut count = 0;
-    let mut relay = false;
-    let mut valid = true;
-    for arg in fill.arguments() {
-        if arg.is_relay() {
-            valid &= !relay;
-            relay = true;
-        } else {
-            count += 1;
-            if let Some(name) = key(arg.key()) {
-                valid &= slot.params.iter().any(|(param, _)| *param == name) && named.insert(name);
-            }
-        }
-    }
-    if !valid || (!named.is_empty() && named.len() != count) || count != slot.params.len() {
-        source.error(
-            diagnostics,
-            "E410",
-            fill.syntax(),
-            "fill binders do not match the slot parameters",
-        );
-    }
-}
-
-pub(super) fn parent_nodes(node: &SyntaxNode) -> impl Iterator<Item = ast::Node> + '_ {
-    std::iter::successors(node.parent(), |parent| parent.parent())
-        .filter_map(|parent| ast::Node::cast(parent.clone()))
-}
-
-fn check_slot_root(
-    flow: &Flow<'_, '_>,
-    slot: &Slot,
-    owner: &SyntaxNode,
-    nodes: &[SyntaxNode],
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    let count = flow.items(nodes.iter().cloned());
-    if slot.exact && count != Cardinality::ONE {
-        flow.source.error(
-            diagnostics,
-            "E410",
-            owner,
-            "this slot requires exactly one flow root",
-        );
-    }
-    if slot.config.part.is_some() {
-        for child in nodes {
-            for root in flow_roots(child) {
-                if let Some(callee) = flow
-                    .source
-                    .component(&root)
-                    .and_then(|site| flow.components.get(&site))
-                {
-                    root_style(flow.source, &root, callee, slot.part_caps, diagnostics);
-                }
-            }
-        }
-    }
-}
-
-fn flow_roots(node: &SyntaxNode) -> Vec<ast::Node> {
-    let mut pending = vec![node.clone()];
-    let mut output = Vec::new();
-    while let Some(item) = pending.pop() {
-        match item.kind() {
-            K::Node => {
-                if let Some(node) = ast::Node::cast(item)
-                    && !has_directive(&node, BuiltinDirective::Portal)
-                {
-                    if actual(&node, "display")
-                        .and_then(|value| dot(&value))
-                        .as_deref()
-                        == Some("contents")
-                    {
-                        pending.extend(
-                            node.body()
-                                .into_iter()
-                                .flat_map(|body| body.syntax().children().collect::<Vec<_>>()),
-                        );
-                    } else {
-                        output.push(node);
-                    }
-                }
-            }
-            K::IfNode | K::MatchNode => pending.extend(branches(&item).flatten()),
-            K::Body | K::NodeBody => pending.extend(item.children()),
-            _ => {}
-        }
-    }
-    output
-}
-
-fn check_fills(
-    flow: &Flow<'_, '_>,
-    node: &ast::Node,
-    callee: &Component,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    let mut supplied = BTreeSet::new();
-    for fill in fills(node) {
-        let report = fill
-            .explicit
-            .as_ref()
-            .map_or_else(|| node.syntax(), AstNode::syntax);
-        let Some(slot) = callee.slots.get(&fill.name) else {
-            let code = if fill.explicit.is_none() && !fill.nodes.is_empty() {
-                "E_NO_DEFAULT_SLOT"
-            } else {
-                "E410"
-            };
-            if fill.explicit.is_some() || !fill.nodes.is_empty() {
-                flow.source.error(
-                    diagnostics,
-                    code,
-                    report,
-                    format!("component has no slot `{}`", slot_label(&fill.name)),
-                );
-            }
-            continue;
-        };
-        if !supplied.insert(fill.name.clone()) {
-            flow.source.error(
-                diagnostics,
-                "E410",
-                report,
-                format!("slot `{}` is filled more than once", slot_label(&fill.name)),
-            );
-        }
-        if let Some(explicit) = &fill.explicit {
-            validate_fill_params(flow.source, explicit, slot, diagnostics);
-        }
-        check_slot_root(flow, slot, report, &fill.nodes, diagnostics);
-    }
-    for (name, slot) in &callee.slots {
-        if slot.exact && !slot.can_omit && !supplied.contains(name) {
-            flow.source.error(
-                diagnostics,
-                "E410",
-                node.syntax(),
-                format!("slot `{}` requires a fill", slot_label(name)),
-            );
-        }
-    }
-}
-
-fn root_style(
-    source: Source<'_>,
-    node: &ast::Node,
-    callee: &Component,
-    caps: u8,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    if let Some(grant) = callee
-        .root_caps
-        .filter(|_| callee.roots == Cardinality::ONE)
-    {
-        subset(source, diagnostics, node.syntax(), caps, grant);
-    } else {
-        source.error(
-            diagnostics,
-            "E412",
-            node.syntax(),
-            "caller root styling requires a single root and an explicit ...root: Props grant",
-        );
-    }
-}
-
-fn repeated_fills(
-    source: Source<'_>,
-    components: &Components,
-    component: &ast::Component,
-    slots: &mut Slots,
-) -> Vec<(u32, u32)> {
-    let mut scopes = Vec::new();
-    for item in component.syntax().descendants() {
-        if item.kind() == K::ForNode {
-            if let Some(body) = ast::ForNode::cast(item).and_then(|loop_node| loop_node.body()) {
-                let range = body.syntax().range();
-                scopes.push((range.start, range.end));
-            }
-        } else if let Some(node) = ast::Node::cast(item)
-            && let Some(callee) = source
-                .component(&node)
-                .and_then(|site| components.get(&site))
-        {
-            for fill in fills(&node) {
-                let Some(destination) = callee.slots.get(&fill.name) else {
-                    continue;
-                };
-                if destination.repeated
-                    && let Some(span) = fill.span()
-                {
-                    scopes.push(span);
-                }
-                if fill.relay() || destination.repeated {
-                    for upstream in fill
-                        .nodes
-                        .iter()
-                        .flat_map(SyntaxNode::descendants)
-                        .filter_map(ast::Slot::cast)
-                    {
-                        if let Some(slot) = slots.get_mut(&key(upstream.key()).unwrap_or_default())
-                        {
-                            slot.repeated |= destination.repeated;
-                            if fill.relay() {
-                                slot.exact |= destination.exact;
-                                slot.part_caps |= destination.part_caps;
-                                if slot.config.part.is_none() {
-                                    slot.config.part.clone_from(&destination.config.part);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    scopes
-}
-
-fn check_handles(
-    source: Source<'_>,
-    component: &ast::Component,
-    repeated: &[(u32, u32)],
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    let mut declarations = BTreeMap::<String, Vec<Option<(u32, u32)>>>::new();
-    let mut siblings = BTreeSet::new();
-    let mut uses = Vec::new();
-    for reference in component.syntax().descendants().filter_map(ast::Ref::cast) {
-        let Some(name) = reference.name().map(|name| name.text().to_owned()) else {
-            continue;
-        };
-        let range = reference.syntax().range();
-        if reference
-            .syntax()
-            .parent()
-            .is_some_and(|parent| matches!(parent.kind(), K::Node | K::SlotHeadArg))
-        {
-            let scope = repeated
-                .iter()
-                .copied()
-                .filter(|(start, end)| range.start >= *start && range.end <= *end)
-                .min_by_key(|(start, end)| end - start);
-            let parent = reference.syntax().parent().and_then(|node| node.parent());
-            let boundary = std::iter::successors(parent, |node| node.parent())
-                .find(|node| matches!(node.kind(), K::Node | K::FillSlot | K::ForNode | K::Slot));
-            if !siblings.insert((name.clone(), boundary.map(|node| node.range().start))) {
-                source.error(
-                    diagnostics,
-                    "E202",
-                    reference.syntax(),
-                    format!("duplicate sibling handle `&{name}`"),
-                );
-            }
-            declarations.entry(name).or_default().push(scope);
-        } else {
-            uses.push((name, reference));
-        }
-    }
-    for (name, reference) in uses {
-        let range = reference.syntax().range();
-        if !declarations.contains_key(&name) {
-            source.error(
-                diagnostics,
-                "E202",
-                reference.syntax(),
-                format!("unknown NodeRef `&{name}`"),
-            );
-            continue;
-        }
-        if let Some(scopes) = declarations.get(&name)
-            && !scopes.iter().any(|scope| {
-                scope.is_none_or(|(start, end)| range.start >= start && range.end <= end)
-            })
-        {
-            source.error(
-                diagnostics,
-                "E_LOOP_SCOPED_HANDLE",
-                reference.syntax(),
-                format!("handle `&{name}` is local to a repeated slot or loop"),
-            );
-        }
-    }
-}
-
-fn split_numeric(text: &str) -> Option<(&str, &str)> {
-    let unit_start = text
-        .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '_'))
-        .unwrap_or(text.len());
-    Some((text.get(..unit_start)?, text.get(unit_start..)?))
-}
-
-pub(super) fn measure(source: Source<'_>, expr: &Expr) -> Option<(f64, &'static str)> {
-    // Limit constant expansion even for malformed or highly shared definition graphs.
-    measure_expr(source, expr.clone(), &mut 1024, 0)
-}
-
-fn measure_expr(
-    source: Source<'_>,
-    expr: Expr,
-    budget: &mut usize,
-    depth: usize,
-) -> Option<(f64, &'static str)> {
-    *budget = budget.checked_sub(1)?;
-    if depth >= 64 {
-        return None;
-    }
-    let mut evaluate = |expr: Expr| measure_expr(source, expr, budget, depth + 1);
-    let result = match ungroup(expr)? {
-        Expr::Literal(value) => {
-            let token = value
-                .value()
-                .filter(|token| token.kind() == K::NumCandidate)?;
-            let (number, unit) = split_numeric(token.text())?;
-            let number: f64 = number.replace('_', "").parse().ok()?;
-            match unit {
-                "s" => (number * 1000.0, "ms"),
-                "" => (number, ""),
-                "ms" => (number, "ms"),
-                "dp" => (number, "dp"),
-                "px" => (number, "px"),
-                "rem" => (number, "rem"),
-                "fr" => (number, "fr"),
-                "%" => (number, "%"),
-                "vw" => (number, "vw"),
-                "vh" => (number, "vh"),
-                "vmin" => (number, "vmin"),
-                "vmax" => (number, "vmax"),
-                _ => return None,
-            }
-        }
-        Expr::Name(value) => {
-            let (definition_source, definition) = source.resolve(&name(value.name()?))?;
-            if !matches!(definition.kind(), K::ConstDecl | K::PureAlias) {
-                return None;
-            }
-            return measure_expr(
-                definition_source,
-                ast::child(definition)?,
-                budget,
-                depth + 1,
-            );
-        }
-        Expr::Prefix(value) if value.operator()?.kind() == K::Minus => {
-            let (number, unit) = evaluate(value.operand()?)?;
-            (-number, unit)
-        }
-        Expr::Binary(value) => {
-            let mut operands = value.operands();
-            let (a, ua) = evaluate(operands.next()?)?;
-            let (b, ub) = evaluate(operands.next()?)?;
-            match value.operator()?.kind() {
-                K::Plus | K::Minus
-                    if ua == ub || (ua.is_empty() && a == 0.0) || (ub.is_empty() && b == 0.0) =>
-                {
-                    let unit = if ua.is_empty() { ub } else { ua };
-                    (
-                        if value.operator()?.kind() == K::Plus {
-                            a + b
-                        } else {
-                            a - b
-                        },
-                        unit,
-                    )
-                }
-                K::Star if ua.is_empty() => (a * b, ub),
-                K::Star if ub.is_empty() => (a * b, ua),
-                K::Slash if b != 0.0 && ua == ub => (a / b, ""),
-                K::Slash if b != 0.0 && ub.is_empty() => (a / b, ua),
-                _ => return None,
-            }
-        }
-        Expr::Call(call) => {
-            let function = name(call.name()?);
-            if source.resolve(&function).is_some() {
-                return None;
-            }
-            let mut args = call.arguments().filter_map(|arg| arg.value());
-            let (a, unit) = evaluate(args.next()?)?;
-            match function.as_str() {
-                "abs" => (a.abs(), unit),
-                "fr" if unit.is_empty() => (a.max(0.0), "fr"),
-                "pct" if unit.is_empty() => (a, "%"),
-                "ratio" if unit.is_empty() => (a.clamp(0.0, 1.0), ""),
-                "min" | "max" | "clamp" => {
-                    let (b, other) = evaluate(args.next()?)?;
-                    if other != unit {
-                        return None;
-                    }
-                    let number = match function.as_str() {
-                        "min" => a.min(b),
-                        "max" => a.max(b),
-                        _ => {
-                            let (c, high_unit) = evaluate(args.next()?)?;
-                            if high_unit != unit {
-                                return None;
-                            }
-                            a.max(b.min(c))
-                        }
-                    };
-                    (number, unit)
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    result.0.is_finite().then_some(result)
-}
-
-pub(super) fn milliseconds(source: Source<'_>, expression: &Expr) -> Option<f64> {
-    let (value, unit) = measure(source, expression)?;
-    (unit == "ms" || (unit.is_empty() && value == 0.0)).then_some(value)
-}
-
-#[derive(Clone, Copy, Default)]
-struct FrameInfo {
-    emits: bool,
-    caps: u8,
-}
-
-type Frames = BTreeMap<Site, FrameInfo>;
-
-fn animatable(property: &str) -> bool {
-    matches!(
-        property,
-        "w" | "h"
-            | "size"
-            | "len"
-            | "aspect_ratio"
-            | "bg"
-            | "color"
-            | "opacity"
-            | "outline"
-            | "border"
-            | "backdrop_blur"
-            | "box_shadow"
-            | "transform"
-            | "x"
-            | "y"
-            | "rotate"
-            | "scale"
-            | "scale_x"
-            | "scale_y"
-            | "pivot"
-            | "offset_x"
-            | "offset_y"
-            | "gap"
-            | "pad"
-            | "margin"
-            | "font_size"
-            | "font_weight"
-            | "letter_spacing"
-            | "line_height"
-            | "text_outline"
-            | "text_shadow"
-    ) || property.starts_with("border_") && property != "border_style"
-        || property.starts_with("radius")
-        || property.starts_with("pad_")
-        || property.starts_with("gap_")
-        || property.starts_with("margin_")
-}
-
-fn static_emit_arg(source: Source<'_>, expr: Expr) -> bool {
-    // Host reads through an alias must fail the same check as direct reads.
-    let mut pending = vec![(source, expr.syntax().clone())];
-    let mut visited = BTreeSet::new();
-    while let Some((source, expression)) = pending.pop() {
-        for node in expression.descendants() {
-            match node.kind() {
-                K::Query | K::Ref => return false,
-                K::NameExpr | K::CallExpr => {
-                    let Some(n) = ast::child::<ast::Name>(&node).map(name) else {
-                        continue;
-                    };
-                    if matches!(
-                        n.as_str(),
-                        "t" | "input_prompt" | "is_provided" | "container"
-                    ) {
-                        return false;
-                    }
-                    if let Some((origin, definition)) = source.resolve(&n) {
-                        match definition.kind() {
-                            K::ConstDecl | K::PureAlias => {
-                                if visited.insert(origin.at(definition)) {
-                                    pending.push((origin, definition.clone()));
-                                }
-                            }
-                            K::Enum => {}
-                            _ => return false,
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    true
-}
-
-fn collect_frames(program: &LinkedProgram, diagnostics: &mut Vec<CompilerDiagnostic>) -> Frames {
-    let mut result = Frames::new();
-    for (module, linked) in program.modules.iter().enumerate() {
-        let source = Source { program, module };
-        for item in linked
-            .ast
-            .items()
-            .filter_map(|item| ast::Keyframes::cast(item.syntax().clone()))
-        {
-            let mut info = FrameInfo::default();
-            for frame in item.frames() {
-                for property in frame.properties() {
-                    let Some(key) = key(property.key()) else {
-                        continue;
-                    };
-                    if !animatable(&key) {
-                        source.error(
-                            diagnostics,
-                            "E212",
-                            property.syntax(),
-                            format!("`{key}` is not animatable"),
-                        );
-                    }
-                    info.caps |= property_caps(&key, property.value().as_ref());
-                }
-                for emission in frame.emissions() {
-                    info.emits = true;
-                    let mod_scope = source.role() == Some(PackageRole::Mod);
-                    if mod_scope
-                        || emission
-                            .action()
-                            .map(name)
-                            .and_then(|n| source.resolve(&n))
-                            .is_none_or(|(_, action)| action.kind() != K::Action)
-                        || emission
-                            .arguments()
-                            .filter_map(|arg| arg.value())
-                            .any(|expr| !static_emit_arg(source, expr))
-                    {
-                        source.error(
-                            diagnostics,
-                            "E504",
-                            emission.syntax(),
-                            if mod_scope {
-                                "Mod keyframes cannot emit actions"
-                            } else {
-                                "keyframe emit requires a top-level action and constant arguments"
-                            },
-                        );
-                    }
-                }
-            }
-            result.insert(source.at(item.syntax()), info);
-        }
-    }
-    result
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MotionTiming {
-    pub(crate) duration_ms: f32,
-    pub(crate) delay_ms: f32,
-    pub(crate) iterations: f32,
-    pub(crate) exit: bool,
-    pub(crate) infinite: bool,
-    pub(crate) keep_reduced_motion: bool,
-}
-
-pub(crate) fn motion_timing(
-    program: &LinkedProgram,
-    module: usize,
-    directive: &ast::DirectiveAttachment,
-) -> Option<MotionTiming> {
-    let source = Source { program, module };
-    let duration = milliseconds(source, &named_argument(directive, "duration")?)?;
-    let delay = match named_argument(directive, "delay") {
-        Some(delay) => milliseconds(source, &delay)?,
-        None => 0.0,
-    };
-    let iteration_arg = named_argument(directive, "iterations");
-    let infinite = iteration_arg.as_ref().and_then(dot).as_deref() == Some("infinite");
-    let iterations = match iteration_arg {
-        Some(expr) if !infinite => {
-            let (value, unit) = measure(source, &expr)?;
-            if !unit.is_empty() {
-                return None;
-            }
-            value
-        }
-        _ => 1.0,
-    };
-    let is = |argument, variant| -> Option<bool> {
-        match named_argument(directive, argument) {
-            Some(expr) => Some(dot(&expr)?.as_str() == variant),
-            None => Some(false),
-        }
-    };
-    Some(MotionTiming {
-        duration_ms: duration as f32,
-        delay_ms: delay as f32,
-        iterations: iterations as f32,
-        exit: is("phase", "exit")?,
-        infinite,
-        keep_reduced_motion: is("reduced_motion", "keep")?,
-    })
-}
-
-fn directive_caps(
-    source: Source<'_>,
-    directive: &ast::DirectiveAttachment,
-    frames: &Frames,
-    skin: bool,
-    a_mod: bool,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) -> u8 {
-    use BuiltinDirective::{Animation, Material, Transition};
-    let kind = directive.builtin();
-    if a_mod && matches!(kind, Some(Animation | Transition)) {
-        match motion_timing(source.program, source.module, directive) {
-            Some(timing)
-                if fret_loader::verify_mod_motion_timing(
-                    timing.duration_ms,
-                    timing.delay_ms,
-                    timing.iterations,
-                    timing.exit,
-                    timing.infinite,
-                    timing.keep_reduced_motion,
-                )
-                .is_ok() => {}
-            _ => source.error(
-                diagnostics,
-                "E613",
-                directive.syntax(),
-                "Mod motion timing must be static and within the loader limits",
-            ),
-        }
-    }
-    match kind {
-        Some(Material) => CAP_COMPOSITE,
-        Some(Transition) => {
-            let prop = named_argument(directive, "prop").as_ref().and_then(dot);
-            if prop.as_deref().is_none_or(|p| !animatable(p)) {
-                source.error(
-                    diagnostics,
-                    "E212",
-                    directive.syntax(),
-                    "transition requires an animatable property",
-                );
-            }
-            CAP_MOTION | prop.as_deref().map_or(0, |name| property_caps(name, None))
-        }
-        Some(Animation) => {
-            if a_mod && motion_track_name(source.program, source.module, directive).is_none() {
-                source.error(
-                    diagnostics,
-                    "E613",
-                    directive.syntax(),
-                    "a Mod animation requires a nonempty constant track name",
-                );
-            }
-            let info = named_argument(directive, "frames")
-                .as_ref()
-                .and_then(expr_name)
-                .and_then(|name| source.resolve(&name))
-                .and_then(|(origin, node)| frames.get(&origin.at(node)));
-            if skin && info.is_some_and(|frame| frame.emits) {
-                source.error(
-                    diagnostics,
-                    "E504",
-                    directive.syntax(),
-                    "skin or Mod animation cannot reference keyframes that emit actions",
-                );
-            } else if info.is_none() {
-                source.error(
-                    diagnostics,
-                    "E212",
-                    directive.syntax(),
-                    "animation frames must resolve to a keyframes declaration",
-                );
-            }
-            let caps = info.map_or(0, |frame| frame.caps);
-            let variant = |name| named_argument(directive, name).as_ref().and_then(dot);
-            if named_argument(directive, "restart").is_some()
-                && (variant("phase").as_deref() == Some("exit")
-                    || variant("iterations").as_deref() == Some("infinite"))
-            {
-                source.error(
-                    diagnostics,
-                    "E212",
-                    directive.syntax(),
-                    "animation restart requires finite non-exit playback",
-                );
-            }
-            if named_argument(directive, "phase")
-                .as_ref()
-                .and_then(dot)
-                .as_deref()
-                == Some("exit")
-                && caps & CAP_LAYOUT != 0
-            {
-                source.error(
-                    diagnostics,
-                    "E212",
-                    directive.syntax(),
-                    "exit animations cannot change layout",
-                );
-            }
-            CAP_MOTION | caps
-        }
-        _ if skin => {
-            source.error(diagnostics, "E505", directive.syntax(), "only transition, animation, and material directives are allowed in static style bodies");
-            0
-        }
-        _ => 0,
-    }
+    directives
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1826,148 +437,6 @@ fn container_query(node: &SyntaxNode) -> bool {
     node.descendants()
         .filter_map(ast::PostfixField::cast)
         .any(|field| field.receiver().as_ref().and_then(expr_name).as_deref() == Some("container"))
-}
-
-pub(crate) fn motion_track_name(
-    program: &LinkedProgram,
-    module: usize,
-    directive: &ast::DirectiveAttachment,
-) -> Option<String> {
-    match directive.builtin()? {
-        BuiltinDirective::Animation => track_name_bound(
-            Source { program, module },
-            named_argument(directive, "track")?,
-            64,
-        ),
-        BuiltinDirective::Transition => {
-            dot(&named_argument(directive, "prop")?).map(|prop| format!(".{prop}"))
-        }
-        _ => None,
-    }
-}
-
-fn track_name_bound(source: Source<'_>, expr: Expr, depth: usize) -> Option<String> {
-    if let Some(token) = literal(&expr) {
-        return fret_syntax::decode_string_literal(token.text()).filter(|name| !name.is_empty());
-    }
-    let (origin, node) = source.resolve(&expr_name(&expr)?)?;
-    if !matches!(node.kind(), K::ConstDecl | K::PureAlias) {
-        return None;
-    }
-    track_name_bound(origin, ast::child(node)?, depth.checked_sub(1)?)
-}
-
-fn pseudo_bit(value: &ast::DotEnum) -> Option<u16> {
-    let member = value.member()?;
-    let bit = PSEUDO_STATES
-        .iter()
-        .position(|name| *name == member.text())?;
-    1u16.checked_shl(u32::try_from(bit).ok()?)
-}
-
-fn possible_when(condition: Expr, bucket: u16) -> Option<bool> {
-    match ungroup(condition)? {
-        Expr::Literal(value) => match value.value()?.text() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
-        Expr::DotEnum(value) => Some(bucket & pseudo_bit(&value)? != 0),
-        Expr::Prefix(value) if value.operator()?.kind() == K::Bang => {
-            Some(!possible_when(value.operand()?, bucket)?)
-        }
-        Expr::Binary(value) => {
-            let mut operands = value.operands();
-            let left = possible_when(operands.next()?, bucket);
-            let right = possible_when(operands.next()?, bucket);
-            match value.operator()?.kind() {
-                K::And if left == Some(false) || right == Some(false) => Some(false),
-                K::Or if left == Some(true) || right == Some(true) => Some(true),
-                K::And => Some(left? && right?),
-                K::Or => Some(left? || right?),
-                K::EqEq => Some(left? == right?),
-                K::NotEq => Some(left? != right?),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Peak distinct tracks for a Mod part, saturated at one above the per-part limit.
-pub(crate) fn mod_track_peak(program: &LinkedProgram, module: usize, body: &SyntaxNode) -> u8 {
-    track_peak(Source { program, module }, body, body.descendants())
-}
-
-const MOD_TRACK_LIMIT: u8 = 4;
-
-fn track_peak(
-    source: Source<'_>,
-    body: &SyntaxNode,
-    nodes: impl Iterator<Item = SyntaxNode>,
-) -> u8 {
-    let mut tracks = BTreeMap::<(bool, String), Vec<Vec<Expr>>>::new();
-    for directive in nodes.filter_map(ast::DirectiveAttachment::cast) {
-        let Some(name) = motion_track_name(source.program, source.module, &directive) else {
-            continue;
-        };
-        let conditions = std::iter::successors(directive.syntax().parent(), |node| node.parent())
-            .take_while(|node| node.range() != body.range())
-            .filter_map(|node| ast::WhenBlock::cast(node.clone()))
-            .filter_map(|when| when.condition())
-            .collect();
-        let animation = directive.builtin() == Some(BuiltinDirective::Animation);
-        tracks
-            .entry((animation, name))
-            .or_default()
-            .push(conditions);
-    }
-    let mask = tracks
-        .values()
-        .flatten()
-        .flatten()
-        .flat_map(|condition| condition.syntax().descendants())
-        .filter_map(ast::DotEnum::cast)
-        .filter_map(|value| pseudo_bit(&value))
-        .fold(0, |mask, bit| mask | bit);
-    let buckets = std::iter::successors(Some(mask), |&bucket| {
-        (bucket != 0).then(|| (bucket - 1) & mask)
-    });
-    let mut peak = 0;
-    for bucket in buckets {
-        let active = tracks
-            .values()
-            .filter(|sites| {
-                sites.iter().any(|conditions| {
-                    conditions
-                        .iter()
-                        .all(|condition| possible_when(condition.clone(), bucket) != Some(false))
-                })
-            })
-            .take(usize::from(MOD_TRACK_LIMIT) + 1)
-            .count();
-        peak = peak.max(u8::try_from(active).unwrap_or(MOD_TRACK_LIMIT + 1));
-        if peak > MOD_TRACK_LIMIT || active == tracks.len() {
-            break;
-        }
-    }
-    peak
-}
-
-fn check_track_limit(
-    source: Source<'_>,
-    body: &SyntaxNode,
-    peak: u8,
-    diagnostics: &mut Vec<CompilerDiagnostic>,
-) {
-    if peak > MOD_TRACK_LIMIT {
-        source.error(
-            diagnostics,
-            "E613",
-            body,
-            "Mod styles allow at most four concurrent motion tracks per part",
-        );
-    }
 }
 
 #[derive(Debug, Default)]
@@ -2444,11 +913,12 @@ impl ComponentCheck<'_, '_> {
         body: &SyntaxNode,
         declares_root: bool,
         cardinality: Cardinality,
-    ) -> Option<u32> {
+    ) -> Option<ast::Node> {
         let mut roots = body.children().filter(flow_item);
-        let root = roots.next().filter(|node| {
-            node.kind() == K::Node && roots.next().is_none() && cardinality == Cardinality::ONE
-        });
+        let root = roots
+            .next()
+            .and_then(ast::Node::cast)
+            .filter(|_| roots.next().is_none() && cardinality == Cardinality::ONE);
         let requires_root = declares_root || component.wraps().is_some();
         if requires_root && root.is_none() {
             self.source.error(
@@ -2469,14 +939,14 @@ impl ComponentCheck<'_, '_> {
                 );
                 return None;
             }
-            return root.map(|node| node.range().start);
+            return root;
         };
         let mut valid = root.is_some();
         for (index, spread) in std::iter::once(first).chain(spreads).enumerate() {
             let enclosing = spread.syntax().parent().and_then(SyntaxNode::parent);
             let on_root = enclosing
                 .zip(root.as_ref())
-                .is_some_and(|(node, root)| node.range() == root.range());
+                .is_some_and(|(node, root)| node.range() == root.syntax().range());
             let error = if !declares_root {
                 "...root requires a declared ...root: Props parameter"
             } else if root.is_none() {
@@ -2492,7 +962,7 @@ impl ComponentCheck<'_, '_> {
             self.source
                 .error(self.diagnostics, "E411", spread.syntax(), error);
         }
-        root.filter(|_| valid).map(|node| node.range().start)
+        root.filter(|_| valid)
     }
 
     fn run(
@@ -2560,7 +1030,13 @@ impl ComponentCheck<'_, '_> {
 
         let mut slots = collect_slots(self.source, component, body.syntax(), self.diagnostics);
         let repeated = repeated_fills(self.source, self.components, component, &mut slots);
-        check_handles(self.source, component, &repeated, self.diagnostics);
+        check_handles(
+            self.source,
+            self.components,
+            component,
+            &repeated,
+            self.diagnostics,
+        );
         repeated_regions.extend(repeated);
         for declaration in body.syntax().descendants().filter_map(ast::Slot::cast) {
             let id = key(declaration.key()).unwrap_or_default();
@@ -2608,19 +1084,19 @@ impl ComponentCheck<'_, '_> {
 
         let roots = flow.one(body.syntax());
         let verified_root = self.verify_root(component, body.syntax(), root_caps.is_some(), roots);
+        let root_callee = verified_root
+            .as_ref()
+            .and_then(|root| self.source.component(root));
         if let Some(caps) = root_caps
-            && let Some(root) = body
-                .syntax()
-                .children()
-                .filter_map(ast::Node::cast)
-                .find(|node| Some(node.syntax().range().start) == verified_root)
-            && let Some(callee) = self
-                .source
-                .component(&root)
-                .and_then(|site| self.components.get(&site))
+            && let Some(root) = &verified_root
+            && let Some(callee) = root_callee.and_then(|site| self.components.get(&site))
         {
-            root_style(self.source, &root, callee, caps, self.diagnostics);
+            root_style(self.source, root, callee, caps, self.diagnostics);
         }
+        // Callee contracts are available in dependency order, using each root's lexical module.
+        let root_lacks_portal_host = verified_root
+            .as_ref()
+            .is_some_and(|root| lacks_portal_host(root, root_callee, self.components));
         let mut flow_items = body.syntax().children().filter(flow_item);
         let root_slot = flow_items
             .next()
@@ -2658,7 +1134,8 @@ impl ComponentCheck<'_, '_> {
         Some(Component {
             params,
             root_caps,
-            verified_root,
+            verified_root: verified_root.map(|node| node.syntax().range().start),
+            root_lacks_portal_host,
             slots,
             parts,
             roots,
@@ -2893,6 +1370,10 @@ pub(crate) fn check_structure(
     }
     let mut export_parts = BTreeMap::new();
     let mut entries = BTreeMap::<_, Vec<_>>::new();
+    let mut row_template_entries = BTreeMap::<Site, Vec<String>>::new();
+    let mut row_templates = Vec::new();
+    let mut internal_row_entries = BTreeSet::new();
+    let mut row_template_targets = BTreeSet::new();
     if let Some(package) = program
         .packages
         .get(program.root)
@@ -2912,12 +1393,112 @@ pub(crate) fn check_structure(
                 }
             }
         }
+        let mut used_entry_names: BTreeSet<String> = entries
+            .values()
+            .flat_map(|names| names.iter().cloned())
+            .collect();
+        let mut seen_refs = BTreeSet::new();
+        for &module in program.emission_modules() {
+            let Some(linked) = program.modules.get(module) else {
+                continue;
+            };
+            let source = Source { program, module };
+            let mut refs = Vec::new();
+            for node in linked.ast.syntax().descendants() {
+                let expr = match node.kind() {
+                    K::Actual => ast::Actual::cast(node)
+                        .filter(|arg| key(arg.key()).as_deref() == Some("row_template"))
+                        .and_then(|arg| actual_value(&arg)),
+                    K::Property => ast::Property::cast(node)
+                        .filter(|prop| key(prop.key()).as_deref() == Some("row_template"))
+                        .and_then(|prop| prop.value()),
+                    K::Param => ast::Param::cast(node)
+                        .filter(|param| param.name().map(name).as_deref() == Some("row_template"))
+                        .and_then(|param| param.default_value()),
+                    _ => None,
+                };
+                if let Some(expr) = expr {
+                    for sub in expr.syntax().descendants().filter_map(Expr::cast) {
+                        if let Some(token) =
+                            literal(&sub).filter(|t| matches!(t.kind(), K::String | K::Raw))
+                            && let Some(text) = fret_syntax::decode_string_literal(token.text())
+                            && !text.is_empty()
+                        {
+                            refs.push(text);
+                        }
+                    }
+                }
+            }
+            for authored in refs {
+                if !seen_refs.insert((module, authored.clone())) {
+                    continue;
+                }
+                let Some((origin, target)) = source.resolve(&authored) else {
+                    continue;
+                };
+                if target.kind() != K::Component {
+                    continue;
+                }
+                let Some(component) = ast::Component::cast(target.clone()) else {
+                    continue;
+                };
+                if component.type_params().is_some() {
+                    continue;
+                }
+                let target_site = origin.at(target);
+                row_template_targets.insert(target_site);
+                let rom_entry = if let Some(existing) =
+                    entries.get(&target_site).and_then(|names| names.first())
+                {
+                    existing.clone()
+                } else if let Some(existing) = row_template_entries
+                    .get(&target_site)
+                    .and_then(|names| names.first())
+                {
+                    existing.clone()
+                } else {
+                    let comp_name = component
+                        .name()
+                        .map(name)
+                        .unwrap_or_else(|| authored.clone());
+                    let preferred =
+                        if Some(module) == package.entry && !used_entry_names.contains(&authored) {
+                            authored.clone()
+                        } else if let Some(entry_mod) = package.entry
+                            && let Some(alias) = program.namespace_alias(entry_mod, origin.module)
+                            && !used_entry_names.contains(&format!("{alias}::{comp_name}"))
+                        {
+                            format!("{alias}::{comp_name}")
+                        } else {
+                            let pkg = program
+                                .modules
+                                .get(origin.module)
+                                .and_then(|m| program.packages.get(m.package))
+                                .map_or("module", |p| p.manifest.name.as_str());
+                            let base = format!("{pkg}::{comp_name}");
+                            if !used_entry_names.contains(&base) {
+                                base
+                            } else {
+                                format!("{base}@{}", origin.module)
+                            }
+                        };
+                    used_entry_names.insert(preferred.clone());
+                    internal_row_entries.insert(preferred.clone());
+                    row_template_entries
+                        .entry(target_site)
+                        .or_default()
+                        .push(preferred.clone());
+                    preferred
+                };
+                row_templates.push((module, authored, rom_entry));
+            }
+        }
     }
     lints::check_source_lints(program, &repeated, diagnostics);
     let overrides = check_overrides(program, &components, &frames, diagnostics);
     let mut verified_roots = BTreeMap::new();
     let mut delegated = BTreeSet::new();
-    let mut standalone = BTreeSet::new();
+    let mut standalone = row_template_targets;
     // Find helpers whose only use is as another component's controller root.
     // The controller itself is resolved while checking each call.
     for &site in ordered.iter().rev() {
@@ -2958,6 +1539,9 @@ pub(crate) fn check_structure(
     }
     Structure {
         entries,
+        row_template_entries,
+        row_templates,
+        internal_row_entries,
         export_parts,
         overrides,
         verified_roots,

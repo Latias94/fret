@@ -2,7 +2,7 @@
 
 use smallvec::SmallVec;
 
-use crate::{Color, PixelSnap};
+use crate::{BorderColors, Color, PixelSnap};
 
 /// Maximum number of shadows painted for one quad.
 pub const MAX_BOX_SHADOWS: usize = 8;
@@ -278,12 +278,14 @@ pub struct QuadDecoration {
     pub gradient: Option<Gradient>,
     /// Pattern filling the border area.
     pub border_style: BorderStyle,
+    /// Optional colors for the physical sides of the border.
+    pub border_colors: Option<BorderColors>,
     /// Clip for the background fill or gradient.
     pub background_clip: BackgroundClip,
 }
 
 /// Additional quad paint borrowing flat frame-local storage.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct QuadDecorationView<'a> {
     /// Outer ring width in logical pixels.
     pub ring_width: f32,
@@ -297,6 +299,8 @@ pub struct QuadDecorationView<'a> {
     pub gradient: Option<GradientView<'a>>,
     /// Pattern filling the border area.
     pub border_style: BorderStyle,
+    /// Optional colors for the physical sides of the border.
+    pub border_colors: Option<BorderColors>,
     /// Clip for the background fill or gradient.
     pub background_clip: BackgroundClip,
 }
@@ -314,6 +318,7 @@ impl QuadDecoration {
                 .as_ref()
                 .map(|gradient| gradient.map_stops(SmallVec::as_slice)),
             border_style: self.border_style,
+            border_colors: self.border_colors,
             background_clip: self.background_clip,
         }
     }

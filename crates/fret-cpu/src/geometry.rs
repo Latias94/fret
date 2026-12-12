@@ -1,4 +1,4 @@
-use fret_render::{Affine2d, Rect};
+use fret_render::{Affine2d, PixelSnap, Rect, SnapMode};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PixelRect {
@@ -102,17 +102,23 @@ pub(crate) struct Space {
     pub world: Affine2d,
     pub inverse: Affine2d,
     pub derivative: [[f32; 2]; 2],
+    pub snap: SnapMode,
 }
 
 impl Space {
-    pub fn new(world: Affine2d, scale: f32) -> Option<Self> {
+    pub fn new(world: Affine2d, scale: f32, snap: SnapMode) -> Option<Self> {
         let inverse = world.inverse(0.0)?;
         let [a, b, c, d, ..] = inverse.to_cols_array();
         Some(Self {
             world,
             inverse,
             derivative: [[a / scale, b / scale], [c / scale, d / scale]],
+            snap,
         })
+    }
+
+    pub fn pixel_snap(self, scale: f32, origin: [f32; 2]) -> Option<PixelSnap> {
+        (self.snap == SnapMode::Pixel).then(|| PixelSnap::with_origin(scale, self.world, origin))?
     }
 
     pub fn bounds(self, rect: Rect, extent: PixelRect, scale: f32, pad: f32) -> PixelRect {

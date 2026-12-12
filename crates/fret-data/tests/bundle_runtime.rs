@@ -1053,6 +1053,54 @@ export component ModHost() {
     }
 
     #[test]
+    fn mod_allowlist_and_pseudo_guards_project_per_part() -> Result<(), BundleError> {
+        let profile = MountProfile::default();
+        let archive = mod_archive(
+            r##"
+@mod override ModHost {
+    part card {
+        pixel_snap: true
+        border_top_color: #f00
+        when .hover && !.disabled {
+            pixel_snap: false
+            border_top_color: #0f0
+        }
+    }
+    part badge { pixel_snap: false }
+}
+"##,
+            &profile,
+        )?;
+        let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        let mut mount = mod_mount_host(MOD_HOST, &mut tree, &mut store, profile)?;
+        let card = mount.named_node("card").ok_or(BAD_FIXTURE)?;
+        let badge = mount.named_node("badge").ok_or(BAD_FIXTURE)?;
+        mount.mount_mod(&archive, &mut tree, &mut store)?;
+
+        use fret_core::PseudoState as P;
+        for (hover, disabled, snap, color) in [
+            (false, false, true, "#f00"),
+            (true, false, false, "#0f0"),
+            (true, true, true, "#f00"),
+        ] {
+            tree.set_pseudo_state(card, P::HOVERED, hover);
+            tree.set_pseudo_state(card, P::DISABLED, disabled);
+            mount.flush(&mut tree, &mut store)?;
+            let style = tree.style(card).ok_or(BAD_FIXTURE)?;
+            assert_eq!(style.pixel_snap, Some(snap));
+            assert_eq!(
+                style.border_color_overrides[2],
+                fret_render::Color::from_hex(color)
+            );
+            assert_eq!(
+                tree.style(badge).ok_or(BAD_FIXTURE)?.pixel_snap,
+                Some(false)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mod_styles_forwarded_exports_on_each_retained_key() -> Result<(), BundleError> {
         let host = r#"@fret(1)
 component Items() {
@@ -1501,4 +1549,135 @@ export component ModHost() { Items() { export part card = item } }
             .id
             .ok_or_else(|| BAD_FIXTURE.into())
     }
+}
+
+#[test]
+fn bg_clip_projects_padding_box_and_border_box() {
+    use fret_render::BackgroundClip;
+
+    let bundle = app(r#"@fret(1)
+export component App() {
+    col {
+        frame &pad(bg: #222, bg_clip: .padding_box) {}
+        frame &border(bg: #222, bg_clip: .border_box) {}
+    }
+}
+"#);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = bundle
+        .mount("App", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let pad = mount.named_node("pad").unwrap();
+    let border = mount.named_node("border").unwrap();
+    assert_eq!(
+        style(&tree, pad).decoration.map(|d| d.background_clip),
+        Some(BackgroundClip::PaddingBox)
+    );
+    assert_eq!(
+        style(&tree, border)
+            .decoration
+            .map_or(BackgroundClip::BorderBox, |d| d.background_clip),
+        BackgroundClip::BorderBox
+    );
+}
+
+#[test]
+fn relay_slot_falls_back_when_unsupplied_and_respects_empty_fill() {
+    let bundle = app(r#"@fret(1)
+component Leaf() {
+    row {
+        slot prefix { text("fallback") }
+    }
+}
+component Mid() {
+    Leaf() {
+        fill prefix(relay: true) { slot prefix }
+    }
+}
+export component App() {
+    col {
+        row &unsupplied { Mid() }
+        row &empty { Mid() { fill prefix {} } }
+        row &custom { Mid() { fill prefix { text("custom") } } }
+    }
+}
+"#);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = bundle
+        .mount("App", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let texts = |root| {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(t) = tree.text_content(id) {
+                out.push(t.as_str().to_owned());
+            }
+            stack.extend(tree.children(id).iter().rev().copied());
+        }
+        out
+    };
+    assert_eq!(
+        texts(mount.named_node("unsupplied").unwrap()),
+        vec!["fallback"]
+    );
+    assert!(texts(mount.named_node("empty").unwrap()).is_empty());
+    assert_eq!(texts(mount.named_node("custom").unwrap()), vec!["custom"]);
+}
+
+#[test]
+fn self_backed_inout_forwards_to_child_component_and_exposes_state_path() {
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+component Inner(inout query: String = "inner") {
+    text(query, key: "out")
+}
+export component App(inout query: String = "seed") {
+    Inner(query <=>? query)
+}
+"#,
+    )
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "App", None).unwrap();
+    let path = mount
+        .state_path(None, "query")
+        .expect("self-backed inout path");
+    assert_eq!(store.get(path), Some(&UiValue::from("seed")));
+    let out = tree.find_by_key(mount.root(), "out").unwrap();
+    assert_eq!(text(&tree, out), "seed");
+
+    assert!(store.set(path, UiValue::from("updated")));
+    let _ = mount.flush(&mut tree, &mut store);
+    assert_eq!(text(&tree, out), "updated");
+}
+
+#[test]
+fn plain_text_preserves_controller_formatted_text_across_style_reeval() {
+    let bundle = app(r#"@fret(1)
+export component App() {
+    text &field("") {
+        when .hover { color: #ff0000 }
+    }
+}
+"#);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = bundle
+        .mount("App", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let field = mount.named_node("field").unwrap();
+    tree.set_text_input(field, Some(fret_core::text::TextEditConfig::default()));
+    tree.node_mut(field).unwrap().set_text("1.50").unwrap();
+
+    tree.set_pseudo_state(field, fret_core::PseudoState::HOVERED, true);
+    assert!(
+        mount
+            .publish_resumed_bindings(&mut tree, &mut store)
+            .unwrap()
+    );
+    assert_eq!(text(&tree, field), "1.50");
 }

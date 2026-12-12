@@ -1161,7 +1161,6 @@ impl DateTimeMount {
         };
         if let Some((surface, mut layer)) = open_layer {
             layer.managed_dismissal = true;
-            layer.dismiss_open_target = Some(layer.root);
             let _ = tree.update_open_layer(surface, layer);
         }
         let dialog = dialog.map(|dialog| dialog.node);

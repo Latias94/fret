@@ -154,6 +154,10 @@ impl<'a> BasePublication<'a> {
         mounts: impl Iterator<Item = &'mount MountedBlueprint> + Clone,
         mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) {
+        self.controls.floating.refresh(tree);
+        if let Some((_, controls)) = &mut self.additional {
+            controls.floating.refresh(tree);
+        }
         for (instance, delta) in std::mem::take(&mut self.deltas) {
             if let Some(mount) = mounts
                 .clone()

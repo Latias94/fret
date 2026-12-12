@@ -1,0 +1,94 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+export enum StatusTone { Neutral, Info, Success, Warning, Danger, Custom(Color) }
+
+export(package) fn status_ink(tone: StatusTone) -> Color {
+    match tone {
+        .Neutral => $AppTokens.text.secondary,
+        .Info => $AppTokens.status.info_ink,
+        .Success => $AppTokens.status.success_ink,
+        .Warning => $AppTokens.status.warning_ink,
+        .Danger => $AppTokens.status.danger_ink,
+        StatusTone::Custom(color) => color,
+    }
+}
+
+export(package) fn status_tint(tone: StatusTone) -> Color {
+    match tone {
+        .Info => $AppTokens.status.info_tint,
+        .Success => $AppTokens.status.success_tint,
+        .Warning => $AppTokens.status.warning_tint,
+        .Danger => $AppTokens.status.danger_tint,
+        _ => $AppTokens.surface.elevated,
+    }
+}
+
+export(package) fn status_border(tone: StatusTone) -> Color {
+    match tone {
+        .Info => $AppTokens.status.info_border,
+        .Success => $AppTokens.status.success_border,
+        .Warning => $AppTokens.status.warning_border,
+        .Danger => $AppTokens.status.danger_border,
+        _ => $AppTokens.border.subtle,
+    }
+}
+
+export component StatusIcon(
+    tone: StatusTone = .Info,
+    size: Length = 16px,
+    margin_top: Length = 0px,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    icon(
+        match tone {
+            .Success => $Icons.success,
+            .Warning => $Icons.warning,
+            .Danger => $Icons.error,
+            _ => $Icons.info,
+        },
+        w: size,
+        h: size,
+        color: status_ink(tone),
+        margin_top: margin_top,
+        ...root,
+        a11y: .decorative,
+        hit: .none,
+    ) as export part icon: Skin<Paint>
+}
+
+export component Badge(
+    label: String = "Ready",
+    tone: StatusTone = .Info,
+    dot: Bool = false,
+    pill: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: .fit,
+        pad_x: $AppTokens.space.sm,
+        pad_y: 2px,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        bg: status_tint(tone),
+        border: { width: 1px, color: status_border(tone) },
+        radius: pill ? $AppTokens.radius.pill : $AppTokens.radius.xs,
+        color: status_ink(tone),
+        font_size: $AppTokens.font.size_xs,
+        font_weight: 500,
+        line_height: $AppTokens.font.line_height,
+        ...root,
+        hit: .none,
+    ) as export part root: Skin<Paint, Typography> {
+        slot prefix {
+            if dot {
+                frame(w: 6px, h: 6px, radius: 3px, bg: status_ink(tone), a11y: .decorative)
+            } else if match tone { .Info | .Success | .Warning | .Danger => true, _ => false } {
+                StatusIcon(tone: tone, size: 12px) as export part icon = icon
+            }
+        }
+        text(label, selectable: false) as export part label: Skin<Paint, Typography>
+    }
+}

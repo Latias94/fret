@@ -1081,7 +1081,7 @@ export component Main() { frame &tools }"#,
 #[test]
 fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
     let tags = [CustomTagSpec::new(
-        "meter",
+        "gauge",
         &[
             CustomPropSpec {
                 name: "level",
@@ -1096,7 +1096,7 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
         ],
     )];
     let missing = r#"@fret(1)
-export component Main() { meter(unit: "kg") }"#;
+export component Main() { gauge(unit: "kg") }"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let error = mount_blueprint_with_tags(
@@ -1108,14 +1108,14 @@ export component Main() { meter(unit: "kg") }"#;
         &tags,
     )
     .unwrap_err();
-    assert_eq!(error.span.start, missing.find("meter").unwrap());
+    assert_eq!(error.span.start, missing.find("gauge").unwrap());
     assert!(error.message.contains("requires `level`"));
     assert!(tree.is_empty());
     let valid = r#"@fret(1)
 state level: Int = 3
 export component Main() {
     out current: Int = level
-    meter &stable(level: level, unit: "kg")
+    gauge &stable(level: level, unit: "kg")
 }"#;
     let mut mounted = parse_blueprint(valid)
         .unwrap()
@@ -1130,7 +1130,7 @@ export component Main() {
 state discarded: Int = 1
 export component Main() {
     out current: Int = discarded
-    meter &stable(level: false, unit: "kg")
+    gauge &stable(level: false, unit: "kg")
 }"#;
     let error = patch_blueprint(
         &mut tree,
@@ -1142,10 +1142,10 @@ export component Main() {
     assert!(
         error
             .message
-            .contains("`meter` property `level` has an incompatible type")
+            .contains("`gauge` property `level` has an incompatible type")
     );
     assert!(
-        invalid[error.span.start..error.span.start + error.span.len].starts_with("meter &stable")
+        invalid[error.span.start..error.span.start + error.span.len].starts_with("gauge &stable")
     );
     assert_eq!(mounted.output("current"), Some(&UiValue::I64(3)));
     assert_eq!(tree.children(mounted.root()), &[id]);
@@ -1159,7 +1159,7 @@ export component Main() {
 #[test]
 fn custom_tag_render_property_names_keep_the_types_declared_by_the_tag() {
     let tags = [CustomTagSpec::new(
-        "meter",
+        "gauge",
         &[
             CustomPropSpec {
                 name: "fit",
@@ -1180,7 +1180,7 @@ fn custom_tag_render_property_names_keep_the_types_declared_by_the_tag() {
         &mut store,
         parse_blueprint(
             r#"@fret(1)
-export component Main() { meter(fit: "width", view_box: 4) }
+export component Main() { gauge(fit: "width", view_box: 4) }
 "#,
         )
         .unwrap(),
@@ -1197,7 +1197,7 @@ export component Main() { meter(fit: "width", view_box: 4) }
 #[test]
 fn custom_props_survive_edge_names_aliases_and_typed_reload() {
     let tags = [CustomTagSpec::new(
-        "meter",
+        "gauge",
         &[
             CustomPropSpec {
                 name: "bg",
@@ -1234,7 +1234,7 @@ fn custom_props_survive_edge_names_aliases_and_typed_reload() {
     let source = r##"@fret(1)
 extern readonly hint: String
 export component Main() {
-    meter &stable(bg: #224466, fill: #336699, padding_extra: 50px, inset_offset: 12px,
+    gauge &stable(bg: #224466, fill: #336699, padding_extra: 50px, inset_offset: 12px,
         inset_area: "25%", margin_label: "safe-start", inset_hint: hint, pad: 4px, pad_top: 9px)
 }
 "##;
@@ -1307,10 +1307,10 @@ export component Main() {
     assert!(
         error
             .message
-            .contains("`meter` property `padding_extra` has an incompatible type")
+            .contains("`gauge` property `padding_extra` has an incompatible type")
     );
     assert!(
-        invalid[error.span.start..error.span.start + error.span.len].starts_with("meter &stable")
+        invalid[error.span.start..error.span.start + error.span.len].starts_with("gauge &stable")
     );
     assert_eq!(mounted.active_prop(&store, id, "padding_extra"), length);
     assert_eq!(mounted.take_delta(&mut store), MountDelta::default());

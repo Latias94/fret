@@ -238,7 +238,7 @@ impl ThemeScopes {
             style.font_weight = FontWeight::new(weight);
         }
         if let Some(height) = field!(line_height, OVERRIDE_LINE_HEIGHT, Number, 3) {
-            style.line_height = LineHeight::MetricsRelative(height.max(0.0));
+            style.line_height = LineHeight::FontSizeRelative(height.max(0.0));
         }
         if let Some(align) = field!(text_align, OVERRIDE_TEXT_ALIGN, Alignment, 4) {
             style.alignment = align;
@@ -279,6 +279,57 @@ fn text_length(length: Length, viewport: ViewportMetrics) -> Option<f32> {
 }
 
 impl UiTree {
+    /// Returns the winning font size with its authored unit, after typography inheritance
+    /// and lexical theme resolution.
+    pub fn effective_font_size(&self, id: NodeId) -> Option<Length> {
+        let scopes = &self.theme_scopes;
+        let slots = scopes.projected(id, &self.links);
+        let length = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
+            scopes
+                .metrics
+                .present(slots.metrics_id)
+                .contains(Flags::OVERRIDE_FONT_SIZE)
+                .then_some(())?;
+            match metrics.font_size {
+                MetricField::Literal(size) => Some(size),
+                MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(
+                    || scopes.token(scopes.scope(id, &self.links), (schema, slot)),
+                    |row| row.tokens[1],
+                ) {
+                    Some(ThemeMetricValue::Length(size)) => Some(size),
+                    _ => None,
+                },
+            }
+        });
+        length.or_else(|| self.text_style(id).map(|style| style.font_size))
+    }
+
+    /// Returns the winning font family stack after typography inheritance and lexical theme
+    /// resolution.
+    pub fn effective_font_family(&self, id: NodeId) -> Option<&str> {
+        let scopes = &self.theme_scopes;
+        let slots = scopes.projected(id, &self.links);
+        let family = scopes.metrics.get(slots.metrics_id).and_then(|metrics| {
+            scopes
+                .metrics
+                .present(slots.metrics_id)
+                .contains(Flags::OVERRIDE_FONT_FAMILY)
+                .then_some(())?;
+            let font_id = match metrics.font_family {
+                MetricField::Literal(font_id) => font_id,
+                MetricField::Token(schema, slot) => match scopes.frozen.get(id).map_or_else(
+                    || scopes.token(scopes.scope(id, &self.links), (schema, slot)),
+                    |row| row.tokens[0],
+                ) {
+                    Some(ThemeMetricValue::FontFamily(font_id)) => font_id,
+                    _ => return None,
+                },
+            };
+            scopes.fonts.get(&font_id).map(smol_str::SmolStr::as_str)
+        });
+        family.or_else(|| self.text_style(id).map(|style| style.font_family.as_str()))
+    }
+
     /// Reserves room for new lexical scopes, including slots released by retiring nodes.
     /// A scope borrowed by a survivor remains charged until its last holder leaves.
     pub fn reserve_theme_scope_replacement(
@@ -345,7 +396,7 @@ impl UiTree {
         theme.anchors.remove(root);
         theme.hosts.remove(&scope);
         theme.release_scope(scope);
-        self.refresh_theme_subtree_if_used(root);
+        self.refresh_theme_subtree(root);
         true
     }
 
@@ -443,23 +494,27 @@ impl UiTree {
             return false;
         }
         self.theme_scopes.tokens.insert(key, value);
+        self.invalidate_global_paint();
         true
     }
 
     /// Installs the family name for a compiled font index. Register families before mounting text.
     pub fn register_theme_font_family(&mut self, id: u32, family: impl Into<smol_str::SmolStr>) {
-        self.theme_scopes
-            .fonts
-            .entry(id)
-            .or_insert_with(|| family.into());
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.theme_scopes.fonts.entry(id)
+        {
+            entry.insert(family.into());
+            self.invalidate_global_paint();
+        }
     }
 
     /// Installs a language tag for a compiled locale index. Register languages before mounting text.
     pub fn register_theme_locale(&mut self, id: u16, locale: impl Into<smol_str::SmolStr>) {
-        self.theme_scopes
-            .locales
-            .entry(id)
-            .or_insert_with(|| locale.into());
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.theme_scopes.locales.entry(id)
+        {
+            entry.insert(locale.into());
+            self.invalidate_global_paint();
+        }
     }
 
     /// Returns a tree-local font family ID, reusing registrations for the same name.
@@ -473,6 +528,7 @@ impl UiTree {
         }
         let id = families.keys().copied().max().unwrap_or(0).checked_add(1)?;
         families.insert(id, name.into());
+        self.invalidate_global_paint();
         Some(id)
     }
 
@@ -487,6 +543,7 @@ impl UiTree {
         }
         let id = locales.keys().copied().max().unwrap_or(0).checked_add(1)?;
         locales.insert(id, name.into());
+        self.invalidate_global_paint();
         Some(id)
     }
 
@@ -580,6 +637,44 @@ impl UiTree {
             self.release_projected_foreground(id, ink);
         }
         changed
+    }
+
+    pub(super) fn ensure_projected_foreground_color(&mut self, id: NodeId) {
+        if !self.links.contains_key(id) || self.is_exiting_snapshot(id) {
+            return;
+        }
+        let Some(ink) = self.node_typography_ink(id) else {
+            return;
+        };
+        if self.owns_projected_foreground(id, ink) {
+            return;
+        }
+        let (metrics, overrides) = self.theme_scopes.typography.get(id).map_or(
+            (TextMetrics::default(), Flags::empty()),
+            |entry| {
+                let id = entry.own.metrics_id;
+                (
+                    self.theme_scopes
+                        .metrics
+                        .get(id)
+                        .copied()
+                        .unwrap_or_default(),
+                    self.theme_scopes.metrics.present(id),
+                )
+            },
+        );
+        let _ = self.project_node_typography(id, metrics, overrides | Flags::OVERRIDE_COLOR);
+    }
+
+    pub(crate) fn invalidate_projected_foreground(&mut self, id: NodeId) {
+        if self
+            .theme_scopes
+            .typography
+            .get(id)
+            .is_some_and(|entry| self.owns_projected_foreground(id, entry.own.color_ink))
+        {
+            self.invalidate_global_paint();
+        }
     }
 
     /// Resets inheritance to the active theme host's typography, before applying this node's overrides.
@@ -746,6 +841,7 @@ impl UiTree {
             return false;
         }
         let _ = self.theme_scopes.scopes.switch_context(scope, next);
+        self.invalidate_global_paint();
         if diff.paint {
             self.dirty_visuals = true;
             self.layout.dirty_all_surfaces();
@@ -865,6 +961,7 @@ impl UiTree {
         });
         self.dirty_visuals = true;
         self.layout.dirty_all_surfaces();
+        self.invalidate_global_paint();
     }
 
     pub(super) fn refresh_typography_node(&mut self, id: NodeId) {

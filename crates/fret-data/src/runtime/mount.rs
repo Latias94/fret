@@ -14,14 +14,17 @@ mod motion;
 mod overlay;
 mod paint;
 mod pools;
+mod portal_binding;
 mod ports;
 mod presentation_reload;
+mod queries;
 mod reload;
 mod rom;
 #[cfg(feature = "source")]
 pub(crate) mod row_pool;
 mod style;
 mod typography;
+mod virtual_window;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,6 +100,10 @@ pub struct BundleMountOptions<'a> {
     pub presentation_seat: fret_core::SeatId,
     /// Host-resolved textures, keyed by verified asset digest.
     pub textures: &'a [([u8; 16], fret_render::TextureId)],
+    /// Decoded vector icons, keyed by verified `AssetRef<Icon>` digest.
+    pub icons: &'a [([u8; 16], fret_render::Icon)],
+    /// Host fallback cursor icons, keyed by verified `AssetRef<Cursor>` digest.
+    pub cursors: &'a [([u8; 16], fret_core::CursorIcon)],
     /// Host material bindings matched against the App's reflected layouts by name.
     pub materials: &'a [BundleMaterialBinding],
     /// Host snapshots for declared `@virtual` adapters, indexed by extern name.
@@ -351,10 +358,7 @@ impl HostBus {
                 let replacing = previous
                     .is_some_and(|bus| bus.externs.values().any(|extern_| extern_.path == path));
                 if !store.can_bind_bundle_extern(path, &contract, replacing) {
-                    return Err(mount_error(
-                        "E410",
-                        "extern conflicts with the host value or an active contract",
-                    ));
+                    return Err(BundleError::ExternConflict(name.into()));
                 }
                 bound.externs.insert(
                     slot,
@@ -634,7 +638,7 @@ impl BundleEffects {
         let name = bundle.string(binding.name).ok_or(INVALID)?;
         match name {
             "isolation" => self.isolation |= may_enable("auto"),
-            "blend_mode" => self.isolation |= may_enable("src_over"),
+            "blend_mode" => self.isolation |= may_enable("normal"),
             "opacity" => {
                 self.fade |= constant()
                     .is_none_or(|(ty, bits)| ty != TY_NUMBER_ID || f64::from_bits(bits) < 1.0)
@@ -642,7 +646,7 @@ impl BundleEffects {
             "bg" | "bg_image" | "outline" | "box_shadow" | "border_color" | "@material:" => {
                 self.paint = true
             }
-            "clip_path" => self.polygon |= may_enable("none"),
+            "clip_path" => self.polygon |= constant().is_none_or(|(ty, _)| ty != TY_NULL_LITERAL),
             "radius"
             | "radius_top_start"
             | "radius_top_end"
@@ -717,6 +721,7 @@ struct Retained {
     identity: u64,
     record: u32,
     tag: SmolStr,
+    wrapped_symbol: Option<u32>,
     part_name: Option<SmolStr>,
     self_part: Option<SmolStr>,
     input_role: Option<SmolStr>,
@@ -747,7 +752,11 @@ struct Retained {
     material: bool,
     text_reveal_mask: u8,
     media_mask: u8,
+    authored_pseudo_mask: fret_core::PseudoState,
+    authored_display: Option<fret_core::layout::DisplayMode>,
+    projected_text_hash: Option<u64>,
     motion: Option<Box<motion::Projection>>,
+    host_slot_style: Option<Box<NodeStyle>>,
 }
 
 #[derive(Debug)]
@@ -848,6 +857,7 @@ pub struct MountedBundle {
     properties: FxHashMap<NodeId, Vec<inspection::PropertySample>>,
     property_scratch: Vec<inspection::PropertySample>,
     computed_styles: style::ComputedStyles,
+    scroll_reveals: BTreeMap<NodeId, overlay::ScrollReveal>,
     control_properties: FxHashMap<NodeId, Vec<inspection::ControlProperty>>,
     preview_properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
     preview_paint: Vec<fret_core::MotionSampleLease>,
@@ -885,6 +895,8 @@ pub struct MountedBundle {
     virtual_sources: Arc<BTreeMap<u16, build::VirtualSource>>,
     virtual_revisions: BTreeMap<SmolStr, Option<VirtualRevision>>,
     virtual_windows: BTreeMap<SmolStr, SmallVec<[build::VirtualWindow; 1]>>,
+    virtual_placements: FxHashMap<NodeId, virtual_window::Placement>,
+    virtual_scrolls: FxHashMap<NodeId, [f32; 2]>,
     structural_virtual_rows: BTreeSet<usize>,
     #[cfg(feature = "source")]
     virtual_budgets: BTreeMap<usize, BTreeMap<SmolStr, crate::patch::WindowBudget>>,
@@ -912,9 +924,12 @@ pub struct MountedBundle {
     decorator_sites: Vec<usize>,
     decorators: Vec<crate::patch::DecoratorAttachment>,
     portal_sites: Vec<usize>,
-    portal_seats: BTreeMap<NodeId, fret_core::SeatStamp>,
-    retired_portals: std::collections::BTreeSet<NodeId>,
+    portal_bindings: BTreeMap<NodeId, portal_binding::PortalBinding>,
+    queries: queries::Queries,
     textures: BTreeMap<[u8; 16], fret_render::TextureId>,
+    icons: BTreeMap<[u8; 16], fret_render::Icon>,
+    cursors: BTreeMap<[u8; 16], fret_core::CursorIcon>,
+    node_cursors: BTreeMap<NodeId, [u8; 16]>,
     package: Option<[u8; 16]>,
     mods: Vec<ModLayer>,
     motion_generation: u64,
@@ -1026,7 +1041,7 @@ impl FretBundle {
                 return Err(error);
             }
         };
-        mount.activate_events(tree, store, events, None, false);
+        mount.activate_events(tree, store, events, None, false, None);
         mount.publish_sandbox_gpu(None, store, surface);
         mount.bind_structure_reads(store);
         mount.bind_invalidation(tree, store);
@@ -1171,6 +1186,7 @@ impl FretBundle {
             properties: FxHashMap::default(),
             property_scratch: Vec::new(),
             computed_styles: Default::default(),
+            scroll_reveals: BTreeMap::new(),
             control_properties: FxHashMap::default(),
             preview_properties: BTreeMap::new(),
             preview_paint: Vec::new(),
@@ -1225,6 +1241,8 @@ impl FretBundle {
                 .collect(),
             virtual_sources,
             virtual_windows: BTreeMap::new(),
+            virtual_placements: FxHashMap::default(),
+            virtual_scrolls: FxHashMap::default(),
             structural_virtual_rows: BTreeSet::new(),
             #[cfg(feature = "source")]
             virtual_budgets: BTreeMap::new(),
@@ -1268,12 +1286,24 @@ impl FretBundle {
             decorator_sites: Vec::new(),
             decorators: Vec::new(),
             portal_sites: Vec::new(),
-            portal_seats: BTreeMap::new(),
-            retired_portals: std::collections::BTreeSet::new(),
+            portal_bindings: BTreeMap::new(),
+            queries: queries::Queries::with_settled_extents(
+                prior
+                    .and_then(|(_, reconcile)| reconcile.settled_extents)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             package: options
                 .package
                 .map(|name| blake3_128_domain(DOMAIN_PKGID, name.as_bytes(), &[])),
             textures: options.textures.iter().copied().collect(),
+            icons: options
+                .icons
+                .iter()
+                .map(|(digest, icon)| (*digest, icon.clone()))
+                .collect(),
+            cursors: options.cursors.iter().copied().collect(),
+            node_cursors: BTreeMap::new(),
             mods: Vec::new(),
             motion_generation: 0,
             choreography: Vec::new(),
@@ -1293,7 +1323,7 @@ impl FretBundle {
                 options.parameters,
                 options.input_roles,
                 prior.and_then(|(mount, options)| {
-                    (!options.reset).then_some((mount, options.retained_output))
+                    (!options.reset).then_some((mount, options.retained_output, options.edit_pins))
                 }),
                 #[cfg(feature = "source")]
                 row_seed,
@@ -1309,6 +1339,7 @@ impl FretBundle {
             }
             mounted.install_shortcuts(tree, store)?;
             mounted.refresh(tree, store)?;
+            mounted.refresh_virtual_geometry(tree, store)?;
             mounted.link_choreography(tree, store)?;
             mounted.install_layout_scopes(tree, store, previous)?;
             Ok::<_, BundleError>(())
@@ -1450,7 +1481,14 @@ impl MountedBundle {
     pub(crate) fn sandbox_gpu_budget(&self) -> GpuAdmissionBudget {
         self.sandbox_gpu
             .combine(self.sandbox_retained_gpu, SourceSpan::default())
-            .expect("admitted GPU reservation")
+            .unwrap_or(GpuAdmissionBudget {
+                isolated_layers: u64::MAX,
+                nesting_depth: u64::MAX,
+                backdrop_blurs: u64::MAX,
+                blur_radius: u64::MAX,
+                clip_paths: u64::MAX,
+                offscreen_samples: u64::MAX,
+            })
     }
 
     pub(super) fn prepare_sandbox_gpu(
@@ -1595,6 +1633,13 @@ impl MountedBundle {
     }
 
     #[cfg(feature = "source")]
+    pub(crate) fn reads_path(&self, path: PathId) -> bool {
+        self.invalidation
+            .as_ref()
+            .is_some_and(|invalidation| invalidation.reads_path(path))
+    }
+
+    #[cfg(feature = "source")]
     pub(crate) fn structure_generation(&self) -> u64 {
         self.structure_generation
     }
@@ -1625,6 +1670,31 @@ impl MountedBundle {
     /// Returns the authored seat role inherited by a retained node.
     pub fn input_role(&self, id: NodeId) -> Option<&str> {
         self.nodes[self.node_index(id)?].input_role.as_deref()
+    }
+
+    /// Resolves the live seat for a retained node's authored input seat role.
+    pub fn input_scope_seat(&self, tree: &UiTree, id: NodeId) -> Option<fret_core::SeatId> {
+        if self.tree != tree.id() {
+            return None;
+        }
+        tree.kind(id)?;
+        let index = self.live_node_index(id)?;
+        let role = self.nodes[index].input_role.as_deref()?;
+        let seat = self
+            .input_roles
+            .iter()
+            .find_map(|(name, seat)| (name == role).then_some(*seat))?;
+        let generation = self.role_generations.get(role).copied()?;
+        (tree.input_seat_generation(seat) == generation).then_some(seat)
+    }
+
+    /// Returns the verified `AssetRef<Cursor>` BLAKE3-128 digest projected on a live visible node.
+    pub fn node_cursor_asset(&self, id: NodeId) -> Option<[u8; 16]> {
+        let index = self.live_node_index(id)?;
+        if !self.nodes[index].visible {
+            return None;
+        }
+        self.node_cursors.get(&id).copied()
     }
 
     /// Looks up a visible host slot by its public key.
@@ -1673,6 +1743,18 @@ impl MountedBundle {
     /// Returns the controller or primitive tag attached to a live authored node.
     pub fn tag(&self, node: NodeId) -> Option<&str> {
         Some(self.nodes[self.node_index(node)?].tag.as_str())
+    }
+
+    /// Returns the unqualified `wraps` controller name attached to a component root node,
+    /// even when the host has not registered a runtime behavior for that controller.
+    pub fn wrapped_controller(&self, node: NodeId) -> Option<&str> {
+        let symbol = self.nodes[self.node_index(node)?].wrapped_symbol?;
+        let qualified = self.bundle.string(symbol)?;
+        Some(
+            qualified
+                .rsplit_once("::")
+                .map_or(qualified, |(_, name)| name),
+        )
     }
 
     #[cfg(feature = "source")]
@@ -1739,8 +1821,17 @@ impl MountedBundle {
         if template.is_some_and(|name| self.bundle.string(owner.name) != Some(name)) {
             return None;
         }
-        let slot = self.public_state_slot(owner, name)?;
-        self.diagnostic_target_path(WriteTarget::State {
+        if let Some(slot) = self.public_state_slot(owner, name) {
+            return self.diagnostic_target_path(WriteTarget::State {
+                instance: scope,
+                slot,
+            });
+        }
+        let slot = build::parameters(&self.bundle, owner)
+            .ok()?
+            .into_iter()
+            .find_map(|(slot, param, _, mode)| (mode != 0 && param == name).then_some(slot))?;
+        self.diagnostic_target_path(WriteTarget::Backing {
             instance: scope,
             slot,
         })
@@ -1818,6 +1909,24 @@ impl MountedBundle {
         self.environment = Some(environment);
     }
 
+    fn sync_surface_environment(&mut self, tree: &UiTree, store: &DataStore, surface: NodeId) {
+        if let Some(environment) = store.surface_environment(tree.id(), surface) {
+            self.environment = Some(environment);
+        }
+    }
+
+    fn site_seat(&self, index: usize) -> fret_core::SeatId {
+        self.nodes[index]
+            .input_role
+            .as_ref()
+            .and_then(|role| {
+                self.input_roles
+                    .iter()
+                    .find_map(|(name, seat)| (name == role).then_some(*seat))
+            })
+            .unwrap_or(self.presentation_seat)
+    }
+
     #[cfg(feature = "source")]
     pub(crate) fn update_input_seats(
         &mut self,
@@ -1849,6 +1958,10 @@ impl MountedBundle {
             .map(|seat| (seat, tree.input_seat_generation(seat)))
             .collect();
         self.focus_observations.clear();
+        if let Some(mut invalidation) = self.invalidation.take() {
+            invalidation.input_seats_changed(self, tree);
+            self.invalidation = Some(invalidation);
+        }
     }
 
     /// Prepares the frame (`UiTree::begin_frame`), samples externally recorded Mod quotas, and
@@ -1859,6 +1972,7 @@ impl MountedBundle {
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
         let surface = self.sandbox_presentation_surface(tree);
+        self.sync_surface_environment(tree, store, surface);
         let prepared = self.prepare_structure(
             tree,
             store,
@@ -1891,6 +2005,7 @@ impl MountedBundle {
     ) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
         let surface = self.sandbox_presentation_surface(tree);
+        self.sync_surface_environment(tree, store, surface);
         let mut dormant = None;
         for _ in 0..96 {
             let prepared = self.prepare_structure(
@@ -1937,10 +2052,13 @@ impl MountedBundle {
         tree: &UiTree,
         surface: NodeId,
     ) {
+        if self.sandbox.is_none() {
+            return;
+        }
         if self.row_exits.is_empty()
             && self.exit_removals.is_empty()
-            && self.retired_portals.is_empty()
             && self.frozen_bindings.is_empty()
+            && !self.has_portal_exit(tree)
         {
             self.sandbox_retained_gpu = GpuAdmissionBudget::default();
         }
@@ -1982,11 +2100,28 @@ impl MountedBundle {
         store: &mut DataStore,
     ) -> Result<(), BundleError> {
         self.reap_exit_removals(tree, store);
+        self.refresh_virtual_geometry(tree, store)?;
         self.refresh_dirty(tree, store)?;
-        self.refresh_portals(tree, store)?;
-        self.observe_focus_requests(tree, store);
+        self.refresh_dirty_effects(tree, store)?;
+        self.refresh_event_environment();
         self.publish_motion_faults(store);
         Ok(())
+    }
+
+    fn refresh_dirty_effects(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) -> Result<(), BundleError> {
+        if let Some(mut dirty) = self.invalidation.take() {
+            let result = dirty.project_effects(self, tree, store);
+            self.invalidation = Some(dirty);
+            result
+        } else {
+            self.refresh_portals(tree, store)?;
+            self.observe_focus_requests(tree, store);
+            Ok(())
+        }
     }
 
     #[cfg(feature = "source")]
@@ -1998,6 +2133,10 @@ impl MountedBundle {
                 .exit_removals
                 .iter()
                 .any(|&node| !tree.is_exiting_snapshot(node))
+    }
+
+    pub(crate) fn has_pending_selector_changes(&self, tree: &UiTree) -> bool {
+        tree.has_pending_selector_changes(|node| self.node_index(*node).is_some())
     }
 
     #[cfg(feature = "source")]
@@ -2032,6 +2171,7 @@ impl MountedBundle {
     ) -> Result<bool, BundleError> {
         self.check_owner(tree, store)?;
         if !self.has_resumed_exit_bindings(tree)
+            && !self.has_pending_selector_changes(tree)
             && !self
                 .binding_owner()
                 .and_then(|owner| store.mount_changes(owner))

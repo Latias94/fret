@@ -6,13 +6,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     Composition, RevisionRange, TextEditState, TextLayoutCache,
     edit::{
-        LINE_BREAKS, grapheme_ceil, grapheme_floor, is_grapheme_boundary, replacement,
-        replacement_caret, single_line_text,
+        LINE_BREAKS, grapheme_ceil, grapheme_floor, is_grapheme_boundary, replacement_caret,
+        single_line_text,
     },
-    history::{EditKind, EditSelection},
+    history::{Edit, EditKind, EditSelection},
 };
 use crate::{
-    NodeId, OccupantId, UiTree,
+    NodeId, UiTree,
     behaviors::Interaction,
     input::{ChangeReason, ChangeSource, CommitPolicy, SeatId},
     tree::{accessors, records},
@@ -43,14 +43,17 @@ pub(super) struct ImeRange {
 /// The editor occupant, focus generation, IME epoch, and document range of an in-flight commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImeCommitStamp {
-    occupant: OccupantId,
-    focus_revision: u64,
+    input: super::TextInputStamp,
     range: ImeRange,
 }
 
 impl ImeCommitStamp {
     pub(crate) fn editor(self) -> NodeId {
-        self.occupant.node
+        self.input.occupant.node
+    }
+
+    pub(crate) fn seat(self) -> SeatId {
+        self.input.seat.seat
     }
 }
 
@@ -171,7 +174,8 @@ keyboard_hint! {
 
 impl TextEditState {
     pub(super) fn advance_ime_epoch(&mut self, state: ImeCommitState) {
-        self.ime_epoch = self.ime_epoch.checked_add(1).expect("IME epoch exhausted");
+        assert!(self.ime_epoch < u64::MAX, "IME epoch exhausted");
+        self.ime_epoch += 1;
         self.ime_commit = state;
     }
 
@@ -242,8 +246,8 @@ impl TextEditState {
                 selection: self.selection_state(),
             }
         });
-        let draft = replacement(self.draft(), span, text);
-        let content = draft.as_deref().unwrap_or(self.draft());
+        let changed = self.document.draft.replace(span, text);
+        let content = self.draft();
         let selection = selected.map_or_else(
             || replacement_caret(content, marked.start, text),
             |range| {
@@ -256,7 +260,7 @@ impl TextEditState {
                 selection
             },
         );
-        self.apply_document(draft, selection);
+        self.apply_document(changed, selection);
         composition.owned = self.stamp_ime_range(marked);
         self.document.composition = Some(composition);
         self.ime_commit = ImeCommitState::Idle;
@@ -269,8 +273,8 @@ impl TextEditState {
         let Some(mark) = self.document.composition.take() else {
             return false;
         };
-        let draft = replacement(self.draft(), range, &mark.replaced);
-        self.apply_document(draft, mark.selection);
+        let changed = self.document.draft.replace(range, &mark.replaced);
+        self.apply_document(changed, mark.selection);
         self.document.history.stop_coalescing();
         true
     }
@@ -278,21 +282,24 @@ impl TextEditState {
     pub(super) fn commit_mark(&mut self, text: Option<&str>) -> Option<bool> {
         let range = self.marked_range()?;
         let mark = self.document.composition.take()?;
-        let text = text.unwrap_or(&self.document.draft[range.clone()]);
-        let draft = replacement(&self.document.draft, range.clone(), text);
-        let after = replacement_caret(
-            draft.as_deref().unwrap_or(&self.document.draft),
-            range.start,
-            text,
-        );
-        let changed = self.document.history.record(
-            range.start,
-            &mark.replaced,
-            text,
-            [mark.selection, after],
-            EditKind::Isolated,
-        );
-        self.apply_document(draft, after);
+        let start = range.start;
+        let len = text.map_or(range.len(), str::len);
+        let content_changed = text.is_some_and(|text| self.document.draft.replace(range, text));
+        let text = &self.document.draft[start..start + len];
+        let after = replacement_caret(&self.document.draft, start, text);
+        let changed = if mark.replaced.as_str() != text {
+            self.document.share_source = false;
+            self.document.history.record(
+                Edit::new(start, mark.replaced, text),
+                [mark.selection, after],
+                EditKind::Isolated,
+                &self.document.draft,
+            )
+        } else {
+            self.document.history.stop_coalescing();
+            false
+        };
+        self.apply_document(content_changed, after);
         Some(changed)
     }
 }
@@ -303,13 +310,17 @@ impl UiTree {
         &mut self,
         root: NodeId,
         id: NodeId,
-        text: &str,
+        candidate: &smol_str::SmolStr,
         selected: Option<Utf16Range>,
     ) -> bool {
+        let text = candidate.as_str();
         if text.is_empty() {
             return self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
         }
-        if !self.can_interact_in(root, id, Interaction::Edit) {
+        let seat = self.event_seat();
+        if !self.owns_text_session(root, seat, id)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
             return false;
         }
         let Some(edit) = self.text_edit_mut(id).filter(|edit| {
@@ -317,7 +328,8 @@ impl UiTree {
         }) else {
             return false;
         };
-        let sanitized = single_line_text(edit, text);
+        let normalized = single_line_text(edit, text);
+        let sanitized = normalized.as_deref().unwrap_or(text);
         let selected = if let Some(range) = selected {
             let Some(range) = byte_range(text, range) else {
                 return false;
@@ -353,13 +365,13 @@ impl UiTree {
         } else {
             edit.selection()
         };
-        let text = edit.limit_replacement(&span, &sanitized);
+        let text = edit.limit_replacement(&span, sanitized);
         if text.is_empty() {
             self.clear_preedit(root, id, PreeditEnd::AwaitCommit);
             return true;
         }
         edit.update_mark(span, text, selected);
-        self.sync_text_draft(id);
+        self.sync_text_draft_from(id, Some(candidate));
         true
     }
 
@@ -368,9 +380,10 @@ impl UiTree {
         let secret = self.secret_text(id);
         if let Some(edit) = self.text_edit_mut(id) {
             edit.reset_reveal();
-            edit.document.history.stop_coalescing();
             if secret {
                 edit.document.history.clear();
+            } else {
+                edit.document.history.stop_coalescing();
             }
         }
     }
@@ -380,7 +393,10 @@ impl UiTree {
     }
 
     fn clear_preedit(&mut self, root: NodeId, id: NodeId, end: PreeditEnd) -> bool {
-        if !self.can_interact_in(root, id, Interaction::Edit) {
+        let seat = self.event_seat();
+        if !self.owns_text_session(root, seat, id)
+            || !self.can_interact_for_seat(root, seat, id, Interaction::Edit)
+        {
             return false;
         }
         let Some(edit) = self.text_edit_mut(id).filter(|edit| edit.is_editing()) else {
@@ -390,7 +406,7 @@ impl UiTree {
             if matches!(end, PreeditEnd::AwaitCommit) || edit.pending_ime_range().is_none() {
                 return false;
             }
-            edit.apply_document(None, edit.selection_state());
+            edit.apply_document(false, edit.selection_state());
         }
         match end {
             PreeditEnd::AwaitCommit => {
@@ -423,12 +439,24 @@ impl UiTree {
 
     /// Captures the current marked or pending range when queuing an IME composition commit.
     pub fn capture_ime_commit(&self, id: NodeId) -> Option<ImeCommitStamp> {
+        let owner = self.active_text_edit(id)?.owner()?;
+        self.capture_ime_commit_for_seat(owner.surface.node, self.event_seat(), id)
+    }
+
+    pub(crate) fn capture_ime_commit_for_seat(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+        id: NodeId,
+    ) -> Option<ImeCommitStamp> {
+        if !self.owns_text_session(root, seat, id) {
+            return None;
+        }
         let edit = self.active_text_edit(id)?;
         let range = edit.composition_commit_range()?;
         edit.validate_ime_range(range)?;
         Some(ImeCommitStamp {
-            occupant: self.occupant_id(id)?,
-            focus_revision: self.focus_revision_for_seat(SeatId::PRIMARY),
+            input: self.text_input_stamp(root, seat, id)?,
             range,
         })
     }
@@ -442,26 +470,29 @@ impl UiTree {
         text: &str,
         source: ChangeSource,
     ) -> bool {
-        let id = stamp.occupant.node;
-        if self.capture_ime_commit(id) != Some(stamp) {
+        let id = stamp.editor();
+        let seat = stamp.seat();
+        if self.capture_ime_commit_for_seat(root, seat, id) != Some(stamp) {
             return false;
         }
-        let settled = if text.is_empty() {
-            self.clear_preedit(root, id, PreeditEnd::Settled)
-        } else {
-            self.replace_draft(
-                root,
-                id,
-                stamp.range.range.start..stamp.range.range.end,
-                text,
-                source,
-                (EditKind::Isolated, ChangeReason::ImeCommit),
-            )
-        };
-        if settled {
-            self.finish_dispatched_composition(id);
-        }
-        settled
+        self.with_input_origin(root, seat, |tree| {
+            let settled = if text.is_empty() {
+                tree.clear_preedit(root, id, PreeditEnd::Settled)
+            } else {
+                tree.replace_draft(
+                    root,
+                    id,
+                    stamp.range.range.start..stamp.range.range.end,
+                    text,
+                    source,
+                    (EditKind::Isolated, ChangeReason::ImeCommit),
+                )
+            };
+            if settled {
+                tree.finish_dispatched_composition(id);
+            }
+            settled
+        })
     }
 
     /// Inserts ordinary text at the editor's current selection.
@@ -494,29 +525,35 @@ impl UiTree {
             true
         };
         /// Admits commit-only payloads from a newly enabled native input method.
-        pub fn resume_text_ime(&mut self, root: NodeId, id: NodeId) -> () = {
-            if self.focused() == Some(id) && self.window_has_focus(root)
-                && self.can_interact_in(root, id, Interaction::Edit)
+        pub fn resume_text_ime(&mut self, root: NodeId, id: NodeId) -> () = self.resume_text_ime_for_seat(root, self.event_seat(), id);
+        pub(crate) fn resume_text_ime_for_seat(&mut self, root: NodeId, seat: SeatId, id: NodeId) -> () = {
+            if self.focused_text_editor(root, seat) == Some(id) && self.window_has_focus(root)
+                && self.can_interact_for_seat(root, seat, id, Interaction::Edit)
                 && let Some(edit) = self.text_edit_mut(id)
                 && matches!(edit.ime_commit, ImeCommitState::Superseded | ImeCommitState::Retired)
             {
                 edit.resume_ime();
-                self.finish_dispatched_composition(id);
+                self.clear_dispatched_composition_for_seat(seat, id);
             }
         };
         /// Returns the focused editor's candidate area using the current layout.
         pub fn ime_query(&self, root: NodeId, text: &mut TextLayoutCache) -> Option<ImeQuery> = {
             if !self.window_has_focus(root) { return None; }
-            let node = self.focused()?;
-            if !self.can_interact_in(root, node, Interaction::Edit) { return None; }
+            let seat = self.event_seat();
+            let node = self.focused_text_editor(root, seat)?;
+            if !self.can_interact_for_seat(root, seat, node, Interaction::Edit) { return None; }
             let edit = self.active_text_edit(node)?;
             let view = text.editor_view(self, root, node)?;
             let marked = edit.marked_range();
             let caret = edit.caret();
-            let world = self.node_to_surface(node)?;
+            let world = self.content_to_surface(node)?;
             let candidate = edit.range_bounds(&view.geometry, marked.clone().unwrap_or(caret..caret))
                 .translated(view.origin);
-            let content_clip = self.text_snap(node).map_or(view.content, |snap| snap.rect(view.content));
+            let content_clip = if self.text_projection(node).is_some_and(|sample| sample.glide.is_some()) {
+                view.content
+            } else {
+                self.text_snap(node).map_or(view.content, |snap| snap.rect(view.content))
+            };
             let area = clip_cursor_area(world.bounds(candidate)?, world.bounds(content_clip)?);
             let mut cursor_area = self.clip_in_surface(node).map_or_else(
                 || Rect::new(area.x, area.y, 0.0, 0.0),
@@ -530,8 +567,9 @@ impl UiTree {
         /// Reveals the focused editor after a viewport change. For a multiline editor, reveal
         /// the caret so a keyboard occlusion can leave part of the editor outside the viewport.
         pub fn reveal_focused_text_input(&mut self, root: NodeId, text: &mut TextLayoutCache) -> bool = {
-            let Some(node) = self.focused() else { return false; };
-            if !self.window_has_focus(root) || !self.can_interact_in(root, node, Interaction::Edit) {
+            let seat = self.event_seat();
+            let Some(node) = self.focused_text_editor(root, seat) else { return false; };
+            if !self.window_has_focus(root) || !self.can_interact_for_seat(root, seat, node, Interaction::Edit) {
                 return false;
             }
             let Some(edit) = self.active_text_edit(node) else { return false; };
@@ -604,7 +642,7 @@ impl UiTree {
             let bytes = edit.utf16_byte_range(range)?;
             let view = text.editor_view(self, self.interaction_root(id), id)?;
             let area = edit.range_bounds(&view.geometry, bytes).translated(view.origin);
-            self.node_to_surface(id)?.bounds(area)
+            self.content_to_surface(id)?.bounds(area)
         };
     }
 
@@ -717,6 +755,85 @@ mod tests {
             Default::default(),
         )
         .consumed
+    }
+
+    #[test]
+    fn inline_authoritative_updates_and_changing_preedit_do_not_allocate() {
+        use smol_str::SmolStr;
+
+        let (mut tree, id) = editor("");
+        let mut edit = TextEditState::default();
+        let authoritative = SmolStr::new_static("abcdefghijklmnopqrstuvwx");
+        let allocations = allocation_counter::measure(|| {
+            edit.sync_external_authoritative(authoritative);
+            assert_eq!(edit.draft().len(), 24);
+            edit.update_mark(0..24, "🦀🦀🦀🦀🦀🦀", None);
+            assert_eq!(edit.draft(), "🦀🦀🦀🦀🦀🦀");
+            assert!(edit.clear_mark());
+            for candidate in ["甲", "乙", "丙", "丁"] {
+                assert!(preedit(&mut tree, id, candidate, None));
+                assert_eq!(tree.text_edit(id).unwrap().draft(), candidate);
+            }
+            assert!(tree.discard_text_preedit(id, id));
+        });
+        assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn dispatch_reuses_the_incoming_text_for_full_draft_preedits_at_24_bytes() {
+        use smol_str::SmolStr;
+
+        let (mut tree, id) = editor("");
+        let authoritative = SmolStr::new("abcdefghijklmnopqrstuvwx");
+        let candidates = [
+            SmolStr::new("春夏秋冬春夏秋冬"),
+            SmolStr::new("🦀🦀🦀🦀🦀🦀"),
+        ];
+        let allocation = allocation_counter::measure(|| {
+            tree.set_text_authoritative(id, authoritative.clone())
+                .unwrap();
+            assert_eq!(tree.text_edit(id).unwrap().draft(), authoritative.as_str());
+            tree.set_text_authoritative(id, "").unwrap();
+            for candidate in &candidates {
+                assert_eq!(candidate.len(), 24);
+                let result = tree.dispatch(
+                    id,
+                    InputEvent::ImePreedit {
+                        text: candidate.clone(),
+                        selection_utf16: None,
+                    },
+                    Default::default(),
+                );
+                assert!(result.consumed);
+                assert_eq!(tree.text_edit(id).unwrap().draft(), candidate.as_str());
+                assert_eq!(tree.text_content(id).unwrap().as_str(), candidate.as_str());
+            }
+            assert!(tree.discard_text_preedit(id, id));
+        });
+        assert_eq!((allocation.count_total, allocation.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn window_blur_cancels_preedit_but_preserves_nested_undo_groups() {
+        let (mut tree, id) = editor("base");
+        assert!(tree.begin_undo_group(id));
+        assert!(tree.insert_text(id, id, "a", ChangeSource::Keyboard));
+        assert!(tree.begin_undo_group(id));
+        assert!(preedit(&mut tree, id, "編", None));
+        let _ = tree.dispatch(id, InputEvent::WindowFocus(false), Default::default());
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "basea");
+        assert!(tree.marked_range_utf16(id).is_none());
+        let _ = tree.dispatch(id, InputEvent::WindowFocus(true), Default::default());
+        assert!(tree.insert_text(id, id, "b", ChangeSource::Keyboard));
+        assert!(tree.end_undo_group(id));
+        assert!(tree.end_undo_group(id));
+        assert!(!tree.end_undo_group(id));
+        let undo = KeyStroke::logical(
+            KeyCode::Character("z".into()),
+            tree.shortcut_platform().primary_modifiers(),
+        );
+        assert!(tree.edit_history_key(id, id, &undo));
+        assert_eq!(tree.text_edit(id).unwrap().draft(), "base");
     }
 
     #[test]

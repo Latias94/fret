@@ -11,6 +11,7 @@ pub mod tooltip;
 pub mod wake;
 
 pub use crate::layout::{AnchorPlacement, AnchorPlacementSpec};
+pub use crate::tree::{PanelExit, PanelPresence};
 pub use edit_session::{
     ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
     TransactionTargetStatus, WriterAuthority,
@@ -21,10 +22,10 @@ pub use focus::{
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
-    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec, Layer,
-    LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy, PortalClip,
-    PortalHost, PortalModal, PresentationDestination, PresentationSeat, PresentationSource,
-    PresentationUpdate,
+    ChildExitPolicy, DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, FloatingSpec,
+    Layer, LayerKind, LayerStack, MountTimer, OpenPresentation, OpeningId, OutsidePressPolicy,
+    PortalClip, PortalHost, PortalModal, PortalSpec, PresentationDestination, PresentationSeat,
+    PresentationSource, PresentationUpdate,
 };
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
@@ -32,10 +33,11 @@ pub use motion::{
     SpringState, TransitionSpec,
 };
 pub use placement::{
-    FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput, PlacedLayer, Placement,
-    PlacementAdjustments, PlacementAlign, PlacementConfigError, PlacementConstraints,
-    PlacementOutcome, PlacementPipeline, PlacementSide, PlacementSize, PlacementStatus,
-    PlacementStep, PlacementTarget, PlacementVisibility, compute_placement,
+    BehindPolicy, FallbackStrategy, FitPlan, FitStatus, FloatingEngine, GeometryInput,
+    OffscreenPolicy, PlacedLayer, Placement, PlacementAdjustments, PlacementAlign,
+    PlacementConfigError, PlacementConstraints, PlacementOutcome, PlacementPipeline, PlacementSide,
+    PlacementSize, PlacementStatus, PlacementStep, PlacementTarget, PlacementVisibility,
+    compute_placement,
 };
 pub(crate) use placement::{LayerGeometry, PlacementMeasure, PlacementMeasurement};
 pub use scope::{

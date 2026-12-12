@@ -9,9 +9,11 @@ use fret_game::touch::VirtualStick;
 use fret_render::BorderStyle;
 use fret_test::assert_retained_topology;
 
+use crate::package_fixtures::part;
+
 use super::{
     AccessKitFrame, DOWN, FretTester, InputEvent, P2, PointerId, PointerPhase, UP, center,
-    labelled_role, mount, node, present, set, silent, store, take_trigger,
+    labelled_role, mount, present, set, silent, store, take_trigger,
 };
 
 const DEVICE: InputDeviceId = InputDeviceId(17);
@@ -71,17 +73,31 @@ fn publish_stick(ui: &mut FretTester, stick: &VirtualStick) {
 fn touch_controls_keep_one_stick_owner_and_clear_held_feedback_on_device_retirement() {
     let mut ui = mount(
         r#"@fret(1)
-import "@fret-ui/hud/touch_controls.fret"
+
+import { TouchControls } from "@fret_ui/hud_recipes/touch_controls.fret"
+
 extern stick_x: Number
+
 extern held: Bool
+
 extern sprinting: Bool
+
 extern locked: Bool
+
 action used(RowKey)
-template Scene {
-    TouchControls(stick_x: stick_x, stick_held: held, sprinting: sprinting, actions: [
-        { id: "jump", label: "Jump", disabled: locked },
-        { id: "cast", label: "Cast", disabled: true },
-    ]) { on activate(id) => emit used(id) }
+
+export component Scene() {
+    TouchControls(
+        stick_x: stick_x,
+        stick_held: held,
+        sprinting: sprinting,
+        actions: [
+        { id: 1u64, label: "Jump", disabled: locked },
+        { id: 2u64, label: "Cast", disabled: true },
+    ],
+    ) {
+        on activate(id) => emit used(id)
+    }
 }
 "#,
         store([
@@ -94,8 +110,8 @@ template Scene {
         Default::default(),
     );
     ui.tree.set_pointer_device_seat(DEVICE, P2);
-    let stick_node = node(&ui, "hud-touch-stick");
-    let thumb = node(&ui, "hud-touch-thumb");
+    let stick_node = part(&ui, "stick");
+    let thumb = part(&ui, "thumb");
     let jump = labelled_role(&ui, "Jump", SemanticsRole::Button);
     let cast = labelled_role(&ui, "Cast", SemanticsRole::Button);
     let [start, jump_point, cast_point, neutral] =
@@ -161,7 +177,7 @@ template Scene {
     assert!(ui.tree.pseudo_state(jump).contains(PseudoState::ACTIVE));
     silent(&mut ui);
     touch(&mut ui, UP.at(ACTION, jump_point), None);
-    take_trigger(&mut ui, "used", P2, Some("jump".into()));
+    take_trigger(&mut ui, "used", P2, Some(1_u64.into()));
     touch(&mut ui, DOWN.at(OTHER, cast_point), None);
     touch(&mut ui, UP.at(OTHER, cast_point), None);
     silent(&mut ui);

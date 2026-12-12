@@ -18,25 +18,30 @@ impl PixelSnap {
     /// Builds a snap rule for a finite, axis-aligned transform and positive surface scale.
     #[inline]
     pub fn new(scale: f32, transform: Affine2d) -> Option<Self> {
+        Self::with_origin(scale, transform, [0.0; 2])
+    }
+
+    /// Builds a snap rule whose surface origin is offset in physical pixels.
+    pub fn with_origin(scale: f32, transform: Affine2d, origin: [f32; 2]) -> Option<Self> {
         let [a, b, c, d, x, y] = transform.to_cols_array();
-        let (axes, offset) = if b == 0.0 && c == 0.0 {
-            ([a, d], [x, y])
+        let (axes, offset, origin) = if b == 0.0 && c == 0.0 {
+            ([a, d], [x, y], origin)
         } else if a == 0.0 && d == 0.0 {
-            ([b, c], [y, x])
+            ([b, c], [y, x], [origin[1], origin[0]])
         } else {
             return None;
         };
         if !scale.is_finite()
             || scale <= 0.0
             || axes.into_iter().any(|v| v == 0.0 || !v.is_finite())
-            || offset.into_iter().any(|v| !v.is_finite())
+            || offset.into_iter().chain(origin).any(|v| !v.is_finite())
         {
             return None;
         }
         let scale = f64::from(scale);
         Some(Self {
             scale: axes.map(|v| f64::from(v) * scale),
-            offset: offset.map(|v| f64::from(v) * scale),
+            offset: std::array::from_fn(|i| f64::from(offset[i]) * scale + f64::from(origin[i])),
         })
     }
 
@@ -51,17 +56,87 @@ impl PixelSnap {
             }
             let scale = self.scale[axis];
             let offset = self.offset[axis];
-            let snap = |edge: f32| (f64::from(edge) * scale + offset + 0.5).floor();
             // Keep the shared far edge in layout precision before projecting to pixels.
-            let (start, end) = (snap(origin), snap(end));
-            (
-                ((start - offset) / scale) as f32,
-                ((end - start).abs().max(1.0) / scale.abs()) as f32,
-            )
+            let [start, length] =
+                snapped_span([origin, end].map(|edge| self.project(edge, axis)), scale);
+            (((start - offset) / scale) as f32, (length / scale) as f32)
         };
         let (x, width) = axis(bounds.x, bounds.width, 0);
         let (y, height) = axis(bounds.y, bounds.height, 1);
         Rect::new(x, y, width, height)
+    }
+
+    /// Projects a moving box with a continuous correction for each physical edge.
+    /// The correction interpolates by remaining travel and agrees with [`Self::rect`]
+    /// at both endpoints. Past an endpoint, a spring keeps that endpoint's correction.
+    #[must_use]
+    pub fn glide_rect(self, bounds: Rect, start: (Self, Rect), rest: (Self, Rect)) -> Rect {
+        self.glide_rect_from(bounds, start, rest, None)
+    }
+
+    /// Projects moving edges, using a previously displayed local box for an interrupted start.
+    #[must_use]
+    pub fn glide_rect_from(
+        self,
+        bounds: Rect,
+        start: (Self, Rect),
+        rest: (Self, Rect),
+        displayed_start: Option<Rect>,
+    ) -> Rect {
+        let axes = |r: Rect| [[r.x, r.x + r.width], [r.y, r.y + r.height]];
+        let project = |(snap, rect): (Self, Rect)| {
+            std::array::from_fn::<_, 2, _>(|axis| {
+                axes(rect)[axis].map(|edge| snap.project(edge, axis))
+            })
+        };
+        let from = project(start);
+        let to = project(rest);
+        let now = project((self, bounds));
+        let progress = |axis: usize, edge: usize| {
+            let span = to[axis][edge] - from[axis][edge];
+            (span != 0.0).then(|| ((now[axis][edge] - from[axis][edge]) / span).clamp(0.0, 1.0))
+        };
+        let fallback = (0..2)
+            .flat_map(|axis| (0..2).map(move |edge| (axis, edge)))
+            .max_by(|&(a, i), &(b, j)| {
+                (to[a][i] - from[a][i])
+                    .abs()
+                    .total_cmp(&(to[b][j] - from[b][j]).abs())
+            })
+            .and_then(|(axis, edge)| progress(axis, edge))
+            .unwrap_or(1.0);
+        let displayed = displayed_start.map(|rect| project((start.0, rect)));
+        let [[left, right], [top, bottom]] = std::array::from_fn(|axis| {
+            let from_snap = displayed.map_or_else(
+                || snap_edges(from[axis], start.0.scale[axis]),
+                |edges| edges[axis],
+            );
+            let to_snap = snap_edges(to[axis], rest.0.scale[axis]);
+            std::array::from_fn(|edge| {
+                let t = progress(axis, edge).unwrap_or(fallback);
+                let correction = (to_snap[edge] - to[axis][edge]) * t
+                    + (from_snap[edge] - from[axis][edge]) * (1.0 - t);
+                (now[axis][edge] + correction - self.offset[axis]) / self.scale[axis]
+            })
+        });
+        if ![left, right, top, bottom].into_iter().all(f64::is_finite) {
+            return bounds;
+        }
+        let (x, width) = if bounds.width > 0.0 {
+            (left as f32, (right - left).max(0.0) as f32)
+        } else {
+            (bounds.x, bounds.width)
+        };
+        let (y, height) = if bounds.height > 0.0 {
+            (top as f32, (bottom - top).max(0.0) as f32)
+        } else {
+            (bounds.y, bounds.height)
+        };
+        Rect::new(x, y, width, height)
+    }
+
+    fn project(self, edge: f32, axis: usize) -> f64 {
+        f64::from(edge) * self.scale[axis] + self.offset[axis]
     }
 
     /// Snaps painted widths along each axis and returns them in local coordinates.
@@ -95,6 +170,57 @@ impl PixelSnap {
         });
         (spread, offset)
     }
+}
+
+fn snap_edges(edges: [f64; 2], scale: f64) -> [f64; 2] {
+    let [start, span] = snapped_span(edges, scale);
+    [start, start + span]
+}
+
+fn snapped_span(edges: [f64; 2], scale: f64) -> [f64; 2] {
+    let [start, end] = edges.map(|edge| (edge + 0.5).floor());
+    [start, (end - start).abs().max(1.0).copysign(scale)]
+}
+
+#[cfg(test)]
+#[test]
+fn moving_edges_keep_their_endpoint_grid_and_glide_between_pixels() {
+    let bounds = Rect::new(0.0, 2.2, 10.3, 6.6);
+    for density in [1.0, 1.25, 2.0] {
+        for direction in [1.0, -1.0] {
+            let transform = |x| Affine2d::from_cols([direction, 0.0], [0.0, 1.0], [x, 0.0]);
+            let snap = |x| PixelSnap::new(density, transform(x)).unwrap();
+            let (start, rest) = (snap(0.2), snap(4.55));
+            let (from, to) = ((start, bounds), (rest, bounds));
+            assert_eq!(start.glide_rect(bounds, from, to), start.rect(bounds));
+            assert_eq!(rest.glide_rect(bounds, from, to), rest.rect(bounds));
+            let mut previous = None;
+            for x in (0..=32).map(|i| 4.35 + i as f32 * 0.00625) {
+                let moving = snap(x).glide_rect(bounds, from, to);
+                let edge = transform(x).point([moving.x, moving.y])[0];
+                if let Some(previous) = previous {
+                    assert!(edge > previous && edge - previous < 0.01);
+                }
+                previous = Some(edge);
+            }
+            assert!(PixelSnap::new(density, transform(4.55)).is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn glide_interpolates_the_snap_of_a_stationary_thin_edge() {
+    let snap = PixelSnap::new(1.0, Affine2d::IDENTITY).unwrap();
+    let start = Rect::new(10.25, 0.0, 0.125, 4.0);
+    let end = Rect::new(9.25, 0.0, 1.125, 4.0);
+    let at = |bounds| snap.glide_rect(bounds, (snap, start), (snap, end));
+    assert_eq!(at(start), Rect::new(10.0, 0.0, 1.0, 4.0));
+    assert_eq!(
+        at(Rect::new(9.75, 0.0, 0.625, 4.0)),
+        Rect::new(9.5, 0.0, 1.0, 4.0)
+    );
+    assert_eq!(at(end), Rect::new(9.0, 0.0, 1.0, 4.0));
 }
 
 fn snap_stroke(width: f32, scale: f64) -> f32 {
@@ -204,6 +330,16 @@ impl ClipBox {
             corners,
             border,
             axes,
+        }
+    }
+
+    /// Replaces the outer bounds and resolves the painted border widths at this density.
+    #[must_use]
+    pub fn with_snapped_bounds(self, bounds: Rect, snap: PixelSnap) -> Self {
+        Self {
+            bounds,
+            border: snap.border(self.border),
+            ..self
         }
     }
 

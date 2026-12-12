@@ -160,10 +160,11 @@ fn accesskit_text_run_on_translation() {
     use fret_test::FretTester;
 
     let source = r#"@fret(1)
-template Scene {
-    col { padding-top: 62px
-        box { key: "spacer"; height: 96px; width: 110px }
-        button { key: "button"; width: 110px; height: 30px }
+
+export component Scene() {
+    col(pad_top: 62px) {
+        frame(key: "spacer", h: 96px, w: 110px)
+        button(key: "button", w: 110px, h: 30px)
     }
 }
 "#;

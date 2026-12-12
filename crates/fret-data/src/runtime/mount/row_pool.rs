@@ -245,7 +245,7 @@ impl PreparedRowMount {
             if active {
                 mount.update_choreography(tree, store, None)?;
             }
-            mount.activate_events(tree, store, events, None, false);
+            mount.activate_events(tree, store, events, None, false, None);
             mount.bind_structure_reads(store);
             mount.bind_invalidation(tree, store);
             if active {
@@ -292,6 +292,7 @@ impl MountedBundle {
                 .invalidation
                 .as_ref()
                 .is_none_or(|dirty| dirty.has_pending_values(store))
+            || tree.has_pending_selector_changes(|node| self.node_index(*node).is_some())
             || !self.portal_sites.is_empty()
             || !self.mods.is_empty()
             || !self.choreography.is_empty()
@@ -299,16 +300,7 @@ impl MountedBundle {
                 tree.kind(node.node).is_none()
                     || !node.visual_sources.is_empty()
                     || node.motion.is_some()
-                    || node.props.iter().any(|prop| {
-                        self.bundle.string(prop.binding.name) == Some("@focus:request")
-                            || prop.guards.iter().any(|guard| {
-                                self.bundle.dag(guard.dag).is_some_and(|dag| {
-                                    dag.sources().any(|source| {
-                                        source.opcode == fret_loader::OP_LOAD_PSEUDO_STATE
-                                    })
-                                })
-                            })
-                    })
+                    || node.features.has(super::dirty::Features::FOCUS_REQUEST)
             })
     }
 
@@ -340,6 +332,7 @@ impl MountedBundle {
             let node = &mut self.nodes[index];
             let staged = node.node;
             node.node = tree.spawn(node.defaults.kind.clone(), node.defaults.style.clone());
+            node.host_slot_style = None;
             tree.append_child(parent, node.node).map_err(tree_error)?;
             if let Some(key) = staging.key(staged) {
                 tree.node_mut(node.node)
@@ -368,6 +361,9 @@ impl MountedBundle {
             node.material = false;
             node.text_reveal_mask = 0;
             node.media_mask = 0;
+            node.authored_pseudo_mask = fret_core::PseudoState::empty();
+            node.authored_display = None;
+            node.projected_text_hash = None;
             node.motion = None;
             ids.insert(staged, node.node);
         }
@@ -379,8 +375,9 @@ impl MountedBundle {
         self.drag.clear();
         self.properties.clear();
         self.computed_styles.clear();
+        self.node_cursors.clear();
         self.control_properties.clear();
-        self.portal_seats.clear();
+        self.portal_bindings.clear();
         self.clear_control_nodes();
         self.reindex_nodes();
         self.refresh(tree, store)?;
@@ -520,7 +517,6 @@ impl MountedBundle {
             },
         )
     }
-
     pub(crate) fn row_reload_compatible(&self, prepared: &PreparedReload) -> bool {
         let candidate = prepared.candidate();
         !candidate.has_structure
@@ -546,8 +542,7 @@ impl MountedBundle {
             let _ = tree.close_layer(self.nodes[index].node);
         }
         self.focus_observations.clear();
-        self.portal_seats.clear();
-        self.retired_portals.clear();
+        self.portal_bindings.clear();
         self.forget_choreography(store);
     }
 
@@ -570,8 +565,7 @@ impl MountedBundle {
             self.publish_reconciliation(*prepared, tree, store)?;
         } else {
             self.refresh_dirty(tree, store)?;
-            self.refresh_portals(tree, store)?;
-            self.observe_focus_requests(tree, store);
+            self.refresh_dirty_effects(tree, store)?;
             self.publish_motion_faults(store);
         }
         self.record_row_projection(tree, store);

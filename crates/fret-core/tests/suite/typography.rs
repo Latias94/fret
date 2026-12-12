@@ -398,6 +398,78 @@ fn overlapping_rich_spans_keep_fill_and_decoration_properties_independent() {
 }
 
 #[test]
+fn painting_a_rich_span_reuses_the_shape_but_changing_its_size_reshapes() {
+    use fret_core::text::TextSpan;
+    use fret_render::{Color, GlyphRunSource};
+
+    let mut cache = font_cache(AHEM);
+    let mut tree = UiTree::new();
+    let mut rich = RichText {
+        text: "AB".into(),
+        spans: vec![TextSpan {
+            range: 0..1,
+            underline: true,
+            link_id: Some("article".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let node = tree.spawn(
+        NodeKind::RichText(Arc::new(rich.clone())),
+        NodeStyle::default(),
+    );
+    let mut draw = DrawList::new();
+    let mut paint = PaintCache::new();
+    let render = |tree: &mut UiTree,
+                  cache: &mut TextLayoutCache,
+                  paint: &mut PaintCache,
+                  draw: &mut DrawList| {
+        solve(tree, cache);
+        extract_draw_list(tree, node, cache, paint, 1.0, draw);
+    };
+    render(&mut tree, &mut cache, &mut paint, &mut draw);
+    let original = draw.glyphs().to_vec();
+    assert_eq!(original.len(), 2);
+    let bounds = tree.bounds(node);
+    cache.track_reshapes(8);
+
+    let link = Color::from_srgb8(0, 120, 255, 255);
+    let highlight = Color::from_srgb8(255, 210, 0, 255);
+    let underline = Color::from_srgb8(200, 0, 100, 255);
+    rich.spans[0].color = Some(link);
+    rich.spans[0].background_color = Some(highlight);
+    rich.spans[0].decoration_color = Some(underline);
+    tree.node_mut(node)
+        .unwrap()
+        .set_kind(NodeKind::RichText(Arc::new(rich.clone())))
+        .unwrap();
+    render(&mut tree, &mut cache, &mut paint, &mut draw);
+    assert_eq!(cache.drain_reshapes().0.count(), 0);
+    assert_eq!(draw.glyphs(), original);
+    assert_eq!(tree.bounds(node), bounds);
+    let commands = draw.commands();
+    let bg = commands.iter().position(|cmd| matches!(cmd, DrawCmd::SdfQuad { bounds, fill, .. } if *fill == highlight && bounds.width == 16.0)).unwrap();
+    let fg = commands.iter().position(|cmd| matches!(cmd, DrawCmd::GlyphRun { source: GlyphRunSource::Text { start: 0, count: 1 }, color, .. } if *color == link)).unwrap();
+    let mark = commands.iter().position(|cmd| matches!(cmd, DrawCmd::SdfQuad { bounds, fill, .. } if *fill == underline && bounds.width == 16.0)).unwrap();
+    assert!(bg < fg && fg < mark);
+
+    rich.spans[0].size = Some(28.0);
+    tree.node_mut(node)
+        .unwrap()
+        .set_kind(NodeKind::RichText(Arc::new(rich)))
+        .unwrap();
+    render(&mut tree, &mut cache, &mut paint, &mut draw);
+    assert_eq!(
+        cache.drain_reshapes().0.collect::<Vec<_>>(),
+        [(tree.id(), node)]
+    );
+    assert_eq!(draw.glyphs().len(), 2);
+    assert_eq!(draw.glyphs()[0].key.size_px_q4, 28 * 16);
+    assert_eq!(draw.glyphs()[1].key, original[1].key);
+    assert_eq!(draw.glyphs()[1].x - draw.glyphs()[0].x, 28.0);
+}
+
+#[test]
 fn variant_numeric_and_line_height_multipliers_use_native_property_dispatch() {
     use fret_core::text::LineHeight;
     let mut tree = UiTree::new();

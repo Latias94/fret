@@ -5,7 +5,7 @@ use super::{
     edit::{grapheme_ceil, grapheme_floor},
     geometry::Caret,
 };
-use crate::{DirtyFlags, NodeId, PointerId, SeatId, UiTree, value::update};
+use crate::{DirtyFlags, InputDeviceId, NodeId, PointerId, SeatId, UiTree, value::update};
 
 const SELECTION_FRAME: f32 = 1.0 / 60.0;
 
@@ -21,7 +21,7 @@ pub(super) struct SelectionGesture {
     anchor: RevisionRange,
     span: [Caret; 2],
     unit: SelectionUnit,
-    pointer: PointerId,
+    pointer: (InputDeviceId, PointerId),
     pending_press: Option<[f32; 2]>,
     outside_point: Option<[f32; 2]>,
 }
@@ -89,12 +89,13 @@ impl UiTree {
     pub(crate) fn start_text_selection(
         &mut self,
         root: NodeId,
-        pointer: PointerId,
+        pointer: (InputDeviceId, PointerId),
         id: NodeId,
         point: [f32; 2],
         (count, extend, focused_now): (u8, bool, bool),
     ) {
-        let Some(edit) = self.pointer_selection_edit(root, id) else {
+        let seat = self.pointer_device_seat(pointer.0);
+        let Some(edit) = self.pointer_selection_edit(root, seat, id) else {
             return;
         };
         let unit = if extend {
@@ -113,7 +114,7 @@ impl UiTree {
         if extend
             && (edit.is_editing()
                 || edit.selection_gesture().is_some()
-                || (!focused_now && self.focused() == Some(id)))
+                || (!focused_now && self.focused_for_seat(seat) == Some(id)))
         {
             span[0] = previous[0];
         }
@@ -141,11 +142,12 @@ impl UiTree {
     pub(crate) fn extend_text_selection(
         &mut self,
         root: NodeId,
-        pointer: PointerId,
+        pointer: (InputDeviceId, PointerId),
         id: NodeId,
         point: [f32; 2],
     ) {
-        let Some(edit) = self.pointer_selection_edit(root, id) else {
+        let seat = self.pointer_device_seat(pointer.0);
+        let Some(edit) = self.pointer_selection_edit(root, seat, id) else {
             return;
         };
         let Some(mut gesture) = edit
@@ -157,7 +159,7 @@ impl UiTree {
         if let Some(start) = gesture.pending_press.take() {
             let dx = point[0] - start[0];
             let dy = point[1] - start[1];
-            if dx * dx + dy * dy < self.gesture_slop(pointer).powi(2) {
+            if dx * dx + dy * dy < self.gesture_slop(pointer.1).powi(2) {
                 return;
             }
         }
@@ -172,24 +174,28 @@ impl UiTree {
     }
 
     pub(crate) fn text_selection_scroll_active(&self, root: NodeId) -> bool {
-        self.selection_scroll(root).is_some_and(|(id, _, edge)| {
-            self.text_edits[id]
-                .geometry(|geometry, scroll| {
-                    geometry.scroll_by(scroll, edge.scroll(SELECTION_FRAME)) != scroll
+        self.focused_seats().any(|(seat, _)| {
+            self.selection_scroll(root, seat)
+                .is_some_and(|(id, _, edge)| {
+                    self.text_edits[id]
+                        .geometry(|geometry, scroll| {
+                            geometry.scroll_by(scroll, edge.scroll(SELECTION_FRAME)) != scroll
+                        })
+                        .unwrap_or(false)
                 })
-                .unwrap_or(false)
         })
     }
 
     pub(crate) fn selection_drag_target(
         &self,
-        pointer: PointerId,
+        root: NodeId,
+        pointer: (InputDeviceId, PointerId),
         captured: NodeId,
     ) -> Option<NodeId> {
-        let target = self.focused()?;
-        let root = self.focus_surface(SeatId::PRIMARY)?;
+        let seat = self.pointer_device_seat(pointer.0);
+        let target = self.focused_for_seat(seat)?;
         let gesture = self
-            .pointer_selection_edit(root, target)?
+            .pointer_selection_edit(root, seat, target)?
             .selection_gesture()?;
         (gesture.pointer == pointer
             && gesture.pending_press.is_none()
@@ -200,7 +206,7 @@ impl UiTree {
     pub(crate) fn refresh_text_selection_point(
         &mut self,
         id: NodeId,
-        pointer: PointerId,
+        pointer: (InputDeviceId, PointerId),
         point: [f32; 2],
     ) {
         if let Some(gesture) = self
@@ -219,28 +225,42 @@ impl UiTree {
         if dt <= 0.0 {
             return false;
         }
-        let Some((id, gesture, edge)) = self
-            .focus_surface(SeatId::PRIMARY)
-            .and_then(|root| self.selection_scroll(root))
-        else {
-            return false;
-        };
-        self.scroll_text_selection(id, gesture, edge, dt)
+        let mut changed = false;
+        let mut after = None;
+        while let Some((seat, _)) = self.next_focused_seat(after) {
+            after = Some(seat);
+            if let Some((id, gesture, edge)) = self
+                .focus_surface(seat)
+                .and_then(|root| self.selection_scroll(root, seat))
+            {
+                changed |= self.scroll_text_selection(id, gesture, edge, dt);
+            }
+        }
+        changed
     }
 
-    fn selection_scroll(&self, root: NodeId) -> Option<(NodeId, SelectionGesture, SelectionEdge)> {
-        let id = self.focused()?;
-        let gesture = self.current_text_edit(id)?.selection_gesture()?;
+    fn selection_scroll(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+    ) -> Option<(NodeId, SelectionGesture, SelectionEdge)> {
+        let id = self.focused_for_seat(seat)?;
+        let gesture = self
+            .pointer_selection_edit(root, seat, id)?
+            .selection_gesture()?;
         let point = gesture.outside_point?;
-        let capture = self.pointer_capture(gesture.pointer)?;
-        if self.pointer_press_count(gesture.pointer).is_none()
+        let (device, pointer) = gesture.pointer;
+        let capture = self.pointer_capture_for_device(device, pointer)?;
+        if self.pointer_device_seat(device) != seat
+            || self
+                .pointer_press_count_for_device(device, pointer)
+                .is_none()
             || !self.is_within(capture.target, id)
-            || self.focus_surface(SeatId::PRIMARY) != Some(root)
+            || self.focus_surface(seat) != Some(root)
             || !self.window_has_focus(root)
         {
             return None;
         }
-        self.pointer_selection_edit(root, id)?;
         Some((id, gesture, self.selection_edge(id, point)?))
     }
 
@@ -312,8 +332,13 @@ impl UiTree {
         }
     }
 
-    fn pointer_selection_edit(&self, root: NodeId, id: NodeId) -> Option<&TextEditState> {
-        if !self.is_text_selection_visible(root, id) {
+    fn pointer_selection_edit(
+        &self,
+        root: NodeId,
+        seat: SeatId,
+        id: NodeId,
+    ) -> Option<&TextEditState> {
+        if self.visible_text_seat(root, id) != Some(seat) {
             return None;
         }
         self.selection_edit(id).filter(|edit| !edit.composing())
@@ -362,7 +387,7 @@ impl UiTree {
             return make_caret();
         }
         edit.geometry(|g, scroll| {
-            let [x, y] = self.installed_text_point(id, point, g, scroll)?;
+            let [x, y] = self.installed_text_point(id, point, edit, g, scroll)?;
             let selection = match unit {
                 SelectionUnit::Word => Selection::word_from_point(&g.layout, x, y),
                 SelectionUnit::Line => Selection::hard_line_from_point(&g.layout, x, y),
@@ -424,6 +449,7 @@ mod tests {
         };
         let pointer = PointerId::Mouse;
         let anchor = position(&tree, &mut cache, 1);
+        let pointer = (InputDeviceId::DEFAULT, pointer);
         tree.start_text_selection(id, pointer, id, anchor, (1, false, false));
         for offset in [3, 4] {
             let target = position(&tree, &mut cache, offset);

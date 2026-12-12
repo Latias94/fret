@@ -262,9 +262,9 @@ impl BaseRuntime {
             }
             let opening = MenuOpening {
                 surface,
-                seat,
+                seat: tree.capture_presentation_seat(seat),
                 target,
-                point: Some(placement_point),
+                anchor_source: Some(crate::AnchorSource::Point(placement_point)),
                 context: tree
                     .capture_command_context(surface, seat, Some(target))
                     .map(Arc::new),
@@ -306,12 +306,12 @@ impl BaseRuntime {
         if tree.layer_surface(content) != Some(opening.surface)
             || !(tree.can_interact_for_seat(
                 opening.surface,
-                opening.seat,
+                opening.seat.seat(),
                 opening.target,
                 Interaction::Activate,
             ) || tree.can_interact_for_seat(
                 opening.surface,
-                opening.seat,
+                opening.seat.seat(),
                 opening.target,
                 Interaction::Restore,
             ))
@@ -324,17 +324,22 @@ impl BaseRuntime {
         if menu.closing {
             return false;
         }
-        let _ = tree.retire_layer(content);
-        menu.open.retire();
         menu.typeahead.clear();
         if opening.context.is_none() {
             opening.context = tree
-                .capture_command_context(opening.surface, opening.seat, Some(opening.target))
+                .capture_command_context(opening.surface, opening.seat.seat(), Some(opening.target))
                 .map(Arc::new);
         }
+        let surface = opening.surface;
+        let seat = opening.seat.seat();
+        let focus = opening.focus;
         menu.opening = Some(opening);
         self.project(tree, id);
-        self.open_menu_content(tree, id).is_some()
+        let presented = self.open_menu_content(tree, id).is_some();
+        if presented {
+            focus.apply(tree, surface, seat, &self.menu_items(id));
+        }
+        presented
     }
 
     pub(super) fn route_context_hold(&mut self, input: &mut RoutedInput<'_>) {
@@ -439,7 +444,7 @@ impl BaseRuntime {
     }
 }
 
-fn context_hold_lease(input: &RoutedInput<'_>) -> Option<PointerLease> {
+fn context_hold_lease(input: &mut RoutedInput<'_>) -> Option<PointerLease> {
     let (device, pointer) = input.pointer_contact()?;
     let capture = input.tree.pointer_capture_for_device(device, pointer)?;
     let mut lease = PointerLease::new_pointer_with_button(
@@ -448,9 +453,7 @@ fn context_hold_lease(input: &RoutedInput<'_>) -> Option<PointerLease> {
         capture.target,
         PointerButton::Primary,
     )?;
-    lease.capture_token = input
-        .tree
-        .controller_capture_token_for_device(device, pointer);
+    lease.capture_token = Some(input.tree.lease_pointer_press(device, capture)?);
     lease.has_capture(input.tree).then_some(lease)
 }
 
@@ -485,14 +488,10 @@ impl ContextHold {
     }
 
     pub(super) fn consume_capture(self, tree: &mut UiTree) -> bool {
-        let mut lease = self.lease;
-        // Keep Core's tap and scroll candidates until the hold takes the press.
-        if !lease.has_capture(tree)
-            || lease.capture_token.is_none() && !lease.claim_pointer(tree, true)
-        {
+        if !self.lease.has_capture(tree) {
             return false;
         }
-        lease.release(tree);
+        self.lease.release(tree);
         true
     }
 }

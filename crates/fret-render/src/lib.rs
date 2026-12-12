@@ -36,7 +36,7 @@ pub use damage::{DamageHistory, DamageRegion};
 pub use draw_list::{
     BgImagePaint, ClipPolygonId, ColorMatrixId, DrawCmd, DrawList, DrawListCacheKey, FontScope,
     GlyphModulation, GlyphRunSource, MaterialPayload, QuadDecorationId, QuadPaint, QuadPaintId,
-    TexturePaint, TexturePaintId, TransformId, next_font_namespace,
+    SnapMode, TexturePaint, TexturePaintId, TransformId, next_font_namespace,
 };
 pub use font::{FontResolver, FontSource, font_resolver};
 pub use homography::Homography2d;
@@ -58,8 +58,9 @@ pub use sprite::{
 };
 pub use surface::{SurfaceMapping, UiSurface};
 pub use types::{
-    Affine2d, AlphaMode, BorderWidths, Color, ColorTransfer, Corners, GlyphKey, MaterialId,
-    NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, UvRect,
+    Affine2d, AlphaMode, BorderColors, BorderWidths, Color, ColorTransfer, Corners, GlyphKey,
+    MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, TextureSampling,
+    UvRect,
 };
 
 pub use visual::{

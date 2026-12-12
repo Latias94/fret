@@ -5,7 +5,7 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 
 import { Icon, Icons } from "@fret_ui/icons"
 
-import { AppControl, FocusSkin } from "./button.fret"
+import { FocusSkin } from "./button.fret"
 
 import { Field, FieldSkin } from "./field.fret"
 
@@ -39,16 +39,17 @@ export(package) skin OptionSkin {
     radius: $AppTokens.radius.xs
     color: $AppTokens.text.primary
     when .hover && !.disabled && !.selected { bg: $AppTokens.surface.hover }
+    when .selected { bg: $AppTokens.accent.selection_subtle }
     when .active && !.disabled {
-        bg: $AppTokens.accent.subtle;
-        border: { width: 1px, color: $AppTokens.border.strong }
+        bg: $AppTokens.accent.subtle
+        border_color: $AppTokens.border.strong
+        box_shadow: { inset: true, spread: 2px, color: $AppTokens.border.strong }
     }
-    when .selected { bg: $AppTokens.accent.selection_subtle; color: $AppTokens.accent.selection }
     when .pressed && !.disabled {
         bg: $AppTokens.surface.pressed;
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .disabled { color: $AppTokens.text.disabled }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
 }
 
 export(package) component ChoiceRow<K>(
@@ -65,25 +66,26 @@ export(package) component ChoiceRow<K>(
         item_key: key_value,
         disabled: disabled,
         a11y_label: label,
+        hit: .opaque,
     ) as export part option: Skin<Paint, Typography> {
         text(label, w: 1fr, truncate: true, selectable: false)
             as export part option_label: Skin<Paint, Typography>
         icon(
             $Icons.check,
+            key: "choice_checkmark",
             size: 16px,
             color: $AppTokens.accent.selection,
             opacity: 0.0,
             a11y: .decorative,
-        ) @visual_from(&option, .selected) {
+        ) @visual_from(&option, .selected, .disabled) {
             when .selected { opacity: 1.0 }
+            when .disabled { color: $AppTokens.text.disabled }
         }
     }
 }
 
 component SelectControl<K>(
     label: String,
-    label_ref: String?,
-    description_ref: String?,
     invalid: Bool,
     inout value: K? = null,
     options: List<ChoiceItem>,
@@ -92,39 +94,49 @@ component SelectControl<K>(
     adapter: VirtualAdapter<ChoiceItem>?,
     placeholder: String,
     disabled: Bool,
-    inout open: Bool? = null,
+    inout open: Bool?,
     close_on_select: Bool,
     max_popup_height: Int,
     empty_label: String,
 ) wraps headless::Select {
-    col &host(
+    col(
+        key: "select",
         w: 100%,
         value <=>? value,
         open <=>? open,
         close_on_select: close_on_select,
         disabled: disabled,
         a11y_label: label,
-    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) {
         row &trigger(
+            key: "select_trigger",
             w: 100%,
             align_y: .center,
             skin: FieldSkin,
             disabled: disabled || (!virtualized && len(options) + len(items) == 0),
             a11y_label: label,
-            labelled_by: label_ref,
-            described_by: description_ref,
+            described_by: &caption,
             placeholder: placeholder,
             aria_invalid: invalid,
         ) as export part trigger: Skin<Paint, Typography> {
-            text(placeholder, w: 1fr, truncate: true, selectable: false)
-                as export part value_label: Skin<Paint, Typography>
+            text &caption(
+                placeholder,
+                key: "select_value",
+                w: 1fr,
+                truncate: true,
+                selectable: false,
+            ) as export part value_label: Skin<Paint, Typography>
             Icon(glyph: $Icons.chevron_down, color: $AppTokens.text.secondary, a11y: .decorative)
         }
-        col(w: 272dp, skin: [OverlaySurfaceSkin, PopupMotionSkin], pad: $AppTokens.space.xs)
-            as export part content: Skin<Paint, Typography>
-            @portal(to: &host)
-            @anchor_to(&trigger, placement: .bottom_start, collision: .flip_shift) {
+        col(
+            key: "select_options",
+            w: 272dp,
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            pad_y: $AppTokens.space.xs,
+            pad_x: 0dp,
+        ) as export part content: Skin<Paint, Typography> {
             scroll_view(
+                key: "scroll_area_viewport",
                 w: 100%,
                 h: clamp(0dp, .fit, 480dp),
                 axis: .y,
@@ -137,12 +149,7 @@ component SelectControl<K>(
                 }
                 if virtualized {
                     if let window = adapter {
-                        for item in @virtual(
-                            window,
-                            extent: $AppDensityTokens.control.row_height,
-                            capacity: 64,
-                            overscan: 4,
-                        ) {
+                        for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                             ChoiceRow(
                                 key_value: item.id,
                                 label: item.label,
@@ -184,7 +191,7 @@ export component Select<K>(
     error: String = "",
     disabled: Bool = false,
     required: Bool = false,
-    inout open: Bool? = null,
+    inout open: Bool?,
     close_on_select: Bool = true,
     max_popup_height: Int = 220,
     empty_label: String = "No options",
@@ -198,11 +205,9 @@ export component Select<K>(
         required: required,
         ...root,
     ) as export part root = root: Skin<Paint> {
-        fill(label_ref, description_ref, invalid) {
+        fill(invalid) {
             SelectControl::<K>(
                 label: label,
-                label_ref: label_ref,
-                description_ref: description_ref,
                 invalid: invalid,
                 value <=>? value,
                 options: options,

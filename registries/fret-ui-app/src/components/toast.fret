@@ -13,20 +13,30 @@ import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
 
 import { Spinner } from "./progress.fret"
 
+keyframes toast_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+
 component ToastCard(
     tone: StatusTone,
     dismiss_label: String,
     action_label: String,
+    row_index: Int,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     row(
-        w: 320dp,
+        w: 100%,
+        h: clamp(48dp, .fit, .unbounded),
+        grid_row: row_index,
         skin: OverlaySurfaceSkin,
         align_y: .center,
         bg: status_tint(tone),
         border_color: status_border(tone),
+        opacity: 0.01,
         ...root,
-    ) as export part item: Skin<Paint, Typography> {
+    )
+        as export part item: Skin<Paint, Typography>
+        @transition(prop: .opacity, duration: 120ms, curve: .ease_out)
+        @animation(frames: toast_exit, duration: 100ms, track: "toast.exit", phase: .exit) {
+        when .open { opacity: 1.0 }
         StatusIcon(tone: tone) as export part indicator = icon
         text(
             "",
@@ -40,7 +50,7 @@ component ToastCard(
             as export part toast_action: Skin<Paint, Typography> {
             text(action_label, selectable: false)
         }
-        frame(skin: AppControl, a11y_label: dismiss_label)
+        frame(key: "toast_dismiss", skin: AppControl, a11y_label: dismiss_label)
             as export part toast_dismiss: Skin<Paint> {
             Icon(
                 glyph: $Icons.close,
@@ -60,27 +70,35 @@ export component ToastViewport(
     inout expanded: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::ToastViewport {
-    col &host(
-        w: 100%,
-        h: 0px,
+    grid(
+        key: "toast_viewport",
+        w: clamp(0dp, 320dp, 100%),
+        cols: [1fr],
+        rows: [.fit, .fit, .fit, .fit],
+        gap: $AppTokens.space.xs,
         ...root,
+        anchor: .bottom_end,
+        hit: .passthrough,
         expanded <=>? expanded,
         queue_capacity: 8,
         visible_count: 3,
         peek_size: 6,
         swipe_motion: true,
-    ) @portal_host(space: .local, clip: .surface, modal: .surface) {
-        col(w: 320dp, anchor: .bottom_end, gap: $AppTokens.space.xs) @portal(to: &host) {
-            frame(w: .fit, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
-                as export part trigger: Skin<Paint, Typography> {
-                text(expand_label, selectable: false)
-            }
-            for depth in [0, 1, 2] key depth {
-                ToastCard(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
-                    as export part item = item {
-                    export part toast_action = toast_action
-                    export part toast_dismiss = toast_dismiss
-                }
+    ) {
+        frame(w: .fit, grid_row: 1, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
+            as export part trigger: Skin<Paint, Typography> {
+            text(expand_label, selectable: false)
+        }
+        for row_index in [4, 3, 2] key row_index {
+            ToastCard(
+                tone: tone,
+                dismiss_label: dismiss_label,
+                action_label: action_label,
+                row_index: row_index,
+            ) as export part item = item {
+                export part message = message
+                export part toast_action = toast_action
+                export part toast_dismiss = toast_dismiss
             }
         }
     }

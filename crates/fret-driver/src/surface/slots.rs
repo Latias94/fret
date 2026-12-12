@@ -33,6 +33,8 @@ pub struct RenderSlotContext<'a> {
     pub hdr_white_scale: f32,
     /// Attachment formats and sample count for pipeline creation.
     pub target: PassTargetKey,
+    /// This invocation draws into the depthless backdrop capture, not the main pass.
+    pub backdrop_prefix: bool,
     /// The current device, including after device recovery.
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
@@ -68,7 +70,10 @@ impl CompositorFrame {
 }
 
 enum SlotBinding {
-    SamePass(Box<SlotCallback>),
+    SamePass {
+        callback: Box<SlotCallback>,
+        backdrop_replay: bool,
+    },
     CompositorPlane,
 }
 
@@ -102,14 +107,34 @@ impl RenderSlots {
     }
 
     /// Binds a callback to an existing numeric `DrawCmd::RenderSlot` ID.
-    /// Set a compatible pipeline and its draw state inside the callback.
+    /// Set a compatible pipeline and draw state inside the callback. This binding
+    /// is invoked only in the main pass.
     pub fn bind_id(
         &mut self,
         id: u32,
         callback: impl for<'pass> FnMut(RenderSlotContext<'_>, &mut wgpu::RenderPass<'pass>) + 'static,
     ) {
-        self.bindings
-            .insert(id, SlotBinding::SamePass(Box::new(callback)));
+        self.insert_same_pass(id, Box::new(callback), false);
+    }
+
+    /// Opts a slot into backdrop replay. The callback must be safe to invoke again
+    /// with a depthless, single-sample target and the capture's attachment format.
+    pub fn bind_replayable_same_pass(
+        &mut self,
+        id: u32,
+        callback: impl for<'pass> FnMut(RenderSlotContext<'_>, &mut wgpu::RenderPass<'pass>) + 'static,
+    ) {
+        self.insert_same_pass(id, Box::new(callback), true);
+    }
+
+    fn insert_same_pass(&mut self, id: u32, callback: Box<SlotCallback>, backdrop_replay: bool) {
+        self.bindings.insert(
+            id,
+            SlotBinding::SamePass {
+                callback,
+                backdrop_replay,
+            },
+        );
         self.active.set(None);
     }
 
@@ -154,7 +179,7 @@ impl RenderSlots {
     pub fn same_pass_callback<'a>(
         &'a mut self,
         mut placement: impl FnMut(u32) -> Option<(SurfaceId, u32)> + 'a,
-        target: PassTargetKey,
+        _target: PassTargetKey,
         hdr_white_scale: f32,
         (device, queue): (&'a wgpu::Device, &'a wgpu::Queue),
         placements: &'a mut Vec<CompositorLayerPlacement>,
@@ -165,27 +190,36 @@ impl RenderSlots {
                 && let Some(binding) = self.bindings.get_mut(&id)
             {
                 match binding {
-                    SlotBinding::SamePass(callback) => callback(
+                    SlotBinding::SamePass {
+                        callback,
+                        backdrop_replay,
+                    } if !slot.backdrop_prefix || *backdrop_replay => callback(
                         RenderSlotContext {
                             surface,
                             id,
                             bounds: slot.bounds,
                             scissor_px: slot.scissor_px,
                             hdr_white_scale,
-                            target,
+                            target: slot.target,
+                            backdrop_prefix: slot.backdrop_prefix,
                             device,
                             queue,
                         },
                         pass,
                     ),
-                    SlotBinding::CompositorPlane => placements.push(CompositorLayerPlacement {
-                        surface,
-                        id,
-                        bounds: slot.bounds,
-                        visible_bounds_px: slot.scissor_px,
-                    }),
+                    SlotBinding::CompositorPlane if !slot.backdrop_prefix => {
+                        placements.push(CompositorLayerPlacement {
+                            surface,
+                            id,
+                            bounds: slot.bounds,
+                            visible_bounds_px: slot.scissor_px,
+                        });
+                    }
+                    SlotBinding::SamePass { .. } | SlotBinding::CompositorPlane => {}
                 }
-                recorded(surface);
+                if !slot.backdrop_prefix {
+                    recorded(surface);
+                }
             }
         }
     }

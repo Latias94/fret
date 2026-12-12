@@ -320,7 +320,7 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
     kind: ControlKind::CommandPalette,
     sandbox_tag: SandboxTags::BOX,
     parts: &PALETTE_PARTS,
-    ports: &[VISIBILITY],
+    ports: &[VISIBILITY, action_port("select"), action_port("dismiss")],
     schema_parts: &schema_parts(PALETTE_PARTS),
     properties: PALETTE_PROPERTIES,
     focus_owner: Some(INPUT),
@@ -444,6 +444,8 @@ pub struct Collection {
     open_request: Option<CollectionOpenRequest>,
     open_port: Option<ValuePort>,
     open_writer: WriterAuthority,
+    open_writer_generation: u32,
+    delegated_dismissal: Option<crate::overlay::PendingDismiss>,
     palette_dismiss: bool,
     palette_close: bool,
     wheel_remainder: f32,
@@ -520,6 +522,8 @@ impl Collection {
             open_request: None,
             open_port: None,
             open_writer: WriterAuthority::ReadOnly,
+            open_writer_generation: 0,
+            delegated_dismissal: None,
             palette_dismiss: false,
             palette_close: false,
             wheel_remainder: 0.0,
@@ -571,9 +575,11 @@ impl Collection {
         if self.popup() {
             self.authored_open = prop("open").as_bool();
         }
-        self.placement_gap = prop("placement-gap")
-            .as_f64()
-            .map_or(4.0, |gap| gap.max(0.0) as f32);
+        self.placement_gap =
+            crate::controls::drag_number::length_px_or_scalar(&prop("placement-gap"))
+                .map(|gap| gap as f32)
+                .filter(|gap| gap.is_finite())
+                .map_or(4.0, |gap| gap.max(0.0));
         if self.palette() {
             let query = prop("query").as_str().map(SmolStr::new);
             if query != self.bound_query {

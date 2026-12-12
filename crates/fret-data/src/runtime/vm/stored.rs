@@ -127,7 +127,7 @@ impl<'a, T: ResolveText> Encoder<'_, 'a, T> {
             let Some(slot) = self.read.span_style(style)? else {
                 return Ok(UiValue::Null);
             };
-            if slot.ty.taint != TAINT_PUBLIC {
+            if !self.allow_secret && slot.ty.taint != TAINT_PUBLIC {
                 return Err(VmFault::Type);
             }
             Ok(list([

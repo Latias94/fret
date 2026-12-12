@@ -215,6 +215,7 @@ export component CalendarBody(
                                 disabled: day.is_disabled,
                                 selected: day.is_selected,
                                 selectable: false,
+                                hit: .opaque,
                             ) as export part day: Skin<Paint, Typography> {
                                 when !day.in_current_month { color: $AppTokens.text.muted }
                                 when day.is_today {

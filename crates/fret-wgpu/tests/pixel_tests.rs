@@ -30,10 +30,13 @@ mod render_slots;
 mod screen_polish;
 #[path = "support/sprite_sampling.rs"]
 mod sprite_sampling;
+#[path = "support/staging_ring.rs"]
+mod staging_ring;
 #[path = "support/vector_icon.rs"]
 mod vector_icon;
 
 use fret_render::{FontSource, font_resolver};
+use skrifa::MetadataProvider;
 use std::sync::Arc;
 
 use bytemuck::Pod;
@@ -345,12 +348,15 @@ fn cpu_matches_hardware_srgb_on_decorated_cards_and_text() {
     );
     list.push(DrawCmd::PopClip);
     let font = ttf_noto_sans::REGULAR;
-    let face = swash::FontRef::from_index(font, 0).unwrap();
+    let face = skrifa::FontRef::from_index(font, 0).unwrap();
     let chars = face.charmap();
     let glyphs = std::array::from_fn::<_, 4, _>(|i| PositionedGlyph {
         key: GlyphKey {
             font_id: 1,
-            glyph_id: chars.map(['F', 'r', 'e', 't'][i]),
+            glyph_id: chars
+                .map(['F', 'r', 'e', 't'][i])
+                .unwrap_or_default()
+                .to_u32() as u16,
             size_px_q4: 19 * 16,
         },
         x: [23.25, 35.25, 43.5, 55.0][i],
@@ -471,7 +477,8 @@ fn assert_no_upload(stats: FrameStats) {
 }
 
 fn headless_gpu() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
-    let instance = wgpu::Instance::default();
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("headless GPU adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
@@ -656,11 +663,11 @@ fn regular_font(data: &[u8]) -> FontSource<'_> {
 }
 
 fn positioned_glyph(data: &[u8], character: char, size: u16, x: f32, y: f32) -> PositionedGlyph {
-    let face = swash::FontRef::from_index(data, 0).unwrap();
+    let face = skrifa::FontRef::from_index(data, 0).unwrap();
     PositionedGlyph {
         key: GlyphKey {
             font_id: 0,
-            glyph_id: face.charmap().map(character),
+            glyph_id: face.charmap().map(character).unwrap_or_default().to_u32() as u16,
             size_px_q4: size * 16,
         },
         x,
@@ -2038,6 +2045,89 @@ fn shared_atlas_and_independent_state_render_srgb_msaa_and_hdr_in_one_submission
 }
 
 #[test]
+fn glide_uses_both_resident_coverage_glyphs_with_one_cold_raster_available() {
+    use fret_core::behaviors::{Curve, MotionProperty, TransitionSpec};
+    use fret_render::SnapMode;
+    use std::num::NonZeroU32;
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 128.0, 128.0))
+        .unwrap();
+    let text_node = spawn_bounded_child(
+        &mut tree,
+        root,
+        NodeKind::Text("AB".into()),
+        Rect::new(12.0, 12.0, 48.0, 32.0),
+        NodeStyle::default().with(|style| style.text_color = Color::WHITE),
+    );
+    tree.node_mut(text_node)
+        .unwrap()
+        .set_text_style(Some(
+            TextStyle::default().with(|style| style.font_size = Length::Px(14.0)),
+        ))
+        .unwrap();
+    assert!(tree.set_screen_pixel_grid(root, 1.0, [0.0; 2]));
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    let mut paint = PaintCache::new();
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    let baseline = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+        .unwrap();
+    assert_eq!(
+        (baseline.glyph_instances, baseline.atlas_rasterizations),
+        (2, 2)
+    );
+    renderer.set_max_new_glyphs_per_frame(NonZeroU32::MIN);
+    tree.set_transitions(
+        root,
+        &[(
+            MotionProperty::TranslateX,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    assert!(
+        tree.node_mut(root)
+            .unwrap()
+            .apply_property("translate-x", &3.0_f64.into())
+    );
+    assert!(tree.tick_animations(0.5));
+    extract_draw_list(&tree, root, &mut text, &mut paint, 1.0, &mut list);
+    assert!(list.commands().iter().any(|cmd| matches!(*cmd, DrawCmd::PushTransform(id) if list.transform_snap(id) == Some(SnapMode::Preserve))));
+    let stats = renderer
+        .prepare_with_resolver(&mut state, &queue, &list, TARGET, SURFACE, &text)
+        .unwrap();
+    assert_eq!(
+        (
+            stats.glyph_instances,
+            stats.atlas_rasterizations,
+            stats.deferred_glyph_rasters
+        ),
+        (2, 0, 0)
+    );
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (TARGET, None),
+    );
+    assert!((14..23).any(|x| (12..42).any(|y| at(&pixels, x, y)[3] > 128)));
+    assert!((24..35).any(|x| (12..42).any(|y| at(&pixels, x, y)[3] > 128)));
+}
+
+#[test]
 fn shared_atlas_isolates_font_namespaces_and_revisions() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
@@ -3354,12 +3444,12 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         1.0,
     );
     list.push(DrawCmd::PopClip);
-    let ahem = swash::FontRef::from_index(font_test_data::AHEM, 0).unwrap();
+    let ahem = skrifa::FontRef::from_index(font_test_data::AHEM, 0).unwrap();
     list.push_glyph_run(
         &[PositionedGlyph {
             key: GlyphKey {
                 font_id: 0,
-                glyph_id: ahem.charmap().map('A'),
+                glyph_id: ahem.charmap().map('A').unwrap_or_default().to_u32() as u16,
                 size_px_q4: 256,
             },
             x: 8.0,
@@ -3379,12 +3469,12 @@ fn offscreen_primitives_sample_clip_and_blend_with_perspective_depth() {
         }],
         Color::WHITE,
     );
-    let noto = swash::FontRef::from_index(ttf_noto_sans::REGULAR, 0).unwrap();
+    let noto = skrifa::FontRef::from_index(ttf_noto_sans::REGULAR, 0).unwrap();
     list.push_glyph_run(
         &[PositionedGlyph {
             key: GlyphKey {
                 font_id: 2,
-                glyph_id: noto.charmap().map('O'),
+                glyph_id: noto.charmap().map('O').unwrap_or_default().to_u32() as u16,
                 size_px_q4: 384,
             },
             x: 68.0,

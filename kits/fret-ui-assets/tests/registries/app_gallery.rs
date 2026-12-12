@@ -1,20 +1,25 @@
 use std::time::Duration;
 
-use fret_core::{NodeKind, layout::Direction};
-use fret_data::{
-    DataStore, SurfaceEnvironment, UiValue,
-    i18n::{L10nRequest, Localizer, PseudoLocalizer},
-};
+use fret_core::{layout::Direction, semantics::SemanticsRole};
+use fret_data::{DataStore, SurfaceEnvironment, i18n::PseudoLocalizer};
 use fret_render::DrawCmd;
 use fret_test::{Finder, FretTester};
 
-use super::{gallery_data, keyed, mount_registry_fixture, mounted_path, record, set_list, text};
+use super::{
+    gallery_data, gallery_section, mount_registry_blueprint, mount_registry_fixture, mounted_path,
+    package_fixtures,
+};
 
-const SECTIONS: [(&str, &str, &str); 3] = [
-    ("workspace", "Workspace & Settings", "workspace_page"),
-    ("craft", "Craft & Overlays", "craft_page"),
-    ("data", "Data & Collections", "collections_page"),
-];
+const SECTIONS: [u64; 3] = [1, 2, 3];
+
+#[track_caller]
+fn only(ui: &FretTester, finder: Finder<'_>) -> fret_core::NodeId {
+    let [node] = finder
+        .find(&ui.snapshot())
+        .try_into()
+        .unwrap_or_else(|nodes: Vec<_>| panic!("expected one {finder:?}, got {nodes:?}"));
+    node
+}
 
 fn mount_gallery(size: (f32, f32), store: DataStore) -> FretTester {
     let (width, height) = size;
@@ -22,75 +27,79 @@ fn mount_gallery(size: (f32, f32), store: DataStore) -> FretTester {
         "app",
         "Main",
         format!(
-            r#"
-            @fret(1)
+            r#"@fret(1)
 
-            import "@fret-ui/app/themes/light.fret"
-            import "@fret-ui/app/gallery.fret"
-            template Main {{
-                box &viewport {{
-                    width: {width}px
-                    height: {height}px
-                    flex-direction: "column"
-                    Gallery()
-                }}
-            }}
-            "#
+import {{ light }} from "@fret_ui/app/themes/light.fret"
+
+import {{ Gallery }} from "@fret_ui/app/gallery.fret"
+
+export component Main() {{
+    col &viewport(w: {width}px, h: {height}px) {{
+        Gallery()
+    }}
+}}
+"#
         ),
         size,
         store,
     )
 }
 
-struct MessageKeys;
-
-impl Localizer for MessageKeys {
-    fn revision(&self) -> u64 {
-        1
-    }
-    fn locale(&self) -> &str {
-        "en-US"
-    }
-    fn direction(&self) -> Direction {
-        Direction::Ltr
-    }
-    fn format(&self, request: &L10nRequest<'_>, out: &mut String) -> bool {
-        out.push_str(request.key);
-        true
-    }
-}
-
 #[test]
 fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
+    const CATALOG: &str = "@fret_ui/app/locales/en.ftl";
+    // v1 reads translations from the compiled catalog. Expand the gallery's
+    // titles before compilation so the test lays out the localized glyphs.
+    let catalog = package_fixtures::source(CATALOG)
+        .lines()
+        .map(|line| {
+            if let Some((key, title)) = line.split_once(" = ")
+                && key.starts_with("fret-ui-app-gallery-")
+            {
+                return format!(
+                    "{key} = {}",
+                    PseudoLocalizer::transform(title, Direction::Rtl)
+                );
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let blueprint = package_fixtures::fixture_with_files(
+        r#"@fret(1)
+import { Gallery } from "@fret_ui/app/gallery.fret"
+
+export component Main() {
+    col(w: 100vw, h: 100vh) {
+        Gallery()
+    }
+}
+"#,
+        &[(CATALOG, &catalog)],
+    );
     for size in [(1220.0, 860.0), (960.0, 720.0), (720.0, 640.0)] {
         let mut store = gallery_data();
-        store.set_localizer(Some(Box::new(PseudoLocalizer::new(
-            MessageKeys,
-            Direction::Rtl,
-        ))));
-        set_list(
-            &mut store,
-            "gallery.sections",
-            SECTIONS.map(|(id, label, _)| {
-                record([
-                    ("id", text(id)),
-                    (
-                        "label",
-                        text(&PseudoLocalizer::transform(label, Direction::Rtl)),
-                    ),
-                ])
-            }),
-        );
-        let mut ui = mount_gallery(size, store);
-        let tab = mounted_path(&ui, "gallery_tab");
-        for (section, _, page) in SECTIONS {
-            let _ = ui.store.set(tab, text(section));
+        store.set_system_locale(Some("en"), Direction::Rtl);
+        let mut ui = mount_registry_blueprint("app", "Main", blueprint.clone(), size, store);
+        let selected = gallery_section(&ui);
+        for section in SECTIONS {
+            assert!(
+                ui.store
+                    .commit_local_value(selected, section.into())
+                    .is_some()
+            );
             ui.pump(Duration::ZERO).unwrap();
             assert_eq!(ui.tree.root_direction(), Direction::Rtl);
-            let heading_is_translated = ui.tree.children(keyed(&ui, page)).iter()
-                .flat_map(|&child| ui.tree.children(child))
-                .any(|&child| matches!(ui.tree.kind(child), Some(NodeKind::Text(value)) if value.contains('\u{202e}') && value.contains('~')));
-            assert!(heading_is_translated, "{section} at {size:?}");
+            let heading = only(
+                &ui,
+                Finder::Role(SemanticsRole::Heading)
+                    .and(Finder::Key("gallery_section_title"))
+                    .within(Finder::Label("Component gallery")),
+            );
+            assert!(
+                matches!(ui.tree.text_content(heading), Some(fret_core::text::TextContent::Plain(value)) if value.contains('\u{202e}') && value.contains('~')),
+                "section {section} at {size:?}"
+            );
             let snapshot = ui.snapshot();
             let anomalies: Vec<_> = ui
                 .check_layout_anomalies()
@@ -125,16 +134,16 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
     let mut ui = mount_registry_fixture(
         "app",
         "Main",
-        r#"
-        @fret(1)
+        r#"@fret(1)
 
-        import "@fret-ui/app/index.fret"
-        import "@fret-ui/app/themes/dark.fret"
-        state open: Bool = false
-        template Main {
-            Dialog(open <=> open, title: "Export preview")
-        }
-        "#
+import { Dialog, dark } from "@fret_ui/app/index.fret"
+
+state open: Bool = false
+
+export component Main() {
+    Dialog(open <=> open, title: "Export preview")
+}
+"#
         .into(),
         (720.0, 640.0),
         DataStore::new(),
@@ -144,7 +153,7 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.store.set(open, true.into()));
     ui.pump(Duration::ZERO).unwrap();
-    let panel = ui.tree.find_by_key(ui.root(), "dialog_panel").unwrap();
+    let panel = only(&ui, Finder::Role(SemanticsRole::Dialog));
     let opacity = |ui: &FretTester| ui.tree.style(panel).unwrap().opacity;
     let mut samples = vec![opacity(&ui)];
     for (before, after) in [(0, 16), (16, 75), (75, 150), (150, 200)] {
@@ -213,19 +222,17 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
 
     let mut ui = mount_gallery((1220.0, 860.0), gallery_data());
     ui.pump(Duration::ZERO).unwrap();
-    let selected = mounted_path(&ui, "gallery_tab");
-    let segment = Finder::Key("segment").within(Finder::Label("Gallery section"));
+    let selected = gallery_section(&ui);
+    let segment = Finder::Role(SemanticsRole::RadioButton)
+        .within(Finder::Label("Gallery section").and(Finder::Role(SemanticsRole::RadioGroup)));
     let [workspace, craft, data] = segment.find(&ui.snapshot()).try_into().unwrap();
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, workspace));
-    for (node, expected) in [(craft, "craft"), (data, "data")] {
+    for (node, expected) in [(craft, 2u64), (data, 3)] {
         super::key(&mut ui, KeyCode::Arrow(NavDirection::Right));
         ui.pump(Duration::ZERO).unwrap();
         assert_eq!(ui.tree.focused(), Some(node));
-        assert_eq!(
-            ui.store.get(selected).and_then(UiValue::as_str),
-            Some(expected)
-        );
+        assert_eq!(ui.store.get(selected), Some(&expected.into()));
         let mut bridge = super::accessibility::bridge();
         let tree = Tree::new(super::accessibility::project(&mut bridge, &ui), true);
         let focus = tree.state().focus().unwrap();
@@ -240,7 +247,10 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         ui.pump(Duration::ZERO).unwrap();
     }
     assert_eq!(ui.tree.focused(), Some(workspace));
-    let trigger = keyed(&ui, "dialog_trigger");
+    let trigger = only(
+        &ui,
+        Finder::Label("Export project…").and(Finder::Role(SemanticsRole::Button)),
+    );
     assert!(ui.tree.set_focus_in(root, trigger));
     let open = mounted_path(&ui, "export_open");
     assert!(
@@ -254,10 +264,15 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         if *source == trigger && ui.store.action_interner().resolve(*action) == Some("gallery.export"))));
     assert!(ui.store.set(open, true.into()));
     ui.pump(Duration::from_millis(200)).unwrap();
-    let panel = keyed(&ui, "dialog_panel");
-    let cancel = keyed(&ui, "dialog_cancel");
-    let confirm = keyed(&ui, "dialog_confirm");
-    let close = keyed(&ui, "dialog_close");
+    let panel = only(&ui, Finder::Role(SemanticsRole::Dialog));
+    let [cancel, confirm, close] = ["Cancel", "Export", "Close"].map(|label| {
+        only(
+            &ui,
+            Finder::Label(label)
+                .and(Finder::Role(SemanticsRole::Button))
+                .within(Finder::Id(panel)),
+        )
+    });
     assert_eq!(ui.tree.focused(), Some(cancel));
     let mut bridge = super::accessibility::bridge();
     let tree = Tree::new(super::accessibility::project(&mut bridge, &ui), true);
@@ -291,8 +306,30 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
             .surface_layers(root)
             .any(|layer| layer.root == panel)
     );
-    assert!(ui.tree.resolve_dismiss_attempt(attempt, true));
+    assert!(
+        ui.with_mount(|tree, store, base, _| base.dismiss_attempt(tree, store, attempt))
+            .unwrap()
+    );
+    assert!(ui.take_output().actions.iter().any(
+        |action| matches!(action, fret_core::UiAction::Trigger { action, .. }
+        if ui.store.action_interner().resolve(*action) == Some("gallery.export.cancel"))
+    ));
+    assert_eq!(ui.store.get(open), Some(&true.into()));
+    assert!(ui.store.set(open, false.into()));
+    ui.pump(Duration::ZERO).unwrap();
     ui.pump(Duration::from_millis(200)).unwrap();
     assert_eq!(ui.tree.focused(), Some(trigger));
-    assert_eq!(ui.tree.surface_layers(root).count(), 0);
+    assert_eq!(
+        ui.tree.surface_layers(root).count(),
+        0,
+        "remaining layers: {:?}",
+        ui.tree
+            .surface_layers(root)
+            .map(|layer| (
+                layer.root,
+                ui.tree.key(layer.root),
+                ui.tree.pseudo_state(layer.root)
+            ))
+            .collect::<Vec<_>>()
+    );
 }

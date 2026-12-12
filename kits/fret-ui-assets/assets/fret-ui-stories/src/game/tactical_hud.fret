@@ -1,0 +1,114 @@
+// fret-story {"schema": 1, "title": "Tactical HUD", "symbols": ["Scoreboard", "DeathRecap", "ObjectiveBanner", "HudLabel", "HudProgress", "HudFill", "HudSafeFrame", "VitalBar", "ActionPromptChip", "InventoryGrid", "InventorySlotCard", "WorldMarkerPin"], "viewport": [800, 680]}
+@fret(1)
+@story("game.tactical-hud")
+
+import "@fret_ui/game" as game
+
+const teams: List<game::ScoreboardTeam> = [
+    {
+        id: 1u64,
+        label: "Relay crew",
+        faction: .Friendly,
+        affiliation: "Allies",
+        players: [
+            { id: 2u64, rank: 1, callsign: "Beacon", kills: 8, deaths: 2, assists: 4, ping_ms: 28 },
+            { id: 3u64, rank: 2, callsign: "Echo", kills: 5, deaths: 3, assists: 6, ping_ms: 36 },
+        ],
+    },
+    {
+        id: 4u64,
+        label: "North squad",
+        faction: .Enemy,
+        affiliation: "Opponents",
+        players: [
+            { id: 5u64, rank: 1, callsign: "Rover", kills: 6, deaths: 4, assists: 2, ping_ms: 31 },
+        ],
+    },
+]
+
+export component Story() {
+    col(
+        w: 100%,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: 24dp,
+        gap: 16dp,
+        bg: $game::GameTokens.curtain,
+    ) {
+        game::ObjectiveBanner(title: "Secure the relay", urgency: .Urgent, progress: 0.65)
+        flow(wrap: true, w: 100%, gap: 16dp, align_y: .start) {
+            game::Scoreboard(teams: teams, local_player: 2u64, w: clamp(0dp, 100%, 390dp))
+            game::DeathRecap(
+                killer: "Rover",
+                lethal_source: "Pulse carbine",
+                respawn_countdown: "Respawn in 5 s",
+                w: clamp(0dp, 100%, 320dp),
+                damage: [
+                    { id: 6u64, label: "Pulse carbine", share: 0.72 },
+                    { id: 7u64, label: "Fall damage", share: 0.28 },
+                ],
+            )
+        }
+        col(skin: game::HudPanelSkin, w: 240dp) {
+            game::HudLabel(label: "Shield charge")
+            game::HudProgress(
+                label: "Shield charge",
+                progress: 0.6,
+                ink: $game::GameTokens.resource.shield,
+                meter: true,
+            )
+        }
+        game::HudSafeFrame(band: .Action, label: "Combat overlay", h: 260dp) {
+            fill content {
+                col(w: .fill, gap: 12dp) {
+                    flow(wrap: true, gap: 12dp, align_y: .center) {
+                        game::VitalBar(
+                            label: "Shield",
+                            kind: .Shield,
+                            segmented: true,
+                            current: 0.72,
+                            ghost: 0.88,
+                            readout: "72 / 100",
+                            w: 220dp,
+                        )
+                        game::VitalBar(
+                            label: "Health",
+                            kind: .Health,
+                            current: 0.72,
+                            ghost: 0.85,
+                            shield: 0.25,
+                            readout: "240 / 240",
+                            w: 220dp,
+                        )
+                        game::WorldMarkerPin(
+                            label: "Outpost Echo",
+                            distance: "142m",
+                            faction: .Friendly,
+                        )
+                    }
+                    flow(wrap: true, gap: 10dp, align_y: .start) {
+                        game::InventorySlotCard(
+                            label: "Apex-9 Recon Helmet",
+                            rarity: .Legendary,
+                            show_rarity: true,
+                            selected: true,
+                            details: "ARMOR +42 // SHIELD REGEN +15%",
+                        )
+                        game::InventoryGrid(
+                            label: "Reserve equipment",
+                            w: 152dp,
+                            slots: [
+                                { id: 8u64, label: "Frost-Guard Rig", rarity: .Epic },
+                                { id: 9u64, label: "Medkit", quantity: 3, rarity: .Rare },
+                            ],
+                        )
+                    }
+                    flow(wrap: true, gap: 8dp) {
+                        game::ActionPromptChip(glyph: "A", action_label: "Select", tone: .Primary)
+                        game::ActionPromptChip(glyph: "B", action_label: "Back", tone: .Danger)
+                        game::ActionPromptChip(glyph: "X", action_label: "Compare")
+                    }
+                }
+            }
+        }
+    }
+}

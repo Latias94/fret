@@ -1,0 +1,349 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioAction, StudioSelectionSkin } from "./icon_button.fret"
+
+import { ToggleButton } from "./toggle_button.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+export enum LogSeverity { Info, Warning, Error, Success }
+
+export struct LogSeverityCount {
+    raw: Int = 0
+    groups: Int = 0
+}
+
+export struct LogSeverityCounts {
+    info: LogSeverityCount? = null
+    warning: LogSeverityCount? = null
+    error: LogSeverityCount? = null
+    success: LogSeverityCount? = null
+}
+
+export struct LogEntry {
+    id: RowKey = 0u64
+    time: String = ""
+    level: LogSeverity = .Info
+    level_label: String? = null
+    message: String = ""
+    repeats: Int = 1
+    detail: String = ""
+}
+
+fn level_caption(level: LogSeverity) -> String {
+    match level { .Info => "Info", .Warning => "Warn", .Error => "Error", .Success => "Success" }
+}
+
+fn level_ink(level: LogSeverity) -> Color {
+    match level {
+        .Info => $StudioTokens.status.info,
+        .Warning => $StudioTokens.status.warning,
+        .Error => $StudioTokens.status.danger,
+        .Success => $StudioTokens.status.success,
+    }
+}
+
+fn same_log_message(prior: LogEntry, entry: LogEntry) -> Bool {
+    prior.level == entry.level && prior.message == entry.message && prior.detail == entry.detail
+}
+
+skin LogTimeSkin {
+    font_family: $StudioTokens.font.mono
+    font_numeric: .tabular
+    direction: .ltr
+}
+
+export component LogRow(entry: LogEntry = {}, ...root: Props<Layout, Paint, A11y>) {
+    let meta_width = max(58dp, 3.625rem)
+    col(w: 1fr, pad_x: $StudioTokens.space.sm, ...root) as export part entry: Skin<Paint> {
+        flow(w: 1fr, dir: .row, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+            text &time(
+                entry.time,
+                w: clamp(0dp, max(64dp, 6.25rem), 100%),
+                h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
+                skin: LogTimeSkin,
+                color: $StudioTokens.text.secondary,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part time: Skin<Paint, Typography>
+            text(
+                entry.level_label ?? level_caption(entry.level),
+                w: clamp(0dp, meta_width, 100%),
+                h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
+                color: level_ink(entry.level),
+                overflow_wrap: .anywhere,
+                selectable: false,
+            ) as export part severity: Skin<Paint, Typography>
+            col(w: clamp(6rem, 1fr, 100%)) {
+                flow(w: 100%, dir: .row, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+                    text &message(
+                        entry.message,
+                        w: clamp(4rem, 1fr, 100%),
+                        h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
+                        line_height: 1.4x,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    ) as export part message: Skin<Paint, Typography>
+                    if entry.repeats > 1 {
+                        text &repeats(
+                            f"×{entry.repeats}",
+                            w: clamp(0dp, meta_width, 100%),
+                            h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),
+                            skin: LogTimeSkin,
+                            color: $StudioTokens.text.secondary,
+                            text_align: .end,
+                            overflow_wrap: .anywhere,
+                            selectable: true,
+                        ) as export part repeats: Skin<Paint, Typography>
+                    }
+                }
+                if entry.detail != "" {
+                    text(
+                        entry.detail,
+                        w: 100%,
+                        h: clamp(max(16dp, 1rem), .fit, .unbounded),
+                        font_size: $StudioTokens.font.size_sm,
+                        line_height: 1.4545455x,
+                        color: $StudioTokens.text.secondary,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    ) as export part detail: Skin<Paint, Typography>
+                }
+            }
+        }
+    }
+}
+
+component LogFilter(
+    label: String,
+    inout checked: Bool = true,
+    counts: LogSeverityCount? = null,
+    collapse: Bool = false,
+) wraps headless::Checkbox {
+    event change()
+
+    row(
+        skin: StudioSelectionSkin,
+        align_y: .center,
+        a11y_label: f"Show {label}",
+        value <=>? checked,
+    ) as part trigger {
+        on change => emit self::change()
+        text(label, selectable: false)
+        if let count = counts {
+            text(
+                collapse && count.raw != count.groups ? f"{count.groups}/{count.raw}" : f"{count.raw}",
+                skin: LogTimeSkin,
+                color: $StudioTokens.text.secondary,
+                selectable: false,
+            )
+        }
+    }
+}
+
+export component LogConsole(
+    label: String = "Output",
+    count: String? = null,
+    /// Supply rows matching the trimmed, case-insensitive query from `search`.
+    rows: List<LogEntry> = [],
+    clear_label: String = "Clear",
+    can_clear: Bool = true,
+    view_height: Size = 120dp,
+    filters: Bool = true,
+    collapsible: Bool = false,
+    /// Counts of query matches by severity, before applying the severity toggles.
+    severity_counts: LogSeverityCounts = {},
+    new_count: Int = 0,
+    empty: Bool = false,
+    empty_label: String = "No entries",
+    inout search: String = "",
+    inout info: Bool = true,
+    inout warning: Bool = true,
+    inout error: Bool = true,
+    inout success: Bool = true,
+    inout collapse: Bool = false,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event clear()
+    event latest()
+    event search(query: String)
+    event filters_change()
+
+    let header_action_height = max($StudioDensityTokens.density.input, 1.375rem)
+    let no_visible_levels = filters && (!info || severity_counts.info?.raw == 0) && (
+        !warning || severity_counts.warning?.raw == 0
+    ) && (!error || severity_counts.error?.raw == 0) && (
+        !success || severity_counts.success?.raw == 0
+    )
+
+    col(
+        w: 1fr,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        a11y_label: label,
+    ) as export part console: Skin<Paint> {
+        flow(
+            w: 1fr,
+            h: clamp($StudioDensityTokens.density.section, .fit, 112dp),
+            key: "header",
+            wrap: true,
+            align_y: .center,
+            pad_x: $StudioTokens.space.sm,
+            gap: $StudioTokens.space.sm,
+            bg: $StudioTokens.surface.section,
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
+        ) as export part header: Skin<Paint> {
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
+            if let summary = count {
+                text(
+                    summary,
+                    skin: LogTimeSkin,
+                    color: $StudioTokens.text.secondary,
+                    selectable: true,
+                )
+            }
+            if new_count > 0 {
+                StudioAction(label: f"{new_count} new", h: header_action_height) {
+                    on activate => emit self::latest()
+                }
+            }
+            if can_clear {
+                StudioAction(label: clear_label, icon: $Icons.trash, h: header_action_height) {
+                    on activate => emit self::clear()
+                }
+            }
+            slot tools
+        }
+        if filters {
+            flow(
+                w: 1fr,
+                wrap: true,
+                align_y: .center,
+                gap: $StudioTokens.space.sm,
+                pad: $StudioTokens.space.sm,
+                bg: $StudioTokens.surface.section,
+            ) as export part filters: Skin<Paint> {
+                text_input(
+                    key: "search",
+                    w: clamp(96dp, 1fr, 280dp),
+                    skin: StudioInputSkin,
+                    value <=>? search using .change,
+                    a11y_label: "Search log messages",
+                    placeholder: "Search logs…",
+                ) as export part search: Skin<Paint, Typography> {
+                    on change(value) => emit self::search(value)
+                }
+                LogFilter(
+                    label: "Info",
+                    checked <=>? info,
+                    counts: severity_counts.info,
+                    collapse: collapse,
+                ) {
+                    on change => emit self::filters_change()
+                }
+                LogFilter(
+                    label: "Warnings",
+                    checked <=>? warning,
+                    counts: severity_counts.warning,
+                    collapse: collapse,
+                ) {
+                    on change => emit self::filters_change()
+                }
+                LogFilter(
+                    label: "Errors",
+                    checked <=>? error,
+                    counts: severity_counts.error,
+                    collapse: collapse,
+                ) {
+                    on change => emit self::filters_change()
+                }
+                LogFilter(
+                    label: "Success",
+                    checked <=>? success,
+                    counts: severity_counts.success,
+                    collapse: collapse,
+                ) {
+                    on change => emit self::filters_change()
+                }
+                if collapsible {
+                    ToggleButton(
+                        label: "Collapse repeated messages",
+                        icon: $Icons.chevron_down,
+                        checked: collapse,
+                        w: .fit,
+                    ) {
+                        on change(value) => {
+                            emit write_intent(collapse, value)
+                            emit self::filters_change()
+                        }
+                        fill {
+                            text("Collapse", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+        scroll_view(
+            w: 1fr,
+            h: view_height,
+            axis: .y,
+            bg: $StudioTokens.surface.input,
+            a11y_label: label,
+        ) as export part viewport: Skin<Layout, Paint> {
+            col(w: 1fr) {
+                slot rows(
+                    query: search,
+                    info: info,
+                    warning: warning,
+                    error: error,
+                    success: success,
+                    collapse: collapse,
+                ) {
+                    if empty || len(rows) == 0 || no_visible_levels {
+                        slot empty {
+                            text(
+                                empty_label,
+                                pad: $StudioTokens.space.lg,
+                                color: $StudioTokens.text.secondary,
+                                a11y_role: .status,
+                                a11y_live: .polite,
+                                aria_valuetext: empty_label,
+                                selectable: false,
+                            )
+                        }
+                    } else {
+                        for entry, index in rows key entry.id {
+                            let show = match entry.level {
+                                .Info => info,
+                                .Warning => warning,
+                                .Error => error,
+                                .Success => success,
+                            }
+                            if (show || !filters) && (
+                                !collapse || index == 0 || !same_log_message(rows[index - 1], entry)
+                            ) {
+                                LogRow(entry: entry)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

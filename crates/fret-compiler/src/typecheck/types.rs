@@ -62,7 +62,7 @@ pub(crate) fn optional(ty: Ty) -> bool {
     ty & NULLABLE_TYPE_BIT != 0
 }
 
-pub(crate) fn nullable(ty: Ty) -> Ty {
+pub(crate) const fn nullable(ty: Ty) -> Ty {
     ty | NULLABLE_TYPE_BIT
 }
 
@@ -530,6 +530,7 @@ impl Types {
                 );
             }
             ("TextStyle", []) => return self.text_style(),
+            ("VirtualCell", &[ty]) => return self.virtual_cell(ty),
             (_, []) => {
                 if let Some(ty) = subst.get(n).copied().or_else(|| builtin(n)) {
                     return Ok(ty);
@@ -544,6 +545,23 @@ impl Types {
         } else {
             Err(TypeError::Unknown)
         }
+    }
+
+    pub(crate) fn virtual_cell(&mut self, payload: Ty) -> Result<Ty, TypeError> {
+        self.anonymous(
+            NominalTypeKind::Struct,
+            [
+                ("col_index", TY_INT_ID),
+                ("col_key", TY_U64_ID),
+                ("region", TY_STRING_ID),
+                ("row_index", TY_INT_ID),
+                ("row_key", TY_U64_ID),
+                ("value", payload),
+            ]
+            .into_iter()
+            .map(|(name, ty)| (name.to_owned(), ty))
+            .collect(),
+        )
     }
 
     pub(crate) fn text_style(&mut self) -> Result<Ty, TypeError> {

@@ -1,0 +1,142 @@
+@fret(1)
+import {
+    GameTokens,
+    GameViewportTokens,
+    HudButton,
+    HudLabel,
+    HudPanelSkin,
+    HudProgress,
+} from "@fret_ui/game"
+
+export import { HudCueProfile, HudCueTokens, HudFeedback, accessible } from "./cue_profiles.fret"
+
+export struct QuestObjective {
+    id: RowKey
+    label: String
+    completed: Bool = false
+    progress: Number? = null
+}
+
+export struct Quest {
+    id: RowKey
+    label: String
+    collapsed: Bool = false
+    tracked: Bool = false
+    objectives: List<QuestObjective> = []
+}
+
+export component QuestTracker(
+    quests: List<Quest> = [],
+    label: String = "Quests",
+    track_label: String = "Track",
+    tracked_label: String = "Tracked",
+    show_track: Bool = false,
+    completion_announcement: String = "",
+    cue: HudCueProfile? = null,
+    feedback: HudFeedback? = null,
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    event toggle(RowKey)
+    event track(RowKey)
+
+    col &quest_tracker(
+        w: clamp(0dp, 100%, 360dp * $GameViewportTokens.scale),
+        skin: HudPanelSkin,
+        role: .group,
+        a11y_label: label,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        frame(
+            w: 0dp,
+            h: 0dp,
+            hit: .none,
+            role: .status,
+            aria_live: .polite,
+            a11y_label: completion_announcement,
+        )
+        HudLabel(
+            label: label,
+            heading: true,
+            color: $GameTokens.accent,
+            font_size: 0.8125rem,
+            role: .heading,
+        ) as export part heading: Skin<Paint, Typography>
+        for quest in quests key quest.id {
+            col(w: .fill, gap: $GameTokens.space_xs, role: .group, a11y_label: quest.label) {
+                row(w: .fill, wrap: true, align_y: .center, gap: $GameTokens.space_xs) {
+                    HudButton(
+                        label: quest.label,
+                        gap: $GameTokens.space_xs,
+                        aria_expanded: !quest.collapsed,
+                    ) as export part toggle = trigger: Skin<Paint, Typography, Motion> {
+                        on press => emit self::toggle(quest.id)
+                        fill {
+                            text(
+                                quest.collapsed ? "▸" : "▾",
+                                w: 12dp * $GameViewportTokens.scale,
+                                color: $GameTokens.accent,
+                                text_align: .center,
+                                selectable: false,
+                                a11y: .decorative,
+                            )
+                            HudLabel(label: quest.label, a11y: .decorative)
+                        }
+                    }
+                    if show_track {
+                        HudButton(
+                            label: quest.tracked ? tracked_label : track_label,
+                            selected: quest.tracked,
+                            accessible_label: f"{track_label}: {quest.label}",
+                            cue_asset: feedback?.asset,
+                            cue_haptic: feedback?.haptic ?? "light",
+                            color: cue == HudCueProfile::Click && quest.tracked ? $HudCueTokens.click : $GameTokens.ink,
+                        ) as export part track = trigger: Skin<Paint, Typography, Motion> {
+                            on press => emit self::track(quest.id)
+                        }
+                    }
+                }
+                if !quest.collapsed {
+                    col(
+                        w: .fill,
+                        gap: $GameTokens.space_xs,
+                        pad_start: $GameTokens.space_sm,
+                        role: .list,
+                    ) {
+                        for objective in quest.objectives key objective.id {
+                            col(w: .fill, role: .listitem, gap: $GameTokens.space_xs) {
+                                row(
+                                    w: .fill,
+                                    wrap: true,
+                                    align_y: .baseline,
+                                    gap: $GameTokens.space_sm,
+                                ) {
+                                    text(
+                                        objective.label,
+                                        font_size: 0.8125rem,
+                                        overflow_wrap: .anywhere,
+                                        selectable: false,
+                                    )
+                                    if objective.completed {
+                                        HudLabel(
+                                            label: "Complete",
+                                            color: $GameTokens.accent,
+                                            font_weight: 700,
+                                        )
+                                    }
+                                }
+                                if !objective.completed && objective.progress != null {
+                                    HudProgress(
+                                        label: objective.label,
+                                        progress: objective.progress ?? 0.0,
+                                        ink: $GameTokens.accent,
+                                        h: 3dp * $GameViewportTokens.scale,
+                                    ) as export part progress = track: Skin<Paint>
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

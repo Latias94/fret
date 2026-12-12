@@ -1303,3 +1303,62 @@ export component Main() {
     assert_eq!(sem.label.as_deref(), Some("Plain text"));
     assert!(!sem.actions.contains(SemanticsActions::SET_VALUE));
 }
+
+#[test]
+fn visual_from_projects_container_focus_within_and_binds_visual_attrs() {
+    let source = r#"@fret(1)
+export component Main() {
+    col {
+        row &container(w: 200px, h: 32px) {
+            button &first(w: 40px, h: 20px)
+            button &sibling(w: 40px, h: 20px, opacity: 0.0)
+                @visual_from(&container, .focused, .focus_visible) {
+                when .focus_visible { opacity: 1.0 }
+            }
+        }
+        button &outside(w: 40px, h: 20px)
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let root = mounted.root();
+    let [first, sibling, outside] =
+        ["first", "sibling", "outside"].map(|name| mounted.named_node(name).unwrap());
+    assert_eq!(tree.style(sibling).unwrap().opacity, 0.0);
+    assert_eq!(tree.state_attr(sibling, "data-visual-focus-within"), None);
+    assert_eq!(
+        tree.state_attr(sibling, "data-visual-focus-visible-within"),
+        None
+    );
+
+    let _ = tree.dispatch(
+        root,
+        fret_core::input::InputEvent::Confirm {
+            device: fret_core::input::ActiveInputDevice::Gamepad,
+            seat: fret_core::SeatId::PRIMARY,
+        },
+        Default::default(),
+    );
+    assert!(tree.navigate_focus_for_seat(root, fret_core::SeatId::PRIMARY, first));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(sibling).unwrap().opacity, 1.0);
+    assert_eq!(
+        tree.state_attr(sibling, "data-visual-focus-within"),
+        Some("true")
+    );
+    assert_eq!(
+        tree.state_attr(sibling, "data-visual-focus-visible-within"),
+        Some("true")
+    );
+
+    assert!(tree.set_focus_in(root, outside));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.style(sibling).unwrap().opacity, 0.0);
+    assert_eq!(tree.state_attr(sibling, "data-visual-focus-within"), None);
+    assert_eq!(
+        tree.state_attr(sibling, "data-visual-focus-visible-within"),
+        None
+    );
+}

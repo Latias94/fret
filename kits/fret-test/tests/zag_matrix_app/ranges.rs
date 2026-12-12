@@ -1,25 +1,46 @@
 use fret_a11y::accesskit::{Orientation, Role};
-use fret_core::{InputEvent, NodeId, NodeKind, PointerButton, PointerId, input::PointerPhase};
+use fret_core::{
+    InputEvent, NodeId, PointerButton, PointerId, input::PointerPhase, semantics::SemanticsRole,
+    text::TextContent,
+};
 use fret_data::UiValue;
-use fret_test::{FretTester, VisualRange, check_range_ratio_parity};
+use fret_test::{Finder, FretTester, VisualRange, check_range_ratio_parity};
 
-use super::{Projection, SIZE, advance, center, control, frame, mount_at, move_pointer, node, set};
+use super::{
+    Projection, SIZE, advance, center, control, frame, mount_at, move_pointer, one, part, parts,
+    set,
+};
 
 const RANGE_SLIDER: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { RangeSlider } from "@fret-ui/app/components/slider.fret"
-import { ScrollArea } from "@fret-ui/app/components/scroll_area.fret"
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { RangeSlider } from "@fret_ui/app/components/slider.fret"
+
+import { ScrollArea } from "@fret_ui/app/components/scroll_area.fret"
+
 extern values: List<Number>
+
 extern axis: String
+
 extern collision: String
-extern direction: String
-export template Main {
-    col { width: 100%; height: 100%; padding: 16px; direction: direction
-        ScrollArea(label: "Player settings", visibility: "always") {
-            root { width: 280px; height: 230px }
-            col { flex-shrink: 0; height: 520px; padding: 22px
-                RangeSlider(value <=> values, step: 5, orientation: axis,
-                    collision: collision, min_steps_between_values: 1)
+
+extern rtl: Bool
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 16px, direction: rtl ? .rtl : .ltr)
+        @theme(apply: $env.prefers_high_contrast ? high_contrast : AppTokens) {
+        ScrollArea(label: "Player settings", visibility: "always", w: 280px, h: 230px) {
+            col(h: 520px, pad: 22px) {
+                RangeSlider(
+                    value <=> values,
+                    step: 5,
+                    orientation: axis,
+                    collision: collision,
+                    min_steps_between_values: 1,
+                )
                 text("Further settings")
             }
         }
@@ -50,15 +71,17 @@ fn track_drag_across_range_thumbs_keeps_active_paint_on_the_captured_thumb() {
                     ("values", baseline.clone()),
                     ("axis", axis.into()),
                     ("collision", collision.into()),
-                    ("direction", direction.into()),
+                    ("rtl", (direction == "rtl").into()),
                 ],
                 SIZE,
                 |env| env.high_contrast = true,
             );
-            let low = node(&ui, "slider_thumb");
-            let high = node(&ui, "slider_upper_thumb");
-            let track = node(&ui, "slider_track");
-            let viewport = node(&ui, "scroll_area_viewport");
+            let (low, high) = {
+                let mut thumbs = parts(control(&ui, "slider"), "thumb");
+                (thumbs.next().unwrap(), thumbs.next().unwrap())
+            };
+            let track = part(&ui, "slider", "track");
+            let viewport = part(&ui, "scroll_area", "viewport");
             let native = Projection::new(&ui);
             for (thumb, number) in [(low, 20.0), (high, 60.0)] {
                 let native = native.node(thumb);
@@ -122,21 +145,33 @@ fn track_drag_across_range_thumbs_keeps_active_paint_on_the_captured_thumb() {
 }
 
 const METERS: &str = r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Progress, SparkBar, CapacityMeter } from "@fret-ui/app/components/progress.fret"
+
+import { AppTokens } from "@fret_ui/app/themes/light.fret"
+
+import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
+
+import { Progress, SparkBar, CapacityMeter } from "@fret_ui/app/components/progress.fret"
+
 extern reading: Number?
+
 extern ceiling: Number
-export template Main {
-    col { width: 100%; height: 100%; padding: 12px; gap: 10px; direction: "rtl"
-        Progress(value: reading == null ? null : (reading ?? 0) * 100 / ceiling, label: "Download", busy_label: "Calculating")
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 12px, gap: 10px, direction: .rtl)
+        @theme(apply: $env.prefers_high_contrast ? high_contrast : AppTokens) {
+        Progress(
+            value: reading == null ? null : (reading ?? 0) * 100 / ceiling,
+            label: "Download",
+            busy_label: "Calculating",
+        )
         SparkBar(value: reading ?? 0, max: ceiling, bar_width: 120, label: "Throughput")
         CapacityMeter(value: reading ?? 0, max: ceiling, label: "Storage")
     }
 }
 "#;
 
-fn fill_fraction(ui: &FretTester, fill: NodeId) -> f64 {
-    let width = ui.tree.local_bounds(fill).unwrap().width;
+fn fill_fraction(ui: &FretTester, track: NodeId, fill: NodeId) -> f64 {
+    let width = ui.tree.local_bounds(track).unwrap().width;
     assert!(width > 0.0);
     f64::from(ui.tree.visual_bounds(fill).map_or(0.0, |rect| rect.width) / width)
 }
@@ -146,7 +181,7 @@ fn painted_percent(ui: &FretTester, container: NodeId) -> f64 {
         .children(container)
         .iter()
         .find_map(|&child| {
-            let NodeKind::Text(text) = ui.tree.kind(child)? else {
+            let TextContent::Plain(text) = ui.tree.text_content(child)? else {
                 return None;
             };
             text.strip_suffix('%')?.parse().ok()
@@ -170,9 +205,18 @@ fn progress_sparkbar_and_capacity_match_their_rendered_ratios_under_rtl_and_hc()
         );
         advance(&mut ui, 200);
         let native = Projection::new(&ui);
-        let progress = node(&ui, "progress_bar");
-        let spark = node(&ui, "sparkbar");
-        let capacity = node(&ui, "capacity_meter");
+        let progress = one(
+            &ui,
+            Finder::Role(SemanticsRole::ProgressIndicator).and(Finder::Label("Download")),
+        );
+        let spark = one(
+            &ui,
+            Finder::Role(SemanticsRole::Meter).and(Finder::Label("Throughput")),
+        );
+        let capacity = one(
+            &ui,
+            Finder::Role(SemanticsRole::Meter).and(Finder::Label("Storage")),
+        );
         let [progress_header, progress_track] = ui.tree.children(progress) else {
             panic!("progress header and track")
         };
@@ -195,13 +239,13 @@ fn progress_sparkbar_and_capacity_match_their_rendered_ratios_under_rtl_and_hc()
             (
                 progress,
                 Role::ProgressIndicator,
-                fill_fraction(&ui, progress_fill),
+                fill_fraction(&ui, *progress_track, progress_fill),
                 painted_percent(&ui, *progress_header),
             ),
             (
                 spark,
                 Role::Meter,
-                fill_fraction(&ui, spark_fill),
+                fill_fraction(&ui, *spark_track, spark_fill),
                 painted_percent(&ui, spark),
             ),
             (
@@ -230,9 +274,9 @@ fn progress_sparkbar_and_capacity_match_their_rendered_ratios_under_rtl_and_hc()
         }
         if percent == 25.0 {
             let filled = ui.tree.visual_bounds(spark_fill).unwrap();
-            let unscaled = ui.tree.bounds(spark_fill).unwrap();
+            let track = ui.tree.bounds(*spark_track).unwrap();
             assert!(
-                (filled.x + filled.width - unscaled.x - unscaled.width).abs() < 0.5,
+                (filled.x + filled.width - track.x - track.width).abs() < 0.5,
                 "RTL fill starts at the right edge"
             );
         }
@@ -247,7 +291,7 @@ fn progress_removes_the_numeric_accesskit_readout_when_it_becomes_indeterminate(
         SIZE,
         |env| env.reduced_motion = Some(true),
     );
-    let progress = node(&ui, "progress_bar");
+    let progress = one(&ui, Finder::Role(SemanticsRole::ProgressIndicator));
     let [header, track] = ui.tree.children(progress) else {
         panic!("progress header and track")
     };
@@ -255,7 +299,7 @@ fn progress_removes_the_numeric_accesskit_readout_when_it_becomes_indeterminate(
     check_range_ratio_parity(
         Projection::new(&ui).node(progress),
         VisualRange::Determinate {
-            fill_fraction: fill_fraction(&ui, fill),
+            fill_fraction: fill_fraction(&ui, *track, fill),
             displayed_percent: Some(painted_percent(&ui, header)),
         },
         0.01,
@@ -264,13 +308,18 @@ fn progress_removes_the_numeric_accesskit_readout_when_it_becomes_indeterminate(
 
     set(&mut ui, "reading", UiValue::Null);
     advance(&mut ui, 160);
-    assert_eq!(node(&ui, "progress_bar"), progress);
-    assert!(ui.tree.children(header).iter().any(
-        |&child| matches!(ui.tree.kind(child), Some(NodeKind::Text(text)) if text == "Calculating")
-    ));
+    assert_eq!(
+        one(&ui, Finder::Role(SemanticsRole::ProgressIndicator)),
+        progress
+    );
+    assert!(ui.tree.children(header).iter().any(|&child| matches!(
+        ui.tree.text_content(child),
+        Some(TextContent::Plain("Calculating"))
+    )));
     let native = Projection::new(&ui);
     let progress = native.node(progress);
-    assert_eq!(progress.label(), Some("Download: Calculating"));
+    assert_eq!(progress.label(), Some("Download"));
+    assert_eq!(progress.value(), Some("Calculating"));
     check_range_ratio_parity(progress, VisualRange::Indeterminate, 0.0).unwrap();
 }
 
@@ -283,15 +332,22 @@ fn slider_track_commit_normalizes_and_disabled_thumb_drag_rolls_back() {
     ] {
         let mut ui = super::mount(
             r#"@fret(1)
-import "@fret-ui/app/themes/light.fret"
-import { Slider } from "@fret-ui/app/components/slider.fret"
+
+import { light } from "@fret_ui/app/themes/light.fret"
+
+import { Slider } from "@fret_ui/app/components/slider.fret"
+
 extern reading: Number
+
 extern locked: Bool
+
 extern axis: String
-extern direction: String
-export template Main {
-    col { width: 100%; height: 100%; padding: 24px; direction: direction; disabled: locked
-        Slider(value <=> reading, step: 5, orientation: axis) { root { width: 280px } }
+
+extern rtl: Bool
+
+export component Main() {
+    col(w: 100%, h: 100%, pad: 24px, direction: rtl ? .rtl : .ltr, disabled: locked) {
+        Slider(value <=> reading, step: 5, orientation: axis, w: 280px)
     }
 }
 "#,
@@ -299,11 +355,11 @@ export template Main {
                 ("reading", 25.0.into()),
                 ("locked", false.into()),
                 ("axis", axis.into()),
-                ("direction", direction.into()),
+                ("rtl", (direction == "rtl").into()),
             ],
         );
-        let thumb = node(&ui, "slider_thumb");
-        let track = node(&ui, "slider_track");
+        let thumb = part(&ui, "slider", "thumb");
+        let track = part(&ui, "slider", "track");
         let mouse = PointerId::Mouse;
         let bounds = ui.tree.visual_bounds(track).unwrap();
         let handle = ui.tree.visual_bounds(thumb).unwrap();

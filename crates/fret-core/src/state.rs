@@ -76,7 +76,7 @@ struct OccupantRecord {
 pub(crate) struct OccupantTable {
     by_node: FxHashMap<NodeId, OccupantRecord>,
     by_semantics_id: FxHashMap<u64, NodeId>,
-    next_epoch: u64,
+    last_epoch: NonZeroU64,
     next_semantic_serial: u64,
 }
 
@@ -85,7 +85,7 @@ impl Default for OccupantTable {
         Self {
             by_node: FxHashMap::default(),
             by_semantics_id: FxHashMap::default(),
-            next_epoch: 2,
+            last_epoch: NonZeroU64::MIN,
             next_semantic_serial: 2,
         }
     }
@@ -109,12 +109,12 @@ impl OccupantTable {
     }
 
     pub(crate) fn advance(&mut self, node: NodeId) -> OccupantEpoch {
-        let epoch =
-            OccupantEpoch(NonZeroU64::new(self.next_epoch).expect("nonzero occupant epoch"));
-        self.next_epoch = self
-            .next_epoch
-            .checked_add(1)
-            .expect("occupant epoch space exhausted");
+        assert!(
+            self.last_epoch.get() < u64::MAX,
+            "occupant epoch space exhausted"
+        );
+        self.last_epoch = self.last_epoch.saturating_add(1);
+        let epoch = OccupantEpoch(self.last_epoch);
         self.assign_semantics_id(node, epoch);
         epoch
     }
@@ -167,7 +167,7 @@ pub enum FrameStage {
 pub struct FrameClockSample {
     /// Host frame serial shared by stage and surface calls for this tree.
     pub frame_epoch: u64,
-    /// Elapsed frame time in seconds for advancing retained motion.
+    /// Caller-supplied elapsed step in seconds. Monotonic presenters use this for Sim.
     pub dt_seconds: f32,
     /// Monotonic time in nanoseconds from the caller's clock domain.
     pub monotonic_ns: u64,
@@ -418,6 +418,7 @@ impl UiTree {
             .map_or(monotonic_ns, |old| old.max(monotonic_ns));
         if self.frame_monotonic_ns.is_none() {
             self.tooltips.rebase_clock(now);
+            self.anchor_motion_delays(now);
         }
         self.frame_monotonic_ns = Some(now);
         self.sample_keymap_time(now);
@@ -435,9 +436,9 @@ impl UiTree {
         now: u64,
         mut visit: impl FnMut(WakeReason, Option<NodeId>, WakeDemand) -> bool,
     ) {
-        use WakeDemand::{ContinuousFrame, OneShotDeadline};
+        use WakeDemand::OneShotDeadline;
 
-        if self.any_surface_motion(root, |reason, node| visit(reason, node, ContinuousFrame)) {
+        if self.any_surface_motion(root, now, &mut visit) {
             return;
         }
         for node in self.anim_frame_requests_on(root) {
@@ -746,18 +747,14 @@ impl UiTree {
         let Some((source, index)) = self.visual_links.targets.remove(&target) else {
             return false;
         };
-        let targets = self
-            .visual_links
-            .sources
-            .get_mut(&source)
-            .expect("linked source");
+        let Some(targets) = self.visual_links.sources.get_mut(&source) else {
+            return true;
+        };
         targets.swap_remove(index);
-        if let Some(&(moved, _)) = targets.get(index) {
-            self.visual_links
-                .targets
-                .get_mut(&moved)
-                .expect("linked target")
-                .1 = index;
+        if let Some(&(moved, _)) = targets.get(index)
+            && let Some(target) = self.visual_links.targets.get_mut(&moved)
+        {
+            target.1 = index;
         }
         if targets.is_empty() {
             self.visual_links.sources.remove(&source);
@@ -1090,6 +1087,11 @@ impl UiTree {
         self.write_pseudo(id, state);
     }
 
+    pub(crate) fn enter_layer_exit_state(&mut self, root: NodeId) {
+        let state = (self.pseudo_state(root) - P::STARTING) | P::EXITING | P::ENDING;
+        self.write_pseudo(root, state);
+    }
+
     /// Sets local state. Authored semantics and ancestor state can also contribute effective bits.
     /// `FOCUS_WITHIN` and `FOCUS_VISIBLE_WITHIN` follow the focus of all seats.
     pub fn set_pseudo_state(&mut self, id: NodeId, flags: P, enabled: bool) {
@@ -1176,12 +1178,38 @@ impl UiTree {
         self.retire_pseudo_input(id, changed);
     }
 
+    /// Resolves a node's effective pseudo-state as if its locally authored bits in
+    /// `authored_mask` were replaced by `authored_bits`, preserving inherited states,
+    /// read-only text rules, open layer state, and controller state ownership without mutating the tree.
+    #[must_use]
+    pub fn resolve_pseudo_with_authored(
+        &self,
+        id: NodeId,
+        authored_mask: P,
+        authored_bits: P,
+    ) -> P {
+        let local = (self.local_pseudo.get(id).copied().unwrap_or_default() - authored_mask)
+            | (authored_bits & authored_mask);
+        self.resolve_pseudo_sources_with_local(id, self.pseudo_state(id), local, authored_mask)
+    }
+
     fn resolve_pseudo_sources(&self, id: NodeId, state: P) -> P {
+        let local = self.local_pseudo.get(id).copied().unwrap_or_default();
+        self.resolve_pseudo_sources_with_local(id, state, local, P::empty())
+    }
+
+    fn resolve_pseudo_sources_with_local(
+        &self,
+        id: NodeId,
+        state: P,
+        local: P,
+        skip_semantics: P,
+    ) -> P {
         let mut effective = state - FROM_SOURCES;
-        effective |= self.local_pseudo.get(id).copied().unwrap_or_default();
+        effective |= local;
         if let Some(semantics) = self.authored_semantics(id) {
             for (pseudo, flag) in SEMANTIC_STATES {
-                if semantics.flags.contains(flag) {
+                if !skip_semantics.contains(pseudo) && semantics.flags.contains(flag) {
                     effective.insert(pseudo);
                 }
             }

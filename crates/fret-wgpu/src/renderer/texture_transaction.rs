@@ -250,7 +250,9 @@ impl Drop for TextureTransaction<'_> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use fret_render::{AlphaMode, Color, ColorTransfer, Rect, UvRect};
+    use fret_render::{
+        AlphaMode, Color, ColorTransfer, Rect, TextureFit, TexturePaint, TextureSampling, UvRect,
+    };
 
     use super::*;
     use crate::renderer::{TextureSamplerDesc, noop_device};
@@ -325,6 +327,45 @@ mod tests {
             Default::default(),
         );
         list
+    }
+
+    #[test]
+    fn noop_validates_builtin_pipelines_and_packs_sampling_for_both_texture_kinds() {
+        let (mut renderer, device, queue) = renderer_for_prepare();
+        let id = TextureId(1);
+        renderer
+            .register_external_texture(
+                id,
+                linear_desc(sampleable_texture(&device, "per-draw sampling")),
+            )
+            .unwrap();
+        let mut state = renderer.create_pass_state();
+        let bounds = Rect::new(0.0, 0.0, 4.0, 4.0);
+        for sampling in [TextureSampling::Linear, TextureSampling::Nearest] {
+            let mut list = DrawList::new();
+            let paint = TexturePaint {
+                sampling,
+                ..TexturePaint::default()
+            };
+            list.push_fitted_sprite(
+                bounds,
+                id,
+                UvRect::FULL,
+                Color::WHITE,
+                paint,
+                TextureFit::ScaleDown,
+            );
+            list.push_external_texture_paint(bounds, id, UvRect::FULL, Color::WHITE, paint);
+            let stats = renderer
+                .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+                .unwrap();
+            assert_eq!((stats.sprite_instances, stats.external_textures), (1, 1));
+            let words = &state.frame_buffers.uploads.instances.words;
+            let expected = 1 | ((sampling as u32) << 11);
+            assert_eq!(words.len(), 8);
+            assert_eq!(words[3][1], expected | (3 << 3));
+            assert_eq!(words[7][1], expected);
+        }
     }
 
     #[test]

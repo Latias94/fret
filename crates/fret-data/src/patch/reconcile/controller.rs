@@ -341,6 +341,23 @@ pub(super) fn resolve_bundle_row_template<'a>(
     let file = bundle_source_span(program, bundle, id)
         .unwrap_or_default()
         .file_id;
+    if let Some(compilation) = program.source.compilation.as_deref() {
+        let root_file = compilation.standalone_file.unwrap_or(0);
+        let key = SmolStr::new(name);
+        if let Some(entry) = compilation.row_templates.get(&(file, key.clone())) {
+            return Some(entry.as_str());
+        }
+        if file != root_file
+            && name.contains("::")
+            && let Some(entry) = compilation.row_templates.get(&(root_file, key))
+        {
+            return Some(entry.as_str());
+        }
+        if file == root_file {
+            return program.entry_template_name(name);
+        }
+        return None;
+    }
     resolve_scoped_row_template(program, file, name)
 }
 
@@ -857,7 +874,10 @@ impl ControllerProjections<'_> {
     ) {
         #[cfg(feature = "source")]
         if let CandidateSite::Bundle(bundle, id) = site {
-            let entry = self.bundle_overrides.entry(bundle.identity(id));
+            let Some(identity) = bundle.identity(id) else {
+                return;
+            };
+            let entry = self.bundle_overrides.entry(identity);
             if if_unset {
                 entry.or_insert(!mounted);
             } else {

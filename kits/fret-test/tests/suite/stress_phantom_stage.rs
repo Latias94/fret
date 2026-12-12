@@ -325,7 +325,7 @@ impl PhantomStage {
         let payload = self.draws.material_payload(*payload).unwrap();
         let phase = f64::from(f32::from_le_bytes(payload[..4].try_into().unwrap()));
         assert!(
-            (0.0..=1.0).contains(&phase) && (phase - expected_phase).abs() <= EPSILON,
+            phase.is_finite() && (phase - expected_phase).abs() <= EPSILON,
             "seed {SEED:#x}, frame {frame}: expected phase {expected_phase}, got {phase}",
         );
         assert_eq!(payload[16..], TINT.map(f32::to_le_bytes).as_flattened()[..]);
@@ -380,19 +380,101 @@ fn fill(color: Color) -> NodeStyle {
 
 #[derive(Default)]
 struct RampOracle {
-    origin: f64,
-    target: f64,
-    elapsed_ms: u32,
+    from: f32,
+    target: f32,
+    start_velocity: f32,
+    position: f32,
+    velocity: f32,
+    reversing_start: f32,
+    shortening: f32,
+    carried: bool,
+    elapsed: f64,
+    end: f64,
+    running: bool,
 }
 
 impl RampOracle {
     fn phase(&self) -> f64 {
-        let fraction = f64::from(self.elapsed_ms) / f64::from(RAMP_MS);
-        self.origin * (1.0 - fraction) + self.target * fraction
+        f64::from(self.position)
     }
 
     fn active(&self) -> bool {
-        self.elapsed_ms < RAMP_MS && self.origin != self.target
+        self.running
+    }
+
+    fn retarget(&mut self, next: f64) {
+        let next = next as f32;
+        if self.running && self.target == next {
+            return;
+        }
+        let duration = RAMP_MS as f32 / 1_000.0;
+        let from = self.position;
+        let (end, reversing_start, shortening) = if self.running && next == self.reversing_start {
+            let progress = (self.elapsed / self.end) as f32;
+            let factor = (progress * self.shortening + (1.0 - self.shortening))
+                .abs()
+                .min(1.0);
+            (f64::from(duration) * f64::from(factor), self.target, factor)
+        } else {
+            (f64::from(duration), from, 1.0)
+        };
+        let carried = self.running;
+        let start_velocity = if carried {
+            self.velocity
+        } else {
+            ((f64::from(next) - f64::from(from)) / end) as f32
+        };
+        if end <= 0.0 || (from == next && start_velocity == 0.0) {
+            self.from = next;
+            self.target = next;
+            self.start_velocity = 0.0;
+            self.position = next;
+            self.velocity = 0.0;
+            self.reversing_start = from;
+            self.shortening = 1.0;
+            self.carried = false;
+            self.elapsed = 0.0;
+            self.end = 0.0;
+            self.running = false;
+            return;
+        }
+        self.from = from;
+        self.target = next;
+        self.start_velocity = start_velocity;
+        self.position = from;
+        self.velocity = start_velocity;
+        self.reversing_start = reversing_start;
+        self.shortening = shortening;
+        self.carried = carried;
+        self.elapsed = 0.0;
+        self.end = end;
+        self.running = true;
+    }
+
+    fn advance(&mut self, dt: f32) {
+        if !self.running {
+            return;
+        }
+        self.elapsed += f64::from(dt);
+        if self.elapsed >= self.end {
+            self.position = self.target;
+            self.velocity = 0.0;
+            self.running = false;
+            return;
+        }
+        let t_f32 = (self.elapsed / self.end) as f32;
+        let base = self.from + (self.target - self.from) * t_f32;
+        let t = f64::from(t_f32);
+        let blend = t * (1.0 - t).powi(2);
+        let derivative = (1.0 - t) * (1.0 - 3.0 * t);
+        let span = f64::from(self.target) - f64::from(self.from);
+        let carry = if self.carried {
+            f64::from(self.start_velocity) * self.end - span
+        } else {
+            0.0
+        };
+        self.position = (f64::from(base) + blend * carry) as f32;
+        self.velocity = ((span + derivative * carry) / self.end) as f32;
     }
 }
 
@@ -418,29 +500,30 @@ fn phantom_stage_interruptions_allocate_zero_after_warmup() {
             random ^= random << 5;
             let target = match random & 15 {
                 0 | 1 => Some(f64::from((random >> 16) & 7) / 8.0),
-                2 | 3 => Some(if oracle.target < 0.5 { 1.0 } else { 0.0 }),
-                4 => Some(oracle.target),
+                2 | 3 => Some(if f64::from(oracle.target) < 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }),
+                4 => Some(f64::from(oracle.target)),
                 _ => None,
             };
             if let Some(target) = target {
                 stage.retarget(target);
-                if target == oracle.target {
+                if target == f64::from(oracle.target) {
                     resends += u32::from(oracle.active());
                 } else {
                     let current = oracle.phase();
                     reversals += u32::from(
-                        oracle.active() && (target - current) * (oracle.target - current) < 0.0,
+                        oracle.active()
+                            && (target - current) * (f64::from(oracle.target) - current) < 0.0,
                     );
-                    oracle = RampOracle {
-                        origin: current,
-                        target,
-                        elapsed_ms: 0,
-                    };
+                    oracle.retarget(target);
                 }
             }
 
             let active = oracle.active();
-            oracle.elapsed_ms = (oracle.elapsed_ms + STEP_MS).min(RAMP_MS);
+            oracle.advance(STEP_S);
             completions += u32::from(active && !oracle.active());
             let _ = stage.tree.tick_animations_for_frame(frame, STEP_S);
             if random & 0x80 != 0 {
@@ -480,7 +563,7 @@ fn phantom_stage_noop_validates_the_composed_halftone_pipeline() {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     register_halftone(&device, &mut renderer);
-    assert!(!renderer.backdrop_capabilities().captures_render_slots);
+    assert!(renderer.backdrop_capabilities().captures_render_slots);
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "phantom halftone validation: {error:?}");
 }
@@ -538,7 +621,7 @@ fn phantom_stage_headless_pixels_show_the_slot_and_copy_boundary() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let capabilities = renderer.backdrop_capabilities();
     assert!(capabilities.supports_target(TARGET));
-    assert!(!capabilities.captures_render_slots);
+    assert!(capabilities.captures_render_slots);
 
     let material = register_halftone(&device, &mut renderer);
     let prism = pipeline(
@@ -673,7 +756,9 @@ fn phantom_stage_headless_pixels_show_the_slot_and_copy_boundary() {
                             RenderSlotCall {
                                 id: SLOT_ID,
                                 bounds: SLOT,
-                                scissor_px: [32, 32, 64, 64]
+                                scissor_px: [32, 32, 64, 64],
+                                target: TARGET,
+                                backdrop_prefix: false,
                             }
                         );
                         draw_prism(pass, false);

@@ -189,32 +189,16 @@ fn hot_reload_20_cycles_preserves_topology_within_budget() {
         let radius = 4 + (rev % 6);
         format!(
             r#"@fret(1)
-template Main {{
+
+export component Main() {{
     state count: Int = 7
     state enabled: Bool = true
-    col {{
-        width: 100%
-        height: 100%
-        padding: {pad}px
-        gap: 8px
-        box {{
-            key: "card"
-            radius: {radius}
-            bg: #1e2430
-            padding: 12px
-            text {{
-                key: "counter"
-                value: f"Revision {rev} / Count {{count}}"
-            }}
+    col(w: 100%, h: 100%, pad: {pad}px, gap: 8px) {{
+        frame(key: "card", radius: {radius}px, bg: #1e2430, pad: 12px) {{
+            text(f"Revision {rev} / Count {{count}}", key: "counter")
         }}
-        toggle {{
-            key: "switch"
-            checked <=> enabled
-            box @part(trigger) {{
-                width: 36px
-                height: 20px
-                focusable: true
-            }}
+        toggle(key: "switch", value <=> enabled) {{
+            frame(w: 36px, h: 20px, focusable: true) as part trigger
         }}
     }}
 }}

@@ -127,7 +127,7 @@ report identifies any limits to synthesized data or preview coverage.
 ## Install a registry recipe
 
 ```sh
-fret add @fret-ui/app --mode import
+fret add @fret_ui/app --mode import
 fret add @example/controls --from ./recipes --mode copy --dest ui
 ```
 
@@ -137,7 +137,7 @@ The version-1 manifest contains a `recipes` array. Each recipe has a scoped pack
 `version`, `license`, `.fret` `entry`, `files`, and optional `dependencies` and `required_kits`.
 Each file record has a package-relative `path`, source-relative `uri`, and lowercase `sha256`.
 Dependencies name a `recipe` in the catalog and its exact `version`. See the integration
-fixtures for a multi-package manifest. [Registry fixtures](tests/add.rs)
+fixtures for a multi-package manifest. [Registry fixtures](tests/suite/add.rs)
 
 The command verifies files and imports before publishing. Copy mode rewrites package references
 into editable sources under `ui/<org>/<pkg>` by default. Import mode installs packages under
@@ -146,10 +146,10 @@ records the source, dependency versions, checksums, and import mappings. Reruns 
 changes by default. Use `--force` to replace them explicitly.
 
 ```sh
-fret diff @fret-ui/app --format json
-fret upgrade @fret-ui/app --plan --from ./new-registry --format json
-fret upgrade @fret-ui/app --apply --from ./new-registry
-fret upgrade @fret-ui/app --rollback
+fret diff @fret_ui/app --format json
+fret upgrade @fret_ui/app --plan --from ./new-registry --format json
+fret upgrade @fret_ui/app --apply --from ./new-registry
+fret upgrade @fret_ui/app --rollback
 ```
 
 `diff` compares an Import-mode install with its pinned baseline. `upgrade` merges against the new

@@ -1,0 +1,102 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export skin PanelSkin {
+    pad: $AppTokens.space.lg
+    gap: $AppTokens.space.md
+    bg: $AppTokens.surface.raised
+    color: $AppTokens.text.primary
+    text_style: $AppTokens.font.body
+    border: { width: 1px, color: $AppTokens.border.subtle }
+    radius: $AppTokens.radius.lg
+}
+
+component FrameHeading(
+    title: String,
+    description: String,
+    ...root: Props<Layout, Paint, Typography>,
+) {
+    col(gap: $AppTokens.space.xs, w: 100%, ...root) {
+        if title != "" {
+            text(title, font_size: $AppTokens.font.size_lg, font_weight: 600, selectable: false)
+                as export part title: Skin<Paint, Typography>
+        }
+        if description != "" {
+            text(description, color: $AppTokens.text.secondary, selectable: true)
+                as export part description: Skin<Paint, Typography>
+        }
+    }
+}
+
+export component Frame(
+    title: String = "",
+    description: String = "",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(w: 100%, gap: $AppTokens.space.md, ...root) as export part root: Skin<Paint, Typography> {
+        slot header {
+            if title != "" || description != "" {
+                FrameHeading(title: title, description: description)
+                    as export part header: Skin<Paint, Typography>
+            }
+        }
+        slot
+    }
+}
+
+export component FramePanel(...root: Props<Layout, Paint, Typography, Motion, A11y>) {
+    col(w: 100%, skin: PanelSkin, ...root) as export part panel: Skin<Paint, Typography> {
+        slot
+    }
+}
+
+export component CardFrame(
+    title: String = "",
+    description: String = "",
+    show_footer: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(w: 100%, skin: PanelSkin, ...root) as export part root: Skin<Paint, Typography> {
+        slot header {
+            if title != "" || description != "" {
+                FrameHeading(title: title, description: description)
+                    as export part header: Skin<Paint, Typography>
+            }
+        }
+        slot
+        if show_footer {
+            flow(dir: .row, w: 100%, wrap: true, distribute: .end, gap: $AppTokens.space.sm)
+                as export part footer: Skin<Paint> {
+                slot footer
+            }
+        }
+    }
+}
+
+export component Card(
+    title: String = "",
+    description: String = "",
+    show_footer: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(key: "card", w: 100%, skin: PanelSkin, ...root)
+        as export part root: Skin<Paint, Typography> {
+        slot header {
+            if title != "" || description != "" {
+                FrameHeading(title: title, description: description)
+                    as export part header: Skin<Paint, Typography> {
+                    export part title = title
+                }
+            }
+        }
+        col(w: 100%, gap: $AppTokens.space.md) as export part body: Skin<Paint> {
+            slot
+        }
+        if show_footer {
+            flow(dir: .row, w: 100%, wrap: true, distribute: .end, gap: $AppTokens.space.sm)
+                as export part footer: Skin<Paint> {
+                slot footer
+            }
+        }
+    }
+}

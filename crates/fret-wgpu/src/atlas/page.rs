@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use etagere::{Allocation, BucketedAtlasAllocator, Size, size2};
-use swash::scale::image::Image;
+use fret_render::raster::RasterImage;
 
 use super::{IconVariant, PADDING, Variant};
 
@@ -32,10 +35,27 @@ pub(super) struct Page {
     pub binding: wgpu::BindGroup,
     pub extent: u32,
     pub kind: PageKind,
-    pub pin: Arc<()>,
+    pub pin: Arc<PageLease>,
     pub used: u64,
     texture: wgpu::Texture,
     uploads: Uploads,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PageLease(AtomicBool);
+
+impl PageLease {
+    pub fn retire(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn reuse(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Default)]
@@ -102,17 +122,25 @@ impl Page {
             extent,
             kind,
             uploads: Uploads::default(),
-            pin: Arc::new(()),
+            pin: Arc::default(),
             used: 0,
         }
     }
 
-    pub fn touch(&mut self, serial: u64) -> Option<Arc<()>> {
-        (std::mem::replace(&mut self.used, serial) != serial).then(|| Arc::clone(&self.pin))
+    pub fn touch(&mut self, serial: u64) -> Option<Arc<PageLease>> {
+        if std::mem::replace(&mut self.used, serial) == serial {
+            return None;
+        }
+        self.pin.reuse();
+        Some(Arc::clone(&self.pin))
     }
 
     pub fn is_pinned(&self) -> bool {
         Arc::strong_count(&self.pin) > 1
+    }
+
+    pub fn is_cold(&self, serial: u64) -> bool {
+        self.used != serial && !self.is_pinned()
     }
 
     pub fn byte_len(&self) -> u64 {
@@ -130,14 +158,14 @@ impl Page {
     }
 
     pub fn reset(&mut self) {
+        self.pin.reuse();
         self.allocators
             .iter_mut()
             .for_each(BucketedAtlasAllocator::clear);
-        self.uploads.bytes.clear();
-        self.uploads.regions.clear();
+        self.uploads_submitted();
     }
 
-    pub fn write(&mut self, [x, y, z]: [u32; 3], image: &Image) -> [u32; 2] {
+    pub fn write(&mut self, [x, y, z]: [u32; 3], image: &RasterImage) -> [u32; 2] {
         let (width, height) = (image.placement.width, image.placement.height);
         let size = wgpu::Extent3d {
             width: width + 2 * PADDING,
@@ -171,7 +199,15 @@ impl Page {
         [x | (y << 16), (x + width) | ((y + height) << 16)]
     }
 
-    pub fn flush(&mut self, queue: &wgpu::Queue) -> u64 {
+    pub fn stage(
+        &mut self,
+        upload: &mut impl FnMut(
+            wgpu::TexelCopyTextureInfo<'_>,
+            wgpu::Extent3d,
+            u32,
+            &[u8],
+        ) -> Result<(), crate::RenderError>,
+    ) -> Result<u64, crate::RenderError> {
         let Uploads {
             bytes,
             regions,
@@ -220,27 +256,25 @@ impl Page {
                 }
                 &merged[..]
             };
-            queue.write_texture(
+            upload(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: 0,
                     origin: first.origin,
                     aspect: wgpu::TextureAspect::All,
                 },
-                payload,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: None,
-                },
                 size,
-            );
+                stride,
+                payload,
+            )?;
             remaining = &remaining[count..];
         }
-        let count = bytes.len() as u64;
-        bytes.clear();
-        regions.clear();
-        merged.clear();
-        count
+        Ok(bytes.len() as u64)
+    }
+
+    pub fn uploads_submitted(&mut self) {
+        self.uploads.bytes.clear();
+        self.uploads.regions.clear();
+        self.uploads.merged.clear();
     }
 }

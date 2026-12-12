@@ -14,7 +14,7 @@ use smol_str::SmolStr;
 use crate::{
     ChangeSource, DirtyFlags, EditMode, EditPhase, EventKind, NodeId, NodeKind, PseudoState,
     SeatId, UiTree, UiValue,
-    behaviors::{Interaction, LayerKind},
+    behaviors::Interaction,
     layout::RevealAlignment,
     observe::InvalidationCause,
     state::SEMANTIC_STATES,
@@ -246,6 +246,8 @@ records! {
         pub sort_direction: Option<SortDirection>,
         /// Shortcut description exposed to assistive technology.
         pub keyshortcuts: Option<SmolStr>,
+        /// Localized description of the element's role.
+        pub role_description: Option<SmolStr>,
         /// Whether and in which sense this item is current in its set.
         pub current: Option<AriaCurrent>,
         /// Total columns of a table or grid, including unrealized columns.
@@ -810,6 +812,9 @@ impl SemanticsProperties {
         if let Some(keyshortcuts) = &control.keyshortcuts {
             self.keyshortcuts = Some(keyshortcuts.clone());
         }
+        if let Some(role_description) = &control.role_description {
+            self.role_description = Some(role_description.clone());
+        }
         self.current = control.current.or(self.current);
         self.column_count = control.column_count.or(self.column_count);
     }
@@ -839,13 +844,11 @@ impl UiTree {
             return;
         }
         if let Some(previous) = links.description_anchors.remove(&description) {
-            let descriptions = links
-                .descriptions
-                .get_mut(&previous)
-                .expect("description anchor");
-            descriptions.retain(|&mut target| target != description);
-            if descriptions.is_empty() {
-                links.descriptions.remove(&previous);
+            if let Some(descriptions) = links.descriptions.get_mut(&previous) {
+                descriptions.retain(|&mut target| target != description);
+                if descriptions.is_empty() {
+                    links.descriptions.remove(&previous);
+                }
             }
             links.record(previous, A11yChange::Full);
         }
@@ -1010,11 +1013,12 @@ impl UiTree {
         if !style.set_aria_hidden(hidden) {
             return false;
         }
-        if !self
-            .authored_semantics(id)
-            .is_some_and(|node| node.flags.contains(F::HIDDEN))
-        {
-            self.semantic_visibility_changed(id, hidden);
+        self.mark_semantics(id);
+        if let Some(parent) = self.parent(id) {
+            self.mark_semantics(parent);
+        }
+        if hidden {
+            self.recover_focus(id);
         }
         true
     }
@@ -1085,9 +1089,16 @@ impl UiTree {
             let hidden = next.contains(F::HIDDEN);
             let pseudo = if changed.is_empty() { PseudoState::empty() } else { self.refresh_pseudo_sources(id) };
             if hidden_changed {
+                self.refresh_motion_visibility(id);
                 self.semantic_visibility_changed(id, hidden);
-            } else if changed.contains(F::DEBUG_OVERLAY) && let Some(parent) = self.parent(id) {
-                self.mark_semantics(parent);
+            } else {
+                if changed.contains(F::HIDDEN) {
+                    self.invalidate_paint_order();
+                    self.mark_subtree_paint(id);
+                }
+                if changed.contains(F::DEBUG_OVERLAY) && let Some(parent) = self.parent(id) {
+                    self.mark_semantics(parent);
+                }
             }
             if !(hidden_changed && hidden) && self.retire_pseudo_input(id, pseudo) {
                 self.invalidate_pointer_geometry();
@@ -1122,8 +1133,8 @@ impl UiTree {
                 flags.insert(F::LIVE_OFF);
             }
             if self.control_semantic_feedback.get(id).is_some_and(|feedback| feedback.invalid) { flags.insert(F::INVALID); }
-            let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay_for(root, Some(id)))
-                .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
+            let modal = self.layers().surface(id).and_then(|root| self.active_modal_for(root, id))
+                .is_some_and(|layer| layer.root == id);
             flags.set(F::FOCUSABLE, self.accepts_accessibility_focus(id));
             if modal { flags.insert(F::MODAL); }
             flags

@@ -144,7 +144,7 @@ fn menu_close_prefers_the_live_invoker_only_when_opted_in() {
 }
 
 #[test]
-fn escape_closes_a_hover_tooltip_and_the_deepest_menu_inside_a_modal() {
+fn escape_closes_a_hover_tooltip_then_the_deepest_menu_inside_a_modal() {
     let mut tree = UiTree::new();
     let surface = box_at(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0), false);
     let modal = box_at(&mut tree, None, Rect::new(0.0, 0.0, 200.0, 150.0), false);
@@ -209,6 +209,9 @@ fn escape_closes_a_hover_tooltip_and_the_deepest_menu_inside_a_modal() {
 
     assert!(key(&mut tree, surface, KeyCode::Escape).consumed);
     assert!(!tree.layers().contains(tooltip));
+    assert!(tree.layers().contains(submenu));
+    assert_eq!(tree.focused(), Some(item));
+    assert!(key(&mut tree, surface, KeyCode::Escape).consumed);
     assert!(!tree.layers().contains(submenu));
     assert!(tree.layers().contains(menu));
     assert!(tree.layers().contains(modal));
@@ -216,7 +219,7 @@ fn escape_closes_a_hover_tooltip_and_the_deepest_menu_inside_a_modal() {
 }
 
 #[test]
-fn escape_requests_dismissal_of_both_managed_tooltip_and_menu() {
+fn escape_requests_only_the_managed_menu_branch_when_a_tooltip_is_open() {
     let mut tree = UiTree::new();
     let surface = box_at(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0), false);
     let menu = box_at(&mut tree, None, Rect::new(20.0, 20.0, 80.0, 80.0), true);
@@ -238,19 +241,26 @@ fn escape_requests_dismissal_of_both_managed_tooltip_and_menu() {
 
     assert!(key(&mut tree, surface, KeyCode::Escape).consumed);
     let attempts: Vec<_> = tree.drain_dismiss_attempts().collect();
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[0].root, tooltip);
-    assert_eq!(attempts[1].root, menu);
-    assert!(
-        attempts
-            .iter()
-            .all(|attempt| attempt.reason == DismissReason::Escape)
-    );
-    assert!(tree.resolve_dismiss_attempt(attempts[0], true));
-    assert!(tree.resolve_dismiss_attempt(attempts[1], false));
-    assert!(!tree.layers().contains(tooltip));
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one menu dismissal, got {attempts:?}");
+    };
+    assert_eq!(attempt.root, menu);
+    assert_eq!(attempt.reason, DismissReason::Escape);
+    assert!(tree.resolve_dismiss_attempt(*attempt, false));
+    assert!(tree.layers().contains(tooltip));
     assert!(tree.layers().contains(menu));
     assert_eq!(tree.focused(), Some(menu));
+
+    assert!(key(&mut tree, surface, KeyCode::Escape).consumed);
+    let attempts: Vec<_> = tree.drain_dismiss_attempts().collect();
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one menu dismissal, got {attempts:?}");
+    };
+    assert_eq!(attempt.root, menu);
+    assert_eq!(attempt.reason, DismissReason::Escape);
+    assert!(tree.resolve_dismiss_attempt(*attempt, true));
+    assert!(!tree.layers().contains(tooltip));
+    assert!(!tree.layers().contains(menu));
 }
 
 #[test]

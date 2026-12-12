@@ -166,7 +166,7 @@ impl BaseRuntime {
         let Behavior::Menus(popup) = &self.controls[id].behavior else {
             return;
         };
-        let presentation = popup.presentation;
+        let presentation = self.floating.opening(tree, content);
         let open = popup.open.presented;
         self.menu_bar_presses.retain(|&(root, contact), press| {
             if root != surface || press.bar != bar || bar.is_none() && press.menu != id {
@@ -176,7 +176,12 @@ impl BaseRuntime {
                 press.lease.release(tree);
                 return false;
             }
-            if open && press.menu == id && press.panel.is_none() && held.contains(&contact) {
+            if open
+                && press.menu == id
+                && press.panel.is_none()
+                && held.contains(&contact)
+                && let Some(presentation) = presentation
+            {
                 if !press.lease.transfer_popup_press(tree, content, true) {
                     press.lease.release(tree);
                     return false;
@@ -299,8 +304,7 @@ impl BaseRuntime {
                     )
                     && armed
                     && let Some((opened, generation)) = press.panel
-                    && matches!(&self.controls[opened].behavior, Behavior::Menus(menu)
-                        if menu.presentation == generation)
+                    && self.floating.opening(input.tree, generation.root().node) == Some(generation)
                     && let Some(hit) =
                         input
                             .tree
@@ -487,7 +491,7 @@ pub(in crate::runtime) struct MenuBarPress {
     pub(super) trigger: NodeId,
     pub(super) identity: u64,
     pub(super) lease: PointerLease,
-    pub(super) panel: Option<(ControlId, u64)>,
+    pub(super) panel: Option<(ControlId, fret_core::behaviors::OpeningId)>,
     origin: [f32; 2],
     pub(super) armed: bool,
 }

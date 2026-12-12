@@ -1,17 +1,12 @@
 use std::time::Duration;
 
+use fret_base::PartId;
 use fret_core::{
     Modifiers, NodeId, PointerButton, PointerId, SeatId, TransactionSink, UiAction,
     input::PointerPhase, layout::ViewportMetrics, paint::PaintOverlay, semantics::SemanticsRole,
     text::TextContent,
 };
-use fret_data::{
-    DataStore, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
-};
+use fret_data::{DataStore, UiValue};
 use fret_graph::{
     ConnectionRejectReason, EdgeDraft, GraphConfig, GraphController, GraphInput, GraphMount,
     GraphNode, GraphNodeId, GraphProjection, GraphSnapshot, GraphTransaction, GraphValidator,
@@ -26,22 +21,12 @@ use fret_tooling::{
     DocumentIndex, catalog::TagScope, source_diagnostics, standard_descriptor_catalog,
     standard_tags,
 };
-use fret_ui_assets::BuiltinAssetProvider;
 
 fn mount(source: &str, theme: &str, size: (f32, f32), store: DataStore) -> FretTester {
-    let builtin = BuiltinAssetProvider::new();
-    let uri = AssetUri::new("studio_canvas_fixture.fret").unwrap();
     let source = format!(
-        "@fret(1)\nimport \"@fret-ui/studio/index.fret\"\nimport \"@fret-ui/studio/themes/{theme}.fret\"\n{source}"
+        "@fret(1)\nimport \"@fret_ui/studio/index.fret\"\nimport \"@fret_ui/studio/themes/{theme}.fret\"\n{source}"
     );
-    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
-    memory
-        .insert(uri.as_str(), AssetBytes::Shared(source.into_bytes().into()))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
-        panic!("studio canvas fixture must load synchronously");
-    };
+    let blueprint = crate::package_fixtures::fixture(&source);
     let mut ui =
         FretTester::mount_with_store(blueprint, "Fixture", size, &standard_tags(), store).unwrap();
     ui.pump(Duration::ZERO).unwrap();
@@ -58,15 +43,13 @@ fn bounds(ui: &FretTester, node: NodeId) -> Rect {
     ui.tree.bounds(node).unwrap()
 }
 
-fn assert_text(ui: &FretTester, key: &str, expected: &str) {
-    match ui
-        .tree
-        .kind(node(ui, key))
-        .and_then(|kind| kind.text_content())
-    {
-        Some(TextContent::Plain(text)) => assert_eq!(text, expected, "{key}"),
-        actual => panic!("{key}: expected {expected}, got {actual:?}"),
-    }
+#[track_caller]
+fn assert_text(ui: &FretTester, expected: &str) {
+    let mut nodes = ui.mounted().unwrap().live_nodes().filter(|&node| {
+        matches!(ui.tree.text_content(node), Some(TextContent::Plain(text)) if text == expected)
+    });
+    assert!(nodes.next().is_some(), "missing text {expected:?}");
+    assert!(nodes.next().is_none(), "duplicate text {expected:?}");
 }
 
 struct GraphHost;
@@ -115,9 +98,10 @@ fn node_graph_uses_live_graph_mount_projection() {
     let mut ui = mount(
         r#"
 extern readonly graph_view: GraphViewState = "graph.view"
-template Fixture {
-    NodeGraph(projection: graph_view) { root { height: 180px } }
-}"#,
+export component Fixture() {
+    NodeGraph(projection: graph_view, h: 180px)
+}
+"#,
         "dark",
         (480.0, 180.0),
         store,
@@ -139,8 +123,8 @@ template Fixture {
     };
     publish(&mut ui, &graph);
     assert_eq!(ui.tree.state_attr(canvas, "data-graph-lod"), Some("full"));
-    assert_text(&ui, "graph-zoom", "100%");
-    assert_text(&ui, "graph-selection", "0 selected");
+    assert_text(&ui, "100%");
+    assert_text(&ui, "0 selected");
 
     let position = [pane.x + pane.width / 2.0, pane.y + pane.height / 2.0];
     let mut host = GraphHost;
@@ -171,9 +155,9 @@ template Fixture {
         ui.tree.state_attr(canvas, "data-graph-selection"),
         Some("true")
     );
-    assert_text(&ui, "graph-zoom", "20%");
-    assert_text(&ui, "graph-lod", "Overview");
-    assert_text(&ui, "graph-selection", "1 selected");
+    assert_text(&ui, "20%");
+    assert_text(&ui, "Overview");
+    assert_text(&ui, "1 selected");
 }
 
 #[test]
@@ -200,17 +184,24 @@ extern readonly ruler: List<TimelineRulerTick> = "timeline.ruler"
 extern readonly loop_region: TimelineLoopRegion? = "timeline.loop_region"
 extern readonly playhead: Number = "timeline.playhead"
 extern readonly selection_count: Number = "timeline.selection_count"
-extern readonly mode: RowKey = "timeline.mode"
-action change_mode(RowKey) = "timeline.change_mode"
-template Fixture {
+extern readonly mode: String = "timeline.mode"
+action change_mode(String) = "timeline.change_mode"
+export component Fixture() {
     TimelineEditor(
-        rows: rows, ruler: ruler, loop_region: loop_region, mode: mode,
-        playhead: playhead, selection_count: selection_count, fps: 24, snap_enabled: true,
+        rows: rows,
+        ruler: ruler,
+        loop_region: loop_region,
+        mode: mode,
+        playhead: playhead,
+        selection_count: selection_count,
+        fps: 24,
+        snap_enabled: true,
+        h: 266px,
     ) {
-        root { height: 266px }
         on mode_change(next) => emit change_mode(next)
     }
-}"#,
+}
+"#,
         "dark",
         (520.0, 266.0),
         store,
@@ -227,11 +218,11 @@ template Fixture {
     assert_eq!(pane.x, curve_bounds.x);
     assert_eq!(pane.width, curve_bounds.width);
     assert!(pane.y + pane.height < curve_bounds.y);
-    assert_text(&ui, "timeline-playhead", "Frame 0");
-    assert_text(&ui, "timeline-selection", "0 selected");
-    assert_text(&ui, "timeline-loop", "Loop on");
-    assert_text(&ui, "timeline-snap", "Snap on");
-    assert_text(&ui, "timeline-fps", "24 fps");
+    assert_text(&ui, "Frame 0");
+    assert_text(&ui, "0 selected");
+    assert_text(&ui, "Loop on");
+    assert_text(&ui, "Snap on");
+    assert_text(&ui, "24 fps");
 
     let scrub = timeline
         .begin_scrub(timeline.time_axis().time_to_screen(1.5))
@@ -246,8 +237,8 @@ template Fixture {
     .unwrap()
     .unwrap();
     ui.pump(Duration::ZERO).unwrap();
-    assert_text(&ui, "timeline-playhead", "Frame 36");
-    assert_text(&ui, "timeline-loop", "Loop on");
+    assert_text(&ui, "Frame 36");
+    assert_text(&ui, "Loop on");
     assert!(timeline.cancel(scrub.id).is_some());
     let original_loop = timeline.snapshot().loop_region().unwrap();
     let end = timeline.time_axis().time_to_screen(original_loop.end);
@@ -297,8 +288,8 @@ template Fixture {
     .unwrap()
     .unwrap();
     ui.pump(Duration::ZERO).unwrap();
-    assert_text(&ui, "timeline-playhead", "Frame 42");
-    assert_text(&ui, "timeline-selection", "1 selected");
+    assert_text(&ui, "Frame 42");
+    assert_text(&ui, "1 selected");
     assert_eq!(node(&ui, "timeline-curve-editor"), curve);
     assert!(!ui.tree.is_painted(sheet));
     assert!(ui.tree.is_painted(curve));
@@ -311,18 +302,25 @@ template Fixture {
 }
 
 fn scrub_frame(ui: &FretTester, label: &str) -> NodeId {
-    let matches = Finder::Key("input")
+    let matches = Finder::Role(SemanticsRole::SpinButton)
         .and(Finder::Label(label))
         .find(&ui.snapshot());
     let [input] = matches.as_slice() else {
         panic!("expected one input for {label}, got {matches:?}");
     };
-    ui.tree.parent(*input).unwrap()
+    let control = super::common::control_for_part(ui, *input);
+    let root = ui.base.state(control).unwrap().node();
+    ui.tree.find_by_key(root, "scrub-frame").unwrap()
 }
 
 #[test]
 fn vector_rows_scrub_and_reflow_in_each_palette_and_direction() {
     for theme in ["dark", "slate_dark", "light", "high_contrast"] {
+        let palette = if theme == "slate_dark" {
+            theme.to_owned()
+        } else {
+            format!("studio_{theme}")
+        };
         for direction in ["ltr", "rtl"] {
             let mut store = DataStore::new();
             let offset = store.path("initial_offset");
@@ -335,22 +333,18 @@ extern readonly initial_offset: Vec2
 extern readonly initial_rotation: Vec4
 state offset: Vec2 = initial_offset
 state rotation: Vec4 = initial_rotation
-template Fixture {{
-    col {{
-        width: 100vw
-        direction: "{direction}"
-        gap: 8px
+export component Fixture() {{
+    col(w: 100vw, direction: .{direction}, gap: 8px) @theme(apply: {palette}) {{
         Vec2Row(value <=> offset, drag_speed: 0.125)
         Vec4Row(value <=> rotation, drag_speed: 0.125)
     }}
-}}"#,
+}}
+"#,
             );
             let mut ui = mount(&source, theme, (480.0, 124.0), store);
             let mounted = ui.mounted().unwrap();
-            let offset_name = mounted.namespace().qualify("offset");
-            let rotation_name = mounted.namespace().qualify("rotation");
-            let offset = ui.store.find_path(&offset_name).unwrap();
-            let rotation = ui.store.find_path(&rotation_name).unwrap();
+            let offset = mounted.state_path(None, "offset").unwrap();
+            let rotation = mounted.state_path(None, "rotation").unwrap();
             let offsets = ["Offset X", "Offset Y"].map(|label| scrub_frame(&ui, label));
             let axes = ["Rotation X", "Rotation Y", "Rotation Z", "Rotation W"]
                 .map(|label| scrub_frame(&ui, label));
@@ -384,10 +378,8 @@ template Fixture {{
             }
             for frame in offsets.into_iter().chain(axes) {
                 let axis = bounds(&ui, frame);
-                let [stripe, ..] = ui.tree.children(frame) else {
-                    panic!("expected the axis stripe and scrub parts");
-                };
-                let stripe = bounds(&ui, *stripe);
+                let stripe = ui.tree.find_by_key(frame, "axis-stripe").unwrap();
+                let stripe = bounds(&ui, stripe);
                 assert_eq!(stripe.width, 2.0, "{theme}/{direction}");
                 assert_eq!(
                     stripe.x,
@@ -401,7 +393,13 @@ template Fixture {{
             }
 
             for frame in [offsets[0], axes[3]] {
-                let handle = ui.tree.find_by_key(frame, "scrub-handle").unwrap();
+                let control = ui.base.control(ui.tree.parent(frame).unwrap()).unwrap();
+                let handle = ui
+                    .base
+                    .state(control)
+                    .unwrap()
+                    .part(PartId("handle"))
+                    .unwrap();
                 let rect = bounds(&ui, handle);
                 let start = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
                 let end = [start[0] + 8.0, start[1]];
@@ -434,23 +432,25 @@ fn studio_canvas_sources_have_no_diagnostics() {
     for (file, source) in [
         (
             "index.fret",
-            include_str!("../../../../registries/fret-ui-studio/index.fret"),
+            include_str!("../../../../registries/fret-ui-studio/src/index.fret"),
         ),
         (
             "node_graph.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/node_graph.fret"),
+            include_str!("../../../../registries/fret-ui-studio/src/components/node_graph.fret"),
         ),
         (
             "timeline_editor.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/timeline_editor.fret"),
+            include_str!(
+                "../../../../registries/fret-ui-studio/src/components/timeline_editor.fret"
+            ),
         ),
         (
             "vec_rows.fret",
-            include_str!("../../../../registries/fret-ui-studio/components/vec_rows.fret"),
+            include_str!("../../../../registries/fret-ui-studio/src/components/vec_rows.fret"),
         ),
         (
             "canvas_workspace.fret",
-            include_str!("../../../../registries/stories/studio/canvas_workspace.fret"),
+            include_str!("../../../../registries/stories/src/studio/canvas_workspace.fret"),
         ),
     ] {
         let diagnostics = source_diagnostics(
@@ -515,8 +515,8 @@ fn graph_mount_retires_wire_preview_on_escape_and_port_removal() {
     let mut ui = mount(
         r#"
 extern readonly graph_view: GraphViewState = "graph.view"
-template Fixture {
-    NodeGraph(projection: graph_view) { root { height: 220px } }
+export component Fixture() {
+    NodeGraph(projection: graph_view, h: 220px)
 }
 "#,
         "dark",
@@ -591,7 +591,7 @@ template Fixture {
         let status = Finder::Role(SemanticsRole::Status).find(&ui.snapshot());
         assert_eq!(status.len(), 1);
         assert!(
-            matches!(ui.tree.kind(status[0]).and_then(|node| node.text_content()), Some(TextContent::Plain(text)) if text == "Valid connection")
+            matches!(ui.tree.text_content(status[0]), Some(TextContent::Plain(text)) if text == "Valid connection")
         );
         assert_eq!(ui.tree.focused(), Some(canvas));
         #[cfg(not(target_arch = "wasm32"))]

@@ -12,16 +12,9 @@ use fret_test::{
 fn reads_srgb_pixels_and_keeps_gpu_counters() {
     let source = r#"@fret(1)
 
-template Tile {
-    box {
-        width: 48px
-        height: 32px
-        bg: #235180
-        box {
-            width: 12px
-            height: 12px
-            bg: #ffba49
-        }
+export component Tile() {
+    frame(w: 48px, h: 32px, bg: #235180) {
+        frame(w: 12px, h: 12px, bg: #ffba49)
     }
 }
 "#;
@@ -97,25 +90,18 @@ template Tile {
 fn screen_capture_blurs_the_backdrop_of_an_authored_popover() {
     let source = r#"@fret(1)
 
-template Glass {
-    box {
-        width: 64px
-        height: 48px
-        bg: #000000
-        box {
-            width: 32px
-            height: 48px
-            bg: #ffffff
-        }
-        box {
-            layer: "popover"
-            position: "absolute"
-            inset-left: 16px
-            inset-top: 12px
-            width: 32px
-            height: 24px
-            backdrop-blur: 6
-        }
+export component Glass() {
+    stack(w: 64px, h: 48px, bg: #000000) {
+        frame(w: 32px, h: 48px, bg: #ffffff)
+        frame(
+            layer: "popover",
+            offset_x: 16px,
+            offset_y: 12px,
+            w: 32px,
+            h: 24px,
+            backdrop_blur: 6px,
+            anchor: .top_start,
+        )
     }
 }
 "#;

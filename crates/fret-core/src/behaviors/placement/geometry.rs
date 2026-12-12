@@ -42,6 +42,8 @@ pub enum FitStatus {
 pub enum PlacementStatus {
     /// Reference geometry is not yet available.
     Pending,
+    /// The anchor's projection policy temporarily suppresses this opening.
+    Hidden,
     /// The requested box cannot be projected as a finite, front-facing rectangle.
     Unprojectable,
     /// Valid geometry, possibly overflowing the viewport.

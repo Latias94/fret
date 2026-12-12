@@ -1,0 +1,77 @@
+@fret(1)
+import { EditorInk, Field, FieldSkin } from "./field.fret"
+
+component TextAreaFrame(height: Int) {
+    frame(key: "text_area_frame", w: 100%, h: height * 1px, skin: FieldSkin)
+        as export part frame: Skin<Paint>
+        @visual_from(&editor, .focused, .invalid, .readonly, .disabled) {
+        slot(handle: &editor)
+    }
+}
+
+export component TextArea(
+    inout value: String = "",
+    label: String = "Notes",
+    placeholder: String = "",
+    description: String = "",
+    error: String = "",
+    height: Int = 104,
+    commit: String = "change",
+    disabled: Bool = false,
+    read_only: Bool = false,
+    invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    Field(label: label, description: description, error: error, disabled: disabled, ...root) {
+        fill(field_invalid) {
+            TextAreaFrame(height: height) as export part frame = frame {
+                if commit == "blur" {
+                    text_area(
+                        key: "text_area",
+                        w: 100%,
+                        h: 100%,
+                        skin: EditorInk,
+                        value <=>? value using .blur,
+                        placeholder: placeholder,
+                        a11y_label: label,
+                        disabled: disabled,
+                        read_only: read_only,
+                        aria_invalid: invalid || field_invalid,
+                        primary_enter_submit: true,
+                        overscroll: .propagate,
+                    ) as export part input: Skin<Paint, Typography>
+                } else if commit == "enter" {
+                    text_area(
+                        key: "text_area",
+                        w: 100%,
+                        h: 100%,
+                        skin: EditorInk,
+                        value <=>? value using .enter,
+                        placeholder: placeholder,
+                        a11y_label: label,
+                        disabled: disabled,
+                        read_only: read_only,
+                        aria_invalid: invalid || field_invalid,
+                        primary_enter_submit: true,
+                        overscroll: .propagate,
+                    ) as export part input: Skin<Paint, Typography>
+                } else {
+                    text_area(
+                        key: "text_area",
+                        w: 100%,
+                        h: 100%,
+                        skin: EditorInk,
+                        value <=>? value using .change,
+                        placeholder: placeholder,
+                        a11y_label: label,
+                        disabled: disabled,
+                        read_only: read_only,
+                        aria_invalid: invalid || field_invalid,
+                        primary_enter_submit: true,
+                        overscroll: .propagate,
+                    ) as export part input: Skin<Paint, Typography>
+                }
+            }
+        }
+    }
+}

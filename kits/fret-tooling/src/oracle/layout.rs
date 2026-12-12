@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 
 use fret_core::{
     NodeId, NodeKind, NodeStyle, PointerFilter, UiTree,
-    layout::{AvailableSpace, Direction, Display, LayoutDirection, Length, ViewportMetrics},
+    layout::{Display, Length, Overflow},
+    runtime::AxisSizing,
     semantics::{SemanticsFlags, SemanticsRole},
-    text::{TextBoxTrim, TextContent, TextLayoutCache, TextOverflow, TextStyle},
+    text::{TextContent, TextLayoutCache, TextOverflow},
 };
-use fret_data::{DataStore, UiBlueprint, UiValue, patch::MountedBlueprint};
+use fret_data::{DataStore, UiBlueprint, patch::MountedBlueprint};
 use fret_render::Rect;
 
 use super::{
@@ -100,8 +101,6 @@ pub struct LayoutInput<'a> {
     pub root: NodeId,
     pub source: Option<LayoutSource<'a>>,
     pub text: &'a mut TextLayoutCache,
-    pub root_font_size: f32,
-    pub scale_factor: f32,
     /// Root text scale relative to the fixture's unscaled root font.
     pub text_scale: f32,
     pub policy: LayoutPolicy,
@@ -113,7 +112,6 @@ struct Visit {
     position: LayoutPosition,
     clip_depth: usize,
     intentional_zero: [bool; 2],
-    direction: Direction,
     alert: bool,
     inspect: bool,
 }
@@ -147,16 +145,9 @@ pub fn inspect_layout_with_file_uris(
         root,
         source,
         text,
-        root_font_size,
-        scale_factor,
         text_scale,
         policy,
     } = input;
-    let root_font_size = if root_font_size.is_finite() && root_font_size > 0.0 {
-        root_font_size
-    } else {
-        ViewportMetrics::new([0.0; 2]).root_font_size
-    };
     let surface_clip = viewport
         .or_else(|| (text_scale == 2.0).then(|| tree.bounds(root)).flatten())
         .filter(|rect| valid_bounds(*rect))
@@ -172,7 +163,6 @@ pub fn inspect_layout_with_file_uris(
         position,
         clip_depth: usize::from(surface_clip.is_some()),
         intentional_zero: [false; 2],
-        direction: tree.root_direction(),
         alert: false,
         inspect: true,
     };
@@ -191,7 +181,6 @@ pub fn inspect_layout_with_file_uris(
         position,
         clip_depth,
         intentional_zero,
-        direction,
         alert,
         inspect,
     }) = pending.pop()
@@ -206,11 +195,6 @@ pub fn inspect_layout_with_file_uris(
         }
         let Some(style) = tree.style(node) else {
             continue;
-        };
-        let direction = match style.direction {
-            LayoutDirection::Inherit => direction,
-            LayoutDirection::Ltr => Direction::Ltr,
-            LayoutDirection::Rtl => Direction::Rtl,
         };
         let role = tree.authored_semantics(node).map(|semantic| semantic.role);
         let alert = alert || role == Some(SemanticsRole::Alert);
@@ -238,7 +222,7 @@ pub fn inspect_layout_with_file_uris(
             if let Some(rect) = bounds.filter(|rect| valid_bounds(*rect)) {
                 let local = tree.local_bounds(node).unwrap_or(rect);
                 let collapsed = [local.width <= 0.0, local.height <= 0.0];
-                let dimensions = [style.width, style.height];
+                let dimensions = [(style.w, style.width), (style.h, style.height)];
                 let tag = source.and_then(|source| source.mount.tag(node));
                 let kind = tree.kind(node);
                 let content = tree.text_content(node);
@@ -306,34 +290,16 @@ pub fn inspect_layout_with_file_uris(
                         .trim()
                         .is_empty()
                     {
-                        let default = TextStyle::default();
-                        let text_style = tree.text_style(node).unwrap_or(&default);
-                        if matches!(text_style.font_size, Length::Rem(size) if size > 0.0) {
+                        let rem = matches!(tree.effective_font_size(node), Some(Length::Rem(size)) if size > 0.0);
+                        if rem {
                             scalable += 1;
                         } else {
                             fixed += 1;
                         }
-                        let overflow = source.and_then(|source| {
-                            source
-                                .mount
-                                .active_prop(source.store, node, "text-overflow")
-                        });
-                        if let Some(measurements) = text_loss(
-                            tree,
-                            text,
-                            node,
-                            content,
-                            text_style,
-                            overflow.as_ref(),
-                            (
-                                role,
-                                alert
-                                    || text_scale == 2.0
-                                        && matches!(text_style.font_size, Length::Rem(size) if size > 0.0),
-                                direction,
-                            ),
-                            (root_font_size, scale_factor),
-                        ) {
+                        let requires_full_text = alert || text_scale == 2.0 && rem;
+                        if let Some(measurements) =
+                            text_loss(tree, text, node, &style, requires_full_text)
+                        {
                             issue(LayoutIssueKind::TextTruncation, measurements, None);
                         }
                     }
@@ -376,7 +342,6 @@ pub fn inspect_layout_with_file_uris(
                     },
                     clip_depth: clips.len(),
                     intentional_zero: zero_axes,
-                    direction,
                     alert,
                     inspect,
                 }),
@@ -496,7 +461,13 @@ fn layout_issue(
     }
 }
 
-fn explicit_zero(length: Length) -> bool {
+fn explicit_zero((size, length): (Option<AxisSizing>, Length)) -> bool {
+    let length = match size {
+        Some(AxisSizing::Length(value) | AxisSizing::Fixed(value)) => value,
+        Some(AxisSizing::Percent(value)) => Length::Percent(value),
+        Some(_) => return false,
+        None => length,
+    };
     matches!(
         length,
         Length::Px(0.0)
@@ -563,7 +534,7 @@ fn concentric_radius(
         return None;
     }
     let parent_style = tree.style(parent)?;
-    if !parent_style.clip_children {
+    if tree.clip_axes(parent) != [true; 2] {
         return None;
     }
     let bounds = tree.bounds(parent)?;
@@ -606,79 +577,36 @@ fn concentric_radius(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn text_loss(
     tree: &UiTree,
     text: &mut TextLayoutCache,
     node: NodeId,
-    content: TextContent<'_>,
-    style: &TextStyle,
-    overflow: Option<&UiValue>,
-    (role, requires_full_text, direction): (Option<SemanticsRole>, bool, Direction),
-    (root_font_size, scale): (f32, f32),
+    style: &NodeStyle,
+    requires_full_text: bool,
 ) -> Option<Measurements> {
     let edit = tree.text_edit(node);
     if edit.is_some_and(|edit| edit.config().is_some() || edit.is_editing()) {
         return None;
     }
-    if !requires_full_text
-        && (style.text_overflow != TextOverflow::Clip
-            || overflow.and_then(UiValue::as_str) == Some("clip"))
-    {
-        return None;
-    }
     let bounds = tree.content_bounds(node)?;
     let available = [bounds.width, bounds.height];
-    let mut actual = 0;
-    let mut width = 0.0_f32;
-    let mut top = f32::INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    for (_, line) in text.semantic_lines(tree, node) {
-        actual += 1;
-        width = width.max(line.width);
-        top = top.min(line.y);
-        bottom = bottom.max(line.y + line.height);
-    }
-    if actual == 0 {
+    let metrics = text.full_text_metrics(tree, node)?;
+    if !requires_full_text && metrics.overflow != TextOverflow::Clip {
         return None;
     }
-    let lines = style
+    let lines = metrics
         .max_lines
         .filter(|_| edit.is_none())
-        .map(|limit| [actual, limit.get() as usize]);
-    let optical_button = style.text_box_trim == TextBoxTrim::Auto
-        && actual == 1
-        && tree.children(node).is_empty()
-        && role == Some(SemanticsRole::Button);
-    let height = if optical_button
-        || matches!(
-            style.text_box_trim,
-            TextBoxTrim::CapAlphabetic | TextBoxTrim::CapBaseline
-        ) {
-        let locale = tree.root_locale().map(Into::into);
-        let mut style = style.resolve(direction, locale.as_ref(), root_font_size);
-        style.text_overflow = TextOverflow::Clip;
-        style.max_lines = None;
-        if optical_button {
-            style.text_box_trim = TextBoxTrim::CapAlphabetic;
-        }
-        text.measure_intrinsic(
-            (tree.id(), node),
-            content,
-            style,
-            AvailableSpace::Definite(bounds.width),
-            scale,
-        )
-        .1
-    } else {
-        bottom - top
-    };
+        .map(|limit| [metrics.lines, limit]);
+    let overflows = [style.overflow_x, style.overflow_y];
     (lines.is_some_and(|[actual, limit]| actual > limit)
-        || width > bounds.width + TOLERANCE
-        || height > bounds.height + TOLERANCE)
-        .then_some(Measurements::Text {
-            available,
-            measured: [width, height],
-            lines,
-        })
+        || (0..2).any(|axis| {
+            (requires_full_text || overflows[axis] == Overflow::Visible)
+                && metrics.size[axis] > available[axis] + TOLERANCE
+        }))
+    .then_some(Measurements::Text {
+        available,
+        measured: metrics.size,
+        lines,
+    })
 }

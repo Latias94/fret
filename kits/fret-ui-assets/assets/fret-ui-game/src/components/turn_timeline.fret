@@ -1,0 +1,72 @@
+@fret(1)
+import { GameTokens } from "../tokens.fret"
+
+import { GameViewportTokens } from "../themes/desktop.fret"
+
+import { HudLabel, HudTypography } from "./primitives.fret"
+
+import { Faction, faction_ink } from "./scoreboard.fret"
+
+export struct TurnUnit {
+    id: RowKey
+    label: String
+    faction: Faction = .Neutral
+}
+
+export component TurnTimeline(
+    units: List<TurnUnit> = [],
+    active: RowKey? = null,
+    label: String = "Turn order",
+    current_label: String = "Now",
+    ally_label: String = "Ally",
+    enemy_label: String = "Enemy",
+    neutral_label: String = "Neutral",
+    ...root: Props<Layout, Paint, Typography, A11y>,
+) {
+    flow &timeline(
+        dir: .row,
+        wrap: true,
+        skin: HudTypography,
+        gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+        role: .list,
+        a11y_label: label,
+        hit: .none,
+        ...root,
+    ) as export part root: Skin<Paint, Typography, Motion> {
+        for unit, index in units key unit.id {
+            let current = unit.id == active
+            let side = match unit.faction {
+                .Enemy => enemy_label,
+                .Neutral => neutral_label,
+                _ => ally_label,
+            }
+            let ink = faction_ink(unit.faction)
+            col &turn(
+                w: clamp(106dp * $GameViewportTokens.scale, .fit, .unbounded),
+                pad: $GameTokens.space_sm * $GameViewportTokens.scale,
+                gap: $GameTokens.space_xs,
+                bg: current ? $GameTokens.local_row : $GameTokens.panel,
+                border: {
+                    width: $GameTokens.outline_width,
+                    color: current ? $GameTokens.accent : ink,
+                },
+                radius: $GameTokens.radius,
+                role: .listitem,
+                aria_current: current,
+            ) as export part turn: Skin<Paint, Typography, Motion> {
+                row(align_y: .baseline, gap: $GameTokens.space_xs) {
+                    HudLabel(
+                        label: f"{index + 1}",
+                        color: $GameTokens.muted,
+                        font_numeric: .tabular,
+                    )
+                    HudLabel(label: side, color: ink)
+                }
+                HudLabel(label: unit.label, font_weight: 700)
+                if current {
+                    HudLabel(label: current_label, color: $GameTokens.accent)
+                }
+            }
+        }
+    }
+}

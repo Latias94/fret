@@ -783,6 +783,94 @@ fn entering_and_exiting_keep_one_retained_node_and_resume_from_the_live_sample()
 }
 
 #[test]
+fn visible_disabled_branch_retains_its_exit_animation() {
+    let source = r#"@fret(1)
+extern readonly shown: Bool = "shown"
+keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+export component Main() {
+    col(w: 200px, h: 100px) {
+        if shown {
+            frame &panel(w: 80px, h: 30px, disabled: true)
+                @animation(frames: fade, track: "fade", duration: 100ms, curve: .linear, phase: .exit)
+        }
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let shown = store.path("shown");
+    assert!(store.set(shown, true.into()));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let panel = mounted.named_node("panel").unwrap();
+    layout(&mut tree, [200.0, 100.0]);
+    let bounds = tree.bounds(panel).unwrap();
+    assert!(tree.is_painted(panel));
+    assert!(!tree.is_available(panel));
+
+    assert!(store.set(shown, false.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.exit_snapshot_bounds(panel), Some(bounds));
+    assert!(tree.tick_animations(0.05));
+    assert!((opacity(&tree, panel) - 0.5).abs() < 0.001);
+    let _ = tree.tick_animations(0.051);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.kind(panel).is_none());
+}
+
+#[test]
+fn named_exit_tracks_run_concurrently_and_retain_the_node_until_the_longest_finishes() {
+    let source = r#"@fret(1)
+extern readonly shown: Bool = "shown"
+action faded() = "faded"
+action slid() = "slid"
+keyframes fade { from { opacity: 1 } to { opacity: 0; emit faded() } }
+keyframes slide { from { x: 0px } to { x: 36px; emit slid() } }
+export component Main() {
+    col(w: 200px, h: 100px) {
+        if shown {
+            frame &panel(w: 80px, h: 30px)
+                @animation(frames: fade, track: "fade", duration: 100ms, curve: .linear, phase: .exit)
+                @animation(frames: slide, track: "slide", duration: 180ms, curve: .linear, phase: .exit)
+        }
+    }
+}
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let shown = store.path("shown");
+    assert!(store.set(shown, UiValue::Bool(true)));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let panel = mounted.named_node("panel").unwrap();
+    layout(&mut tree, [200.0, 100.0]);
+
+    assert!(store.set(shown, UiValue::Bool(false)));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.is_exiting_snapshot(panel));
+
+    assert!(tree.tick_animations(0.05));
+    assert!((opacity(&tree, panel) - 0.5).abs() < 0.001);
+    assert!((tree.transform(panel).unwrap().translate[0] - 10.0).abs() < 0.001);
+    assert!(tree.pending_actions().is_empty());
+
+    assert!(tree.tick_animations(0.07));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.is_exiting_snapshot(panel));
+    assert_eq!(opacity(&tree, panel), 0.0);
+    assert!((tree.transform(panel).unwrap().translate[0] - 24.0).abs() < 0.001);
+    assert_eq!(actions(&mut tree, &store), [(panel, "faded".into())]);
+
+    assert!(tree.tick_animations(0.059));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.animation_running(panel));
+    assert!(tree.is_exiting_snapshot(panel));
+    assert!(tree.pending_actions().is_empty());
+
+    let _ = tree.tick_animations(0.002);
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.kind(panel).is_none());
+    assert_eq!(actions(&mut tree, &store), [(panel, "slid".into())]);
+}
+
+#[test]
 fn synchronous_exit_publishes_terminal_emit_once_after_interaction_is_revoked() {
     for (duration, reduced_motion) in [("0ms", false), ("1s", true)] {
         let mut tree = UiTree::new();
@@ -940,5 +1028,44 @@ export component Main() {
             "{delivered:?}"
         );
         assert!(!tree.animation_running(panel));
+    }
+}
+
+#[test]
+fn fractional_iterations_stop_at_the_fraction_in_playback_direction() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+keyframes fade { from { opacity: 0.25 } to { opacity: 0.75 } }
+export component Main() {
+    col {
+        row &zero @animation(frames: fade, track: "zero", duration: 1s, iterations: 0.0, fill: .forwards, curve: .linear)
+        row &half @animation(frames: fade, track: "half", duration: 1s, iterations: 0.5, fill: .forwards, curve: .linear)
+        row &repeat @animation(frames: fade, track: "repeat", duration: 1s, iterations: 1.5, fill: .forwards, curve: .linear)
+        row &alternate @animation(frames: fade, track: "alternate", duration: 1s, iterations: 1.5, direction: .alternate, fill: .forwards, curve: .linear)
+    }
+}
+"#,
+    ).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let [zero, half, repeat, alternate] =
+        ["zero", "half", "repeat", "alternate"].map(|name| mount.named_node(name).unwrap());
+
+    assert!(!tree.animation_running(zero));
+    assert_eq!(opacity(&tree, zero), 0.25);
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(opacity(&tree, half), 0.5);
+    assert!(!tree.animation_running(half));
+    assert!(tree.tick_animations(0.75));
+    assert!((opacity(&tree, repeat) - 0.375).abs() < 1e-6);
+    assert!((opacity(&tree, alternate) - 0.625).abs() < 1e-6);
+
+    tree.set_reduced_motion(true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    for node in [half, repeat, alternate] {
+        assert_eq!(opacity(&tree, node), 0.5);
+        assert!(!tree.animation_running(node));
     }
 }

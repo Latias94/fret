@@ -229,7 +229,7 @@ pub enum VirtualRegion {
 }
 
 impl VirtualRegion {
-    pub(in crate::patch) fn for_axes(row_frozen: bool, column_frozen: bool) -> Self {
+    pub(crate) fn for_axes(row_frozen: bool, column_frozen: bool) -> Self {
         match (row_frozen, column_frozen) {
             (true, true) => Self::Corner,
             (true, false) => Self::ColumnHeader,
@@ -298,6 +298,8 @@ pub struct VirtualWindowItem {
 struct WindowData {
     rows: VirtualAxisWindow,
     columns: Option<VirtualAxisWindow>,
+    row_offsets: AxisOffsets,
+    column_offsets: Option<AxisOffsets>,
     items: FxHashMap<(usize, Option<usize>), VirtualWindowItem>,
 }
 
@@ -335,8 +337,175 @@ pub(crate) struct AdmittedWindow {
 }
 
 impl AdmittedWindow {
-    pub(in crate::patch) fn item_count(&self) -> usize {
+    pub(crate) fn item_count(&self) -> usize {
         self.rows.len() * self.columns.as_ref().map_or(1, Vec::len)
+    }
+
+    pub(crate) fn address(&self, ordinal: usize) -> Option<(usize, Option<usize>, VirtualItemKey)> {
+        if let Some(columns) = &self.columns {
+            let width = columns.len();
+            let (row, row_key) = self.rows.get(ordinal.checked_div(width)?)?;
+            let (column, column_key) = columns.get(ordinal % width)?;
+            Some((
+                *row,
+                Some(*column),
+                VirtualItemKey::Cell {
+                    row: row_key.clone(),
+                    column: column_key.clone(),
+                },
+            ))
+        } else {
+            let (row, key) = self.rows.get(ordinal)?;
+            Some((*row, None, VirtualItemKey::Row(key.clone())))
+        }
+    }
+
+    pub(crate) fn ordinal(&self, row: usize, column: Option<usize>) -> Option<usize> {
+        let row = self
+            .rows
+            .binary_search_by_key(&row, |(index, _)| *index)
+            .ok()?;
+        match (&self.columns, column) {
+            (Some(columns), Some(column)) => {
+                let column = columns
+                    .binary_search_by_key(&column, |(index, _)| *index)
+                    .ok()?;
+                Some(row * columns.len() + column)
+            }
+            (None, None) => Some(row),
+            _ => None,
+        }
+    }
+}
+
+/// An immutable prefix of deviations from the estimated size. Construction depends on the
+/// supplied measurements, while a logical offset query never walks the provider's row count.
+#[derive(Debug)]
+struct AxisOffsets {
+    estimate: f64,
+    adjustments: Vec<(usize, f64)>,
+}
+
+impl AxisOffsets {
+    fn new(axis: &VirtualAxisWindow) -> Result<Self, VirtualAdapterError> {
+        let (estimate, mut adjustments) = match &axis.sizes {
+            VirtualAxisSize::Fixed(size) => (f64::from(*size), Vec::new()),
+            VirtualAxisSize::Estimated { estimate, measured } => {
+                let estimate = f64::from(*estimate);
+                (
+                    estimate,
+                    measured
+                        .iter()
+                        .map(|(&index, &size)| (index, f64::from(size) - estimate))
+                        .collect(),
+                )
+            }
+        };
+        adjustments.sort_unstable_by_key(|&(index, _)| index);
+        let mut sum = 0.0;
+        for (_, adjustment) in &mut adjustments {
+            sum += *adjustment;
+            *adjustment = sum;
+        }
+        let offsets = Self {
+            estimate,
+            adjustments,
+        };
+        offsets
+            .at(axis.count, true)
+            .ok_or(VirtualAdapterError::InvalidGeometry)?;
+        Ok(offsets)
+    }
+
+    fn at(&self, index: usize, measured: bool) -> Option<f32> {
+        self.with_estimate(index, measured, None)
+    }
+
+    fn with_estimate(&self, index: usize, measured: bool, estimate: Option<f32>) -> Option<f32> {
+        let count = self
+            .adjustments
+            .partition_point(|&(measured, _)| measured < index);
+        let estimate = estimate.map_or(self.estimate, f64::from);
+        let offset = if measured && count != 0 {
+            estimate * (index - count) as f64
+                + self.estimate * count as f64
+                + self.adjustments[count - 1].1
+        } else {
+            estimate * index as f64
+        } as f32;
+        (offset.is_finite() && offset >= 0.0).then_some(offset)
+    }
+}
+
+impl VirtualAdapterSnapshot {
+    pub(crate) fn payload(&self, row: usize, column: Option<usize>) -> Option<&UiValue> {
+        match &self.data {
+            SnapshotData::Eager(_) if column.is_none() => self.row_at(row),
+            SnapshotData::Eager(_) => None,
+            SnapshotData::Window(window) => Some(&window.item(row, column)?.value),
+        }
+    }
+
+    pub(crate) fn axis_offset(
+        &self,
+        axis: VirtualAxis,
+        index: usize,
+        measured: bool,
+        estimate: Option<f32>,
+    ) -> Option<f32> {
+        match &self.data {
+            SnapshotData::Window(window) => {
+                window.offset_with_estimate(axis, index, measured, estimate)
+            }
+            SnapshotData::Eager(data) if axis == VirtualAxis::Row && index <= data.rows.len() => {
+                let offset = match &data.sizes {
+                    super::VirtualRowSize::Fixed(size) => estimate.unwrap_or(*size) * index as f32,
+                    super::VirtualRowSize::Measured(_) => *data.offsets.get(index)?,
+                };
+                offset.is_finite().then_some(offset)
+            }
+            SnapshotData::Eager(_) => None,
+        }
+    }
+
+    pub(crate) fn axis_size(
+        &self,
+        axis: VirtualAxis,
+        index: usize,
+        measured: bool,
+        estimate: Option<f32>,
+    ) -> Option<f32> {
+        match &self.data {
+            SnapshotData::Window(window) => {
+                let axis = window.axis(axis)?;
+                if index >= axis.count {
+                    return None;
+                }
+                Some(match &axis.sizes {
+                    VirtualAxisSize::Fixed(size) => estimate.unwrap_or(*size),
+                    VirtualAxisSize::Estimated {
+                        estimate: fallback,
+                        measured: sizes,
+                    } => {
+                        let fallback = estimate.unwrap_or(*fallback);
+                        sizes
+                            .get(&index)
+                            .copied()
+                            .filter(|_| measured)
+                            .unwrap_or(fallback)
+                    }
+                })
+            }
+            SnapshotData::Eager(data) if axis == VirtualAxis::Row => {
+                let size = self.row_size(index)?;
+                Some(if matches!(data.sizes, super::VirtualRowSize::Fixed(_)) {
+                    estimate.unwrap_or(size)
+                } else {
+                    size
+                })
+            }
+            SnapshotData::Eager(_) => None,
+        }
     }
 }
 
@@ -426,6 +595,8 @@ impl VirtualWindowSnapshot {
         if let Some(columns) = &columns {
             columns.validate()?;
         }
+        let row_offsets = AxisOffsets::new(&rows)?;
+        let column_offsets = columns.as_ref().map(AxisOffsets::new).transpose()?;
         let mut values = FxHashMap::default();
         let mut targets = super::VirtualWriteTargets::default();
         for mut item in items {
@@ -451,6 +622,8 @@ impl VirtualWindowSnapshot {
             data: Arc::new(WindowData {
                 rows,
                 columns,
+                row_offsets,
+                column_offsets,
                 items: values,
             }),
             geometry: None,
@@ -551,7 +724,7 @@ impl VirtualWindowSnapshot {
         Ok(self)
     }
 
-    pub(in crate::patch) fn grid_placement(
+    pub(crate) fn grid_placement(
         &self,
         admitted: &AdmittedWindow,
         budget: WindowBudget,
@@ -576,6 +749,28 @@ impl VirtualWindowSnapshot {
             VirtualAxis::Row => Some(&self.data.rows),
             VirtualAxis::Column => self.data.columns.as_ref(),
         }
+    }
+
+    /// Returns the logical start of an item, or total content extent at `count`.
+    /// Pass `false` when measurements from this snapshot were made with stale constraints.
+    pub fn axis_offset(&self, axis: VirtualAxis, index: usize, measured: bool) -> Option<f32> {
+        self.offset_with_estimate(axis, index, measured, None)
+    }
+
+    fn offset_with_estimate(
+        &self,
+        axis: VirtualAxis,
+        index: usize,
+        measured: bool,
+        estimate: Option<f32>,
+    ) -> Option<f32> {
+        let offsets = match axis {
+            VirtualAxis::Row => &self.data.row_offsets,
+            VirtualAxis::Column => self.data.column_offsets.as_ref()?,
+        };
+        (index <= self.axis(axis)?.count)
+            .then(|| offsets.with_estimate(index, measured, estimate))
+            .flatten()
     }
 
     /// Returns a supplied row or cell by its logical indices.

@@ -1,0 +1,99 @@
+@fret(1)
+import { StudioTokens } from "./dark.fret"
+
+export theme studio_high_contrast for StudioTokens {
+    surface {
+        viewport = #000000
+        track = #08080A
+        input = #0A0A0D
+        frame = #050506
+        panel = #111114
+        section = #18181D
+        control = #1F1F26
+        hover = #2A2A34
+        pressed = #14141A
+        overlay = #141418
+        selected_secondary = #16333D
+    }
+    text {
+        primary = #FFFFFF
+        secondary = #D8D8E0
+        muted = #B7B7C4
+        disabled = #9A9AA8
+        on_accent = #000000
+    }
+    accent {
+        primary = #66B2FF
+        hover = #8AC5FF
+        active = #529CE8
+        text = #8AC5FF
+        subtle = #1B2938
+    }
+    scrub {
+        fill = #23364B
+    }
+    border {
+        hairline = #52525E
+        subtle = #747484
+        separator = #767686
+        default = #828294
+        control = #A8A8BA
+        strong = #DCDCE8
+        focus = #FFD43B
+    }
+    rim {
+        highlight = #FFFFFF29
+    }
+    picker {
+        marker_dark = #111214
+    }
+    shadow {
+        overlay = #00000000
+    }
+    status {
+        info = #B4DDFF
+        success = #ABF2BD
+        warning = #FFE092
+        danger = #FFBDC3
+        info_tint = #182B3D
+        success_tint = #182820
+        warning_tint = #2D2516
+        danger_tint = #301C23
+    }
+    signal {
+        hdr {
+            accent = #7AC2FF
+            warning = #FFD43B
+            clip = #FF6B6B
+        }
+    }
+    axis {
+        x {
+            ink = #FF9C9A
+            fill = #EF767630
+        }
+        y {
+            ink = #80DA87
+            fill = #6FD0782B
+        }
+        z {
+            ink = #7AC2FF
+            fill = #60A7FA30
+        }
+        w {
+            ink = #CEB2FF
+            fill = #B18CF230
+        }
+    }
+    override {
+        bar = #7EFAEC
+    }
+    keyframe {
+        keyed = #FFD993
+        animated = #91DBFF
+        driven = #E0BBFF
+    }
+    dirty {
+        indicator = #FFAD92
+    }
+}

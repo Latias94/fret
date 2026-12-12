@@ -11,6 +11,111 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, VirtualRowPool, VirtualRowPoolError, parse_blueprint};
 
 #[test]
+fn a_million_bands_with_ten_measurements_keep_only_sparse_runs() {
+    const COUNT: usize = 1_000_000;
+    let mut axis = None;
+    let uniform = allocation_counter::measure(|| {
+        axis = VirtualAxis::new(10 * COUNT, 1, SizeModel::Uniform(32.0));
+    });
+    assert_eq!(uniform.bytes_total, 0);
+    assert_eq!(axis.take().unwrap().total_size(), 320_000_000.0);
+    let measured: [_; 10] = std::array::from_fn(|i| (1 + i * 99_991, (i + 1) as f64 * 0.125));
+    let storage = allocation_counter::measure(|| {
+        let mut sparse = VirtualAxis::new(COUNT, 1, SizeModel::Uniform(32.0)).unwrap();
+        for (row, extra) in measured {
+            assert_eq!(sparse.resize(row, 32.0 + extra), Some(extra));
+        }
+        axis = Some(sparse);
+    });
+    let mut axis = axis.unwrap();
+    assert!(storage.bytes_current < 4_096, "{storage:?}");
+    assert!(storage.bytes_total < 32_768, "{storage:?}");
+    let prefix = |row| {
+        row as f64 * 32.0
+            + measured
+                .iter()
+                .filter(|&&(index, _)| index < row)
+                .map(|&(_, extra)| extra)
+                .sum::<f64>()
+    };
+    for row in (0..COUNT).step_by(391).chain(
+        measured
+            .into_iter()
+            .flat_map(|(index, _)| [index - 1, index, index + 1]),
+    ) {
+        let offset = prefix(row);
+        assert_eq!(axis.prefix(row), offset);
+        assert_eq!(axis.lookup(offset), row);
+        assert_eq!(axis.lookup(prefix(row + 1) - 0.0625), row);
+    }
+    assert_eq!(axis.total_size(), prefix(COUNT));
+    assert_eq!(axis.lookup(prefix(COUNT)), COUNT);
+    for (row, extra) in measured {
+        assert_eq!(axis.resize(row, 32.0), Some(-extra));
+    }
+    assert_eq!(axis.total_size(), 32_000_000.0);
+    println!(
+        "one million bands, ten measured: {} bytes retained, {} bytes allocated",
+        storage.bytes_current, storage.bytes_total
+    );
+}
+
+#[test]
+fn rebasing_preserves_fractional_viewport_and_band_edges_past_thirty_two_million() {
+    let row = 1_000_001;
+    let axis = VirtualAxis::new(row + 1_000, 1, SizeModel::Uniform(32.125)).unwrap();
+    let edge = axis.prefix(row);
+    let scroll = edge + 0.0625;
+    assert!(edge > 32_000_000.0);
+    assert_eq!(axis.lookup(scroll), row);
+    assert_eq!(edge as f32, scroll as f32);
+    let (origin, local_scroll) = VirtualAxis::rebase_scroll(scroll);
+    assert_eq!(origin % 4_096.0, 0.0);
+    assert!((0.0..4_096.0).contains(&local_scroll));
+    assert_eq!(local_scroll - axis.local_prefix(row, origin), 0.0625);
+    assert_eq!(axis.local_prefix(row + 1, origin) - local_scroll, 32.0625);
+    assert_eq!(VirtualAxis::rebase_scroll(131_071.75), (0.0, 131_071.75));
+    assert_eq!(VirtualAxis::rebase_scroll(131_072.25), (131_072.0, 0.25));
+}
+
+#[test]
+fn branch_summaries_keep_a_representable_tail_after_a_large_band() {
+    let large = (1_u64 << 53) as f64;
+    let mut sizes = SegmentTree::new(vec![large, 1.0, 0.75, 1.0]).unwrap();
+    assert_eq!(sizes.total(), large + 2.0);
+    assert_eq!(sizes.lookup(large), 2);
+    assert_eq!(sizes.prefix(sizes.lookup(large)), large);
+    assert_eq!(sizes.lookup(large + 2.0), 4);
+    assert_eq!(sizes.resize(3, 2.0), Some(1.0));
+    assert_eq!(sizes.total(), large + 4.0);
+    assert_eq!(sizes.lookup(large + 2.0), 3);
+}
+
+#[test]
+fn dense_variable_bands_bulk_build_and_resize_single_runs_without_allocating() {
+    const COUNT: usize = 4097;
+    let mut sizes = None;
+    let builds = allocation_counter::measure(|| {
+        sizes = SegmentTree::new((0..COUNT).map(|index| 12.0 + (index % 2) as f64).collect());
+    });
+    let mut sizes = sizes.unwrap();
+    assert!(builds.count_total < (COUNT / 2) as u64, "{builds:?}");
+    assert_eq!(sizes.len(), COUNT);
+    assert_eq!(sizes.total(), 51_212.0);
+    assert_eq!(sizes.lookup(sizes.prefix(4096)), 4096);
+    let band = 2048;
+    let updates = allocation_counter::measure(|| {
+        for _ in 0..64 {
+            assert_eq!(sizes.resize(band, 14.0), Some(2.0));
+            assert_eq!(sizes.total(), 51_214.0);
+            assert_eq!(sizes.lookup(sizes.prefix(band + 1)), band + 1);
+            assert_eq!(sizes.resize(band, 12.0), Some(-2.0));
+        }
+    });
+    assert_eq!(updates.count_total, 0, "{updates:?}");
+}
+
+#[test]
 fn scrolls_to_bands_with_item_alignment_and_clamps_page_offsets() {
     let axis = VirtualAxis::new(
         7,

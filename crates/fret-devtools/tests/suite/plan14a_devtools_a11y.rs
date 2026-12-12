@@ -223,7 +223,8 @@ fn accessibility_details_are_only_published_when_visible() {
 
 #[test]
 fn conditionally_mounted_disabled_details_rebind_and_project() {
-    let skin = SKIN.replace(
+    let source = SKIN.replace("\r\n", "\n");
+    let skin = source.replace(
         r#"col &details(h: 20dp) as part accessibility_details {
                     text(elements?.accessibility?.role ?? "")
                 }"#,
@@ -231,6 +232,7 @@ fn conditionally_mounted_disabled_details_rebind_and_project() {
                     frame &details(disabled: true) as part accessibility_details
                 }"#,
     );
+    assert_ne!(skin, source);
     let mut scene = Scene::new();
     scene.open(&skin);
     assert_eq!(scene.accessibility(), &UiValue::Null);

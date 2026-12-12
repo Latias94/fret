@@ -1,0 +1,43 @@
+@fret(1)
+export tokens StudioDensityTokens as studio_density {
+    density {
+        row: Length = 24px
+        input: Length = 22px
+        section: Length = 26px
+        chrome: Length = 28px
+        status: Length = 22px
+    }
+    control {
+        height: Length = $studio_density.density.row
+    }
+}
+
+export theme compact for StudioDensityTokens {
+    density {
+        row = 20px
+        input = 20px
+        section = 24px
+        chrome = 26px
+        status = 20px
+    }
+}
+
+export theme studio_comfortable for StudioDensityTokens {
+    density {
+        row = 28px
+        input = 26px
+        section = 30px
+        chrome = 32px
+        status = 24px
+    }
+}
+
+export theme touch for StudioDensityTokens {
+    density {
+        row = 32px
+        input = 30px
+        section = 34px
+        chrome = 36px
+        status = 28px
+    }
+}

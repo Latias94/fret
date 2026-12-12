@@ -1535,6 +1535,10 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
 
 fn shared_definition_matches(d: &TagDescriptor, p: &PropertyDescriptor, common: PropType) -> bool {
     let kind_matches = p.kind == property_kind(common)
+        || matches!(common, PropType::Text | PropType::Enum(_))
+            && d.variants
+                .iter()
+                .any(|variant| variant.id == p.kind && variant.kind == VariantKind::Enum)
         || matches!(p.kind.as_str(), "Size" | "List<TrackSize>")
             && effective::lowering_type(&d.key, &p.key) == Some(p.kind.as_str())
         || match (p.key.as_str(), &d.key[..]) {
@@ -1905,13 +1909,56 @@ fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
     }
 }
 
+fn enum_variant_id(name: &str, existing: &BTreeSet<String>) -> String {
+    let mut id = String::new();
+    for segment in name.split(['-', '_']).filter(|part| !part.is_empty()) {
+        let mut chars = segment.chars();
+        if let Some(first) = chars.next() {
+            id.extend(first.to_uppercase());
+            id.push_str(chars.as_str());
+        }
+    }
+    if id.is_empty() || builtin_kind(&id) || existing.contains(&id) {
+        id.push_str("Choice");
+    }
+    id
+}
+
 impl TagSpec {
     /// Projects the effective authoring contract from a host registration.
     pub fn descriptor(&self, package: &str, contract: u32, behavior: &str) -> TagDescriptor {
+        let types = self.record_types();
+        let mut type_ids: BTreeSet<String> = types.iter().map(|ty| ty.id.clone()).collect();
+        let mut variants = Vec::new();
+        let emit_enum_variants = !matches!(package, "fret" | "fret-data");
         let mut properties = self
             .properties()
             .filter(|p| !effective::is_reserved_property(p.name))
-            .map(|p| project_property(self.tag, p))
+            .map(|p| {
+                let mut descriptor = project_property(self.tag, p);
+                if emit_enum_variants
+                    && let PropType::Enum(cases) = p.kind
+                    && !cases.is_empty()
+                {
+                    let id = enum_variant_id(p.name, &type_ids);
+                    type_ids.insert(id.clone());
+                    variants.push(VariantDescriptor {
+                        id: id.clone(),
+                        kind: VariantKind::Enum,
+                        cases: cases
+                            .iter()
+                            .map(|&name| VariantCaseDescriptor {
+                                name: name.into(),
+                                payload: None,
+                                fields: None,
+                            })
+                            .collect(),
+                        tag_field: None,
+                    });
+                    descriptor.kind = id;
+                }
+                descriptor
+            })
             .collect::<Vec<_>>();
         let locals = properties
             .iter()
@@ -1922,7 +1969,7 @@ impl TagSpec {
                 .filter(|p| !locals.contains(p.name))
                 .map(|p| project_property(self.tag, p)),
         );
-        for coercion in self.property_coercions {
+        for coercion in self.property_coercions.iter().chain(self.scalar_coercions) {
             let mut property = project_property(
                 self.tag,
                 PropSpec::new(coercion.property, coercion.conversion.source_kind()),
@@ -2179,7 +2226,7 @@ impl TagSpec {
             properties,
             positional: effective::builtin_positional(self.tag).map(str::to_owned),
             forward_groups,
-            variants: Vec::new(),
+            variants,
             slots: Vec::new(),
             ports,
             parts,
@@ -2198,12 +2245,13 @@ impl TagSpec {
                 restore: reset.restore.iter().map(|value| (*value).into()).collect(),
             }),
             material_uniforms: Vec::new(),
-            types: self.record_types(),
+            types,
             assets: Vec::new(),
             directives: Vec::new(),
             property_coercions: self
                 .property_coercions
                 .iter()
+                .chain(self.scalar_coercions)
                 .map(|spec| PropertyCoercionDescriptor {
                     property: spec.property.into(),
                     runtime: spec.runtime.into(),

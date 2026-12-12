@@ -44,6 +44,7 @@ rom_tags! {
 pub(super) const NODE_COMPONENT: u16 = 1;
 pub(super) const NODE_TEXT: u16 = 1 << 1;
 pub(super) const NODE_SECRET: u16 = 1 << 2;
+pub(super) const FILL_RELAY: u16 = 1;
 
 pub(super) const MOTION_EXIT: u16 = 1 << 0;
 pub(super) const MOTION_INFINITE: u16 = 1 << 1;
@@ -127,14 +128,17 @@ pub(super) struct Record {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct OutputSite {
     pub(super) ty: u16,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Owner {
     pub(super) id: u16,
     pub(super) name: u32,
+    pub(super) record_bytes: usize,
     pub(super) records: Vec<Record>,
     pub(super) bindings: Vec<Binding>,
     pub(super) outputs: BTreeMap<u16, OutputSite>,
@@ -157,6 +161,7 @@ impl Owner {
         if count == 0 || count > reader.0.len() / 20 {
             return Err(INVALID);
         }
+        let before_records = reader.0.len();
         let mut records = Vec::new();
         records.try_reserve_exact(count).map_err(|_| QUOTA)?;
         let mut words = Vec::new();
@@ -243,6 +248,7 @@ impl Owner {
                 site_ordinal += 1;
             }
         }
+        let record_bytes = before_records - reader.0.len();
         let bindings: Vec<Binding> = reader
             .take(bindings, 20)?
             .0
@@ -283,6 +289,7 @@ impl Owner {
         let mut owner = Self {
             id,
             name,
+            record_bytes,
             records,
             bindings,
             outputs,
@@ -485,6 +492,7 @@ pub(super) fn literal_text(bundle: &FretBundle, id: u32) -> Option<&str> {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct MotionTrack {
     pub(super) duration_ms: f32,
     pub(super) delay_ms: f32,
@@ -516,12 +524,14 @@ impl MotionTrack {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct KeyframePoint {
     pub(super) record: usize,
     pub(super) position: f32,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Skin {
     pub(super) owner: u16,
     pub(super) parameters: Vec<SkinParameter>,
@@ -531,6 +541,7 @@ pub(super) struct Skin {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct SkinParameter {
     pub(super) slot: u16,
     pub(super) ty: u16,
@@ -578,6 +589,7 @@ impl Skin {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Templates {
     pub(super) symbol_limit: u32,
     pub(super) owners: BTreeMap<u16, Owner>,
@@ -936,7 +948,20 @@ pub(super) struct Override {
     pub(super) part: (u64, u64),
     pub(super) caps: u8,
     pub(super) peak: u8,
+    pub(super) guards: BTreeMap<u32, OverrideGuard>,
     pub(super) owner: Owner,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OverrideGuard {
+    required: u16,
+    forbidden: u16,
+}
+
+impl OverrideGuard {
+    pub(super) fn matches(self, pseudo: u16) -> bool {
+        pseudo & self.required == self.required && pseudo & self.forbidden == 0
+    }
 }
 
 pub(super) fn overrides(bundle: &FretBundle) -> Result<Vec<Override>, LoadError> {
@@ -955,15 +980,26 @@ pub(super) fn overrides(bundle: &FretBundle) -> Result<Vec<Override>, LoadError>
         if peak > 4 || usize::from(peak) > tracks || (tracks != 0 && peak == 0) {
             return Err(LoadError::ModPolicyOrBoundsViolation);
         }
+        let mut guards = BTreeMap::new();
         for b in reader.take(r.count(20)?, 8)?.0.as_chunks::<8>().0 {
             let b = SafeBytes(b);
-            if (b.short(0)? | b.short(2)?) >= (1 << 15)
-                || bundle.dag(b.word(4)?).is_none_or(|dag| {
+            let required = b.short(0)?;
+            let forbidden = b.short(2)?;
+            let dag = b.word(4)?;
+            if (required | forbidden) >= (1 << 15)
+                || bundle.dag(dag).is_none_or(|dag| {
                     dag.owner != owner_id || dag.result_ty != fret_loader::TY_BOOL_ID
                 })
             {
                 return Err(INVALID);
             }
+            guards.insert(
+                dag,
+                OverrideGuard {
+                    required,
+                    forbidden,
+                },
+            );
         }
         let tracks = read_tracks(&mut reader, tracks, BundleRole::Mod)?;
         let mut owner = Owner::read(
@@ -992,6 +1028,7 @@ pub(super) fn overrides(bundle: &FretBundle) -> Result<Vec<Override>, LoadError>
             part: (r.quad(0)?, r.quad(8)?),
             caps,
             peak,
+            guards,
             owner,
         });
     }

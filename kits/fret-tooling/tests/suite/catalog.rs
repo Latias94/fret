@@ -46,7 +46,14 @@ catalog = "controls/scrubber.fret-controls.json"
     };
     let catalog = load(None).unwrap();
     assert!(catalog.descriptors().get("timeline", "Scrubber").is_some());
-    assert!(catalog.tags().iter().any(|tag| tag.tag == "scrubber"));
+    assert_eq!(
+        TagScope::default()
+            .resolve(catalog.descriptors(), "headless::Scrubber")
+            .unwrap()
+            .unwrap()
+            .key,
+        "Scrubber"
+    );
     let replacement = load(Some(Path::new("replacement.json"))).unwrap();
     assert!(
         replacement
@@ -138,45 +145,78 @@ fn project_catalog_rejects_malformed_content_and_controller_collisions() {
 }
 
 #[test]
-fn runtime_catalog_snapshots_preserve_types_and_survive_many_hot_edits() {
-    use fret_data::schema::PropType;
+fn catalog_snapshots_preserve_types_and_survive_many_hot_edits() {
+    use fret_data::schema::{PropertyCoercion, PropertyCoercionDescriptor};
     use std::path::Path;
 
-    let project = |name: &str| {
+    let mut contract = scrubber();
+    let mut property = contract.properties[1].clone();
+    for (key, kind) in [
+        ("custom-label", "String"),
+        ("dial_rotation", "Angle"),
+        ("settle", "Duration"),
+        ("settle_ms", "Number"),
+        ("glyph", "Asset"),
+        ("increment", "Increment"),
+    ] {
+        property.key = key.into();
+        property.kind = kind.into();
+        contract.properties.push(property.clone());
+    }
+    let variant = serde_json::json!({
+        "id": "Increment", "kind": "enum", "cases": [{"name": "fine"}, {"name": "coarse"}]
+    });
+    contract
+        .variants
+        .push(serde_json::from_value(variant).unwrap());
+    let event = serde_json::json!({
+        "key": "commit", "owner": "root", "payload": {"kind": "fields", "fields": [
+            {"name": "value", "type": "Number", "nullable": false},
+            {"name": "from_drag", "type": "Bool", "nullable": false}
+        ]}
+    });
+    contract.events.push(serde_json::from_value(event).unwrap());
+    contract
+        .property_coercions
+        .push(PropertyCoercionDescriptor {
+            property: "settle".into(),
+            runtime: "settle_ms".into(),
+            conversion: PropertyCoercion::DurationToMs,
+        });
+
+    let project = |contract: &TagDescriptor| {
         ProjectCatalog::load(None, Some(Path::new("controls.json")), |_| {
-            Ok(scrubber_json().replace("Scrubber", name).replace(
-                r#""properties": ["#,
-                r#""properties": [{"key":"custom-label","type":"String","nullable":true,"modes":["fixed"],"forward":false,"effects":["control"]},"#,
-            ))
+            Ok(contract.canonical_json())
         })
         .unwrap()
     };
-    let original = project("Scrubber");
-    let runtime = original
-        .tags()
-        .iter()
-        .find(|tag| tag.tag == "scrubber")
-        .unwrap();
+    let original = project(&contract);
+    let descriptor = original.descriptors().get("timeline", "Scrubber").unwrap();
     assert_eq!(
-        runtime
-            .properties()
-            .find(|prop| prop.name == "custom-label")
+        descriptor
+            .properties
+            .iter()
+            .find(|prop| prop.key == "custom-label")
             .unwrap()
             .kind,
-        PropType::Value(fret_data::ValueKind::Str)
+        "String"
     );
+    let mut changed = contract.clone();
     for index in 0..1025 {
-        let name = format!("Scrubber{index}");
-        let edited = project(&name);
+        changed.key = format!("Scrubber{index}");
+        let edited = project(&changed);
+        let reloaded = edited.descriptors().get("timeline", &changed.key).unwrap();
+        assert_eq!(reloaded.canonical_json(), changed.canonical_json());
         assert!(
             edited
-                .tags()
-                .iter()
-                .any(|tag| tag.tag == name.to_ascii_lowercase())
+                .descriptors()
+                .get("timeline", &changed.key.to_ascii_lowercase())
+                .is_none()
         );
-        assert!(!edited.tags().iter().any(|tag| tag.tag == "scrubber"));
+        assert!(edited.descriptors().get("timeline", "Scrubber").is_none());
     }
-    assert_eq!(runtime.tag, "scrubber");
+    assert_eq!(descriptor.key, "Scrubber");
+    assert_eq!(descriptor.canonical_json(), contract.canonical_json());
 }
 
 fn scrubber_json() -> &'static str {

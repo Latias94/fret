@@ -349,6 +349,7 @@ impl MountedBlueprint {
                 ..MountOptions::default()
             },
             VirtualAdapters::default(),
+            true,
         )
         .map_err(|error| program.source.attach_error_source(error.into()))?;
         mount.theme_overrides = ThemeOverrides::Linked(themes.iter().cloned().collect());

@@ -1,8 +1,6 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { AppDensityTokens } from "../themes/comfortable.fret"
-
 import { Icon, Icons } from "@fret_ui/icons"
 
 import { AppControl } from "./button.fret"
@@ -35,7 +33,7 @@ component CommandRow(item: CommandItem, ...root: Props<Layout, Paint, Typography
     ) as export part option: Skin<Paint, Typography> {
         on click => emit self::select(item.id)
         col(w: 1fr, gap: 2px) {
-            text(item.label, w: 1fr, truncate: true, selectable: false)
+            text(item.label, w: 100%, truncate: true, selectable: false)
                 as export part option_label: Skin<Paint, Typography>
             if let detail = item.detail {
                 text(
@@ -62,14 +60,18 @@ component RegisteredCommandRow() {
     row(w: 100%, skin: OptionSkin, align_y: .center, gap: $AppTokens.space.sm)
         as export part option: Skin<Paint, Typography> {
         text("", w: 1fr, truncate: true, selectable: false)
-            as export part option_label: Skin<Paint, Typography>
+            as export part option_label: Skin<Paint, Typography> {
+            when .disabled { color: $AppTokens.text.disabled }
+        }
         text(
             "",
             color: $AppTokens.text.secondary,
             direction: .ltr,
             font_size: $AppTokens.font.size_xs,
             selectable: false,
-        ) as export part shortcut: Skin<Paint, Typography>
+        ) as export part shortcut: Skin<Paint, Typography> {
+            when .disabled { color: $AppTokens.text.disabled }
+        }
     }
 }
 
@@ -80,24 +82,17 @@ skin CommandPaletteModalSkin {
 
 component CommandPaletteSurface(
     embedded: Bool,
-    is_open: Bool,
     title: String,
     backdrop_blur: Length,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     event dismiss()
-    col &host(w: 100%, gap: $AppTokens.space.sm, ...root, backdrop_blur: backdrop_blur)
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    col(w: 100%, gap: $AppTokens.space.sm, ...root, backdrop_blur: backdrop_blur)
+        as export part root: Skin<Paint> {
         slot trigger
         if embedded {
-            col(
-                key: "command_palette_panel",
-                w: 100%,
-                display: is_open ? .auto : .none,
-                skin: OverlaySurfaceSkin,
-                a11y_label: title,
-            ) as export part content: Skin<Paint, Typography> {
+            col(key: "command_palette_panel", w: 100%, skin: OverlaySurfaceSkin, a11y_label: title)
+                as export part content: Skin<Paint, Typography> {
                 on dismiss => emit self::dismiss()
                 slot panel
             }
@@ -105,11 +100,10 @@ component CommandPaletteSurface(
             col(
                 key: "command_palette_panel",
                 w: clamp(0dp, 416dp, 100vw),
-                display: is_open ? .auto : .none,
                 skin: CommandPaletteModalSkin,
                 a11y_label: title,
                 anchor: .center,
-            ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
+            ) as export part content: Skin<Paint, Typography> {
                 on dismiss => emit self::dismiss()
                 slot panel
             }
@@ -163,12 +157,7 @@ component CommandPalettePanel(
             as export part empty: Skin<Paint, Typography>
         for candidate in active_adapters key 0 {
             if let window = candidate {
-                for item in @virtual(
-                    window,
-                    extent: $AppDensityTokens.control.row_height,
-                    capacity: 64,
-                    overscan: 4,
-                ) {
+                for item in @virtual(window, extent: 28px, capacity: 64, overscan: 4) {
                     CommandRow(item: item) as export part option = option {
                         export part option_label = option_label
                         export part shortcut = shortcut
@@ -213,7 +202,6 @@ export component CommandPalette(
     let result_matches = matches ?? (query == "" ? rows : empty_items)
     CommandPaletteSurface(
         embedded: presentation == "embedded",
-        is_open: open,
         title: title,
         backdrop_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
         ...root,
@@ -261,7 +249,7 @@ export component CommandPalette(
                 export part option_label = option_label
                 export part shortcut = shortcut
                 on select(key) => emit self::select(key)
-                fill results {
+                fill results(relay: true) {
                     slot results(search_query: query, matches: result_matches) {
                         for item in matches ?? rows key item.id {
                             CommandRow(item: item) as export part option = option {

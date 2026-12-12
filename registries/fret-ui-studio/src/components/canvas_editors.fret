@@ -13,6 +13,7 @@ export(package) component StudioCanvas(
     label: String,
     focusable: Bool = true,
     mount_key: String? = null,
+    feedback_key: String? = null,
     canvas_cursor: CanvasCursor = .Auto,
     ...root: Props<Layout, Paint, A11y>,
 ) {
@@ -34,8 +35,14 @@ export(package) component StudioCanvas(
             ) as export part canvas: Skin<Paint>
         }
         slot overlay
-        frame(w: 1fr, h: 1fr, hit: .none, a11y: .decorative, skin: CanvasFocusSkin)
-            @visual_from(&canvas, .focus_visible) {}
+        frame(
+            key: feedback_key,
+            w: 1fr,
+            h: 1fr,
+            hit: .none,
+            a11y: .decorative,
+            skin: CanvasFocusSkin,
+        ) @visual_from(&canvas, .focus_visible) {}
     }
 }
 

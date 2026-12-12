@@ -278,7 +278,7 @@ impl DataStore {
     }
 
     fn check_inspection_write_route(&self, path: PathId) -> Result<(), InspectionWriteError> {
-        if !self.is_writable(path) {
+        if !self.is_writable(path) || self.privacy(path) == Some(crate::PathPrivacy::Secret) {
             return Err(InspectionWriteError::ReadOnly);
         }
         let source = self.row_source_path(path);

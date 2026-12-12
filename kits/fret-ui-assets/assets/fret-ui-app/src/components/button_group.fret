@@ -1,0 +1,21 @@
+@fret(1)
+import { AppTokens } from "../themes/light.fret"
+
+export component ButtonGroup(
+    label: String = "Actions",
+    orientation: String = "horizontal",
+    disabled: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    flow(
+        dir: orientation == "vertical" ? .col : .row,
+        gap: $AppTokens.space.xs,
+        cross_stretch: true,
+        ...root,
+        role: .group,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part root: Skin<Layout, Paint> {
+        slot
+    }
+}

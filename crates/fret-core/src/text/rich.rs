@@ -1,10 +1,137 @@
-use std::{ops::Range, sync::Arc};
+use std::{collections::BinaryHeap, ops::Range, sync::Arc};
 
 use fret_render::{Color, Rect, TextureId, UvRect};
+use parley::Affinity;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{InlineBox, RichText};
+use super::{
+    FontFeatureSettings, FontStyle, FontVariationSettings, FontWeight, InlineBox, RichText,
+    TextSpan, geometry::DisplayMap,
+};
 use crate::{DirtyFlags, NodeId, NodeKind, UiTree};
+
+#[derive(PartialEq)]
+pub(super) struct LayoutSpan<'a> {
+    pub range: Range<usize>,
+    pub family: Option<&'a str>,
+    pub style: Option<FontStyle>,
+    pub size: Option<f32>,
+    pub letter_spacing: Option<f32>,
+    pub weight: Option<FontWeight>,
+    pub variations: Option<&'a FontVariationSettings>,
+    pub features: Option<&'a FontFeatureSettings>,
+}
+
+impl RichText {
+    pub(super) fn spans_in_display<'a>(
+        &'a self,
+        map: Option<&DisplayMap>,
+        len: usize,
+    ) -> impl Iterator<Item = (Range<usize>, &'a TextSpan)> {
+        self.spans.iter().filter_map(move |span| {
+            self.text.get(span.range.clone())?;
+            if span.range.is_empty() {
+                return None;
+            }
+            let range = map.map_or_else(
+                || span.range.clone(),
+                |map| {
+                    map.display_byte(span.range.start, Affinity::Downstream)
+                        ..map.display_byte(span.range.end, Affinity::Upstream)
+                },
+            );
+            let range = range.start..range.end.min(len);
+            (!range.is_empty()).then_some((range, span))
+        })
+    }
+
+    pub(super) fn layout_spans<'a>(
+        &'a self,
+        map: Option<&DisplayMap>,
+        len: usize,
+    ) -> impl Iterator<Item = LayoutSpan<'a>> {
+        self.spans_in_display(map, len).filter_map(|(range, span)| {
+            let shape = LayoutSpan {
+                range,
+                family: span.font_family.as_deref(),
+                style: span.font_style,
+                size: span.size.filter(|size| size.is_finite() && *size > 0.0),
+                letter_spacing: span.letter_spacing.filter(|spacing| spacing.is_finite()),
+                weight: span.weight,
+                variations: span.font_variations.as_ref(),
+                features: span.font_features.as_ref(),
+            };
+            (shape.family.is_some()
+                || shape.style.is_some()
+                || shape.size.is_some()
+                || shape.letter_spacing.is_some()
+                || shape.weight.is_some()
+                || shape.variations.is_some()
+                || shape.features.is_some())
+            .then_some(shape)
+        })
+    }
+
+    pub(super) fn same_shape(&self, other: &Self) -> bool {
+        self.inline_boxes == other.inline_boxes
+            && self
+                .layout_spans(None, self.text.len())
+                .eq(other.layout_spans(None, other.text.len()))
+    }
+}
+
+/// Sweeps source ranges once, retaining the latest active declaration for each property.
+pub(super) fn span_segments<'a, T: 'a, const N: usize>(
+    spans: impl Iterator<Item = (Range<usize>, &'a T)>,
+    properties: impl Fn(&T) -> [bool; N],
+    mut segment: impl FnMut(Range<usize>, [Option<&'a T>; N]),
+) {
+    let mut spans: SmallVec<[_; 8]> = spans
+        .enumerate()
+        .filter_map(|(index, (range, span))| {
+            let present = properties(span);
+            present
+                .contains(&true)
+                .then_some((range, index, span, present))
+        })
+        .collect();
+    let mut edges: SmallVec<[usize; 16]> = spans
+        .iter()
+        .flat_map(|(range, ..)| [range.start, range.end])
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    spans.sort_unstable_by_key(|(range, ..)| range.start);
+    let spans_by_index = spans;
+    let mut spans = spans_by_index.iter().peekable();
+    let mut active: [BinaryHeap<(usize, usize, usize)>; N] =
+        std::array::from_fn(|_| BinaryHeap::new());
+    // Heap entries carry the original author order and the sorted span index.
+    let mut sorted = 0;
+    for pair in edges.windows(2) {
+        let byte = pair[0];
+        while let Some((range, index, _, present)) =
+            spans.next_if(|(range, ..)| range.start <= byte)
+        {
+            for (heap, present) in active.iter_mut().zip(present) {
+                if *present {
+                    heap.push((*index, range.end, sorted));
+                }
+            }
+            sorted += 1;
+        }
+        segment(
+            byte..pair[1],
+            active.each_mut().map(|heap| {
+                while heap.peek().is_some_and(|&(_, end, _)| end <= byte) {
+                    heap.pop();
+                }
+                heap.peek().map(|&(_, _, slot)| spans_by_index[slot].2)
+            }),
+        );
+    }
+}
 
 /// A localized prompt slot. Its identity and dimensions belong to the layout;
 /// its atlas region or keycap caption can change independently.
@@ -159,19 +286,18 @@ impl UiTree {
         {
             return false;
         }
-        let style = self.text_styles.entry(id).expect("live node").or_default();
+        let Some(entry) = self.text_styles.entry(id) else {
+            return false;
+        };
+        let style = entry.or_default();
         let paints = style.inline_token_paints.as_deref().unwrap_or_default();
         if let Some(index) = paints.iter().position(|paint| paint.slot == slot) {
             if paints[index].visual == visual {
                 return false;
             }
-            Arc::make_mut(
-                style
-                    .inline_token_paints
-                    .as_mut()
-                    .expect("paint slot exists"),
-            )[index]
-                .visual = visual;
+            if let Some(paints) = &mut style.inline_token_paints {
+                Arc::make_mut(paints)[index].visual = visual;
+            }
         } else {
             let mut paints = paints.to_vec();
             paints.push(RichTokenPaint { slot, visual });

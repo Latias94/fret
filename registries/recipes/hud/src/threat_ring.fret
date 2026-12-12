@@ -37,6 +37,7 @@ export component ThreatRing(
         for index in threat_slots key index {
             let threat: ThreatDirection? = index < len(threats) ? threats[index] : null
             frame(
+                key: f"hud-threat-{index}",
                 item_key: index,
                 size: .fill,
                 transform: { rotate: threat?.angle ?? 0deg },

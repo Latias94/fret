@@ -1,6 +1,7 @@
 use fret_render::{
-    AxisStretchMode, Color, DrawCmd, DrawList, NineSliceInsets, NineSliceStyle, Rect,
-    SpriteRadialFill, TextureFit, TextureId, TexturePaint, UiSurface, UvRect,
+    AxisStretchMode, BorderColors, BorderWidths, Color, DamageRegion, DrawCmd, DrawList,
+    NineSliceInsets, NineSliceStyle, QuadDecoration, QuadPaint, Rect, SpriteRadialFill, TextureFit,
+    TextureId, TexturePaint, TextureSampling, UiSurface, UvRect, font_resolver,
     map_sprite_local_to_uv,
 };
 use fret_wgpu::{TextureSamplerDesc, UiPassState, WgpuUiRenderer, ortho_projection};
@@ -14,6 +15,159 @@ const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 const WHITE: [u8; 4] = [255; 4];
+
+#[test]
+fn rendering_hooks_match_cpu_and_gpu_at_atlas_edges_and_border_miters() {
+    use fret_cpu::{CpuPixelFormat, CpuTarget, CpuTexture, CpuUiRenderer};
+    use fret_wgpu::PassTargetKey;
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let id = TextureId(1);
+    let colors = [RED, GREEN, BLUE, WHITE];
+    let texels: Vec<u8> = colors.into_iter().chain(colors).flatten().collect();
+    let atlas = texture(
+        &device,
+        4,
+        2,
+        FORMAT,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    put(&queue, &atlas, &texels);
+    renderer
+        .register_external_texture(id, texture_desc(&atlas))
+        .unwrap();
+
+    let mut list = DrawList::new();
+    let [left, right, top, bottom] = colors.map(|[r, g, b, a]| Color::from_srgb8(r, g, b, a));
+    let decoration = list.push_decoration(&QuadDecoration {
+        border_colors: Some(BorderColors {
+            left,
+            right,
+            top,
+            bottom,
+        }),
+        ..QuadDecoration::default()
+    });
+    list.push_quad(
+        Rect::new(12.0, 10.0, 104.0, 48.0),
+        Color::from_srgb8(20, 24, 32, 255),
+        BorderWidths([4.0, 8.0, 10.0, 6.0]),
+        1.0,
+        QuadPaint {
+            decoration: Some(decoration),
+            ..QuadPaint::default()
+        },
+    );
+    // Reverse the fractional atlas range. The first and last texels overlap it only partly.
+    let uv = UvRect {
+        u0: 0.79,
+        u1: 0.21,
+        ..UvRect::FULL
+    };
+    let nearest = TexturePaint {
+        sampling: TextureSampling::Nearest,
+        ..TexturePaint::default()
+    };
+    for (row, push) in [DrawList::push_sprite, DrawList::push_external_texture_paint]
+        .into_iter()
+        .enumerate()
+    {
+        let y = 66.0 + 22.0 * row as f32;
+        push(
+            &mut list,
+            Rect::new(12.0, y, 32.0, 16.0),
+            id,
+            uv,
+            Color::WHITE,
+            TexturePaint::default(),
+        );
+        push(
+            &mut list,
+            Rect::new(48.0, y, 32.0, 16.0),
+            id,
+            uv,
+            Color::WHITE,
+            nearest,
+        );
+    }
+    for bounds in [
+        Rect::new(88.0, 66.0, 20.0, 16.0),
+        Rect::new(110.0, 66.0, 2.0, 5.0),
+    ] {
+        list.push_fitted_sprite(
+            bounds,
+            id,
+            UvRect::FULL,
+            Color::WHITE,
+            nearest,
+            TextureFit::ScaleDown,
+        );
+    }
+    let mut state = renderer.create_pass_state();
+    renderer
+        .prepare(&mut state, &queue, &list, target, SURFACE)
+        .unwrap();
+    let gpu = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        &state,
+        [projection()],
+        (target, None),
+    );
+
+    let mut cpu = CpuUiRenderer::new();
+    cpu.register_texture(id, CpuTexture::from_rgba8(4, 2, &texels).unwrap());
+    let mut bytes = vec![0; gpu.len() * 4];
+    cpu.render(
+        &list,
+        CpuTarget {
+            pixels: &mut bytes,
+            width: SIDE,
+            height: SIDE,
+            stride: SIDE as usize * 4,
+            format: CpuPixelFormat::Rgba8Srgb,
+            scale_factor: 1.0,
+        },
+        DamageRegion::FULL,
+        &font_resolver(|_| None),
+    )
+    .unwrap();
+    let cpu = bytes.as_chunks::<4>().0;
+    let diff: Vec<[u8; 4]> = gpu
+        .iter()
+        .zip(cpu)
+        .map(|(a, b)| std::array::from_fn(|i| a[i].abs_diff(b[i])))
+        .collect();
+    super::paint_slots::write_parity_artifacts("render-hooks", &gpu, cpu, &diff);
+
+    for ([x, y], color) in [
+        ([13, 35], RED),
+        ([112, 35], GREEN),
+        ([64, 14], BLUE),
+        ([64, 55], WHITE),
+        ([13, 12], BLUE),
+        ([48, 72], WHITE),
+        ([79, 72], RED),
+        ([48, 94], WHITE),
+        ([79, 94], RED),
+        ([88, 73], [0; 4]),
+        ([96, 73], RED),
+        ([110, 68], GREEN),
+        ([111, 68], WHITE),
+    ] {
+        assert_eq!(at(&gpu, x, y), color, "({x}, {y})");
+    }
+    assert_ne!(at(&gpu, 12, 72), WHITE);
+    assert_ne!(at(&gpu, 12, 94), WHITE);
+    assert!(
+        diff.iter().flatten().all(|&error| error <= 2),
+        "largest channel delta {:?}",
+        diff.iter().flatten().max()
+    );
+}
 
 #[test]
 fn straight_alpha_srgb_sprite_upload_filters_linear_premultiplied_texels() {

@@ -76,9 +76,14 @@ impl UiTree {
         }
     }
 
+    pub(super) fn owns_projected_foreground(&self, node: NodeId, ink: InkSlotId) -> bool {
+        self.paint_slots.projected_foregrounds.get(&ink) == Some(&node)
+    }
+
     pub(super) fn release_projected_foreground(&mut self, node: NodeId, ink: InkSlotId) {
         if self.paint_slots.projected_foregrounds.get(&ink) == Some(&node) {
             self.paint_slots.projected_foregrounds.remove(&ink);
+            self.invalidate_global_paint();
         }
     }
 
@@ -189,6 +194,7 @@ impl UiTree {
         });
         self.dirty_visuals = true;
         self.layout.dirty_all_surfaces();
+        self.invalidate_global_paint();
     }
 
     fn dirty_themed_backgrounds(

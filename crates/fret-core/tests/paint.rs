@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use font_test_data::AHEM;
 use fret_core::layout::{
-    Display, EdgeInsets, FlexDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics,
+    Display, EdgeInsets, FlexDirection, InlineEdgePrecedence, LayoutDirection, LayoutPass, Length,
+    Overflow, Position, ViewportMetrics,
 };
 use fret_core::paint::{PaintCache, extract_draw_list};
 use fret_core::text::{Blob, GenericFamily, TextLayoutCache, TextStyle};
@@ -11,8 +12,9 @@ use fret_core::{
     TextureResource, UiTree, UiValue,
 };
 use fret_render::{
-    BoxShadow, ClipShape, Color, ColorMatrix, DrawCmd, DrawList, GlyphRunSource, MaterialId,
-    NineSliceInsets, QuadDecoration, QuadPaintId, Rect, TextureId, UvRect,
+    Affine2d, BorderColors, BoxShadow, ClipShape, Color, ColorMatrix, Corners, DrawCmd, DrawList,
+    GlyphRunSource, MaterialId, NineSliceInsets, QuadDecoration, QuadPaintId, Rect, SnapMode,
+    TextureFit, TextureId, TextureSampling, UvRect,
 };
 
 #[path = "paint/damage.rs"]
@@ -25,6 +27,213 @@ fn quad_shadows(list: &DrawList, paint: QuadPaintId) -> &[BoxShadow] {
         .and_then(|paint| paint.decoration)
         .and_then(|id| list.decoration(id))
         .map_or(&[], |decoration| decoration.shadows)
+}
+
+#[test]
+fn pixel_snap_opt_out_preserves_fractional_bounds_for_one_subtree() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let parent = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.background = Color::WHITE;
+                style.pixel_snap = Some(false);
+            }),
+        )
+        .unwrap();
+    let child = tree
+        .spawn_child(
+            parent,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.background = Color::BLACK;
+                style.pixel_snap = Some(true);
+            }),
+        )
+        .unwrap();
+    let sibling = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.background = Color::WHITE;
+            }),
+        )
+        .unwrap();
+    let bounds = [
+        Rect::new(0.25, 0.75, 12.25, 8.5),
+        Rect::new(2.25, 3.25, 4.5, 2.75),
+        Rect::new(15.25, 0.75, 4.75, 8.5),
+    ];
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 24.0, 16.0))
+        .unwrap();
+    for (node, rect) in [parent, child, sibling].into_iter().zip(bounds) {
+        tree.node_mut(node).unwrap().set_bounds(rect).unwrap();
+    }
+    assert!(tree.set_screen_pixel_grid(root, 1.0, [0.0; 2]));
+    let mut list = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
+    let [
+        DrawCmd::PushTransform(transform),
+        DrawCmd::SdfQuad { bounds: outer, .. },
+        DrawCmd::SdfQuad { bounds: inner, .. },
+        DrawCmd::PopTransform,
+        DrawCmd::SdfQuad { bounds: next, .. },
+    ] = list.commands()
+    else {
+        panic!(
+            "expected a single preserve scope for both boxes: {:?}",
+            list.commands()
+        );
+    };
+    assert_eq!(list.transform_snap(*transform), Some(SnapMode::Preserve));
+    assert_eq!(
+        list.transform(*transform),
+        Some(&Affine2d::IDENTITY.matrix())
+    );
+    assert_eq!([*outer, *inner, *next], bounds);
+}
+
+#[test]
+fn physical_and_logical_border_colors_follow_border_precedence_in_both_directions() {
+    let mut tree = UiTree::new();
+    let physical = Color::from_srgb8(255, 0, 0, 255);
+    let start = Color::from_srgb8(0, 0, 255, 255);
+    let end = Color::from_srgb8(0, 255, 0, 255);
+    let mut list = DrawList::new();
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(32.0);
+            style.height = Length::Px(32.0);
+            style.border_width = 2.0;
+            style.border_color = Color::WHITE;
+            style.border_color_overrides = [Some(physical), None, Some(Color::TRANSPARENT), None];
+            style.border_inline_colors = [Some(start), Some(end)];
+            style.border_color_edge_precedence = InlineEdgePrecedence::from_order([3, 1, 2, 0]);
+        }),
+    );
+    for (direction, left, right) in [
+        (LayoutDirection::Ltr, start, end),
+        (LayoutDirection::Rtl, physical, start),
+    ] {
+        tree.node_mut(root)
+            .unwrap()
+            .edit_style(|style| style.direction = direction)
+            .unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([32.0; 2])));
+        extract_draw_list(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+        let [
+            DrawCmd::SdfQuad {
+                paint: Some(paint), ..
+            },
+        ] = list.commands()
+        else {
+            panic!("expected a bordered quad");
+        };
+        let decoration = list.quad_paint(*paint).unwrap().decoration.unwrap();
+        assert_eq!(
+            list.decoration(decoration).unwrap().border_colors,
+            Some(BorderColors {
+                left,
+                right,
+                top: Color::TRANSPARENT,
+                bottom: Color::WHITE
+            })
+        );
+    }
+}
+
+#[test]
+fn sprite_and_fitted_viewport_emit_their_texture_sampling() {
+    let mut tree = UiTree::new();
+    let texture = TextureId(1);
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let sprite = tree
+        .spawn_child(
+            root,
+            NodeKind::Sprite {
+                texture,
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+            NodeStyle::default(),
+        )
+        .unwrap();
+    let viewport = tree
+        .spawn_child(
+            root,
+            NodeKind::viewport(Some(texture), UvRect::FULL, false),
+            NodeStyle::default().with(|style| style.corners = Corners::all(2.0)),
+        )
+        .unwrap();
+    for (node, bounds) in [
+        (root, Rect::new(0.0, 0.0, 32.0, 16.0)),
+        (sprite, Rect::new(0.0, 0.0, 16.0, 16.0)),
+        (viewport, Rect::new(16.0, 0.0, 16.0, 16.0)),
+    ] {
+        tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+    }
+    assert_eq!(tree.texture_sampling(sprite), TextureSampling::Linear);
+    assert!(
+        tree.node_mut(sprite)
+            .unwrap()
+            .apply_property("sampling", &UiValue::from("nearest"))
+    );
+    assert!(
+        tree.node_mut(sprite)
+            .unwrap()
+            .apply_property("fit", &UiValue::from("scale_down"))
+    );
+    let mut view = tree.node_mut(viewport).unwrap();
+    view.set_texture_sampling(TextureSampling::Nearest).unwrap();
+    view.set_viewport_content_size(Some([8.0, 4.0])).unwrap();
+    assert!(view.set_viewport_fit(TextureFit::ScaleDown).unwrap());
+    let mut list = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut list,
+    );
+    let [
+        DrawCmd::Sprite {
+            paint: Some(sprite),
+            ..
+        },
+        DrawCmd::ExternalTexture {
+            bounds,
+            paint: Some(viewport),
+            ..
+        },
+    ] = list.commands()
+    else {
+        panic!("expected the sprite and viewport");
+    };
+    assert_eq!(list.texture_fit(*sprite), Some(TextureFit::ScaleDown));
+    assert_eq!(
+        list.texture_paint(*sprite).unwrap().sampling,
+        TextureSampling::Nearest
+    );
+    let paint = list.texture_paint(*viewport).unwrap();
+    assert_eq!(paint.sampling, TextureSampling::Nearest);
+    assert_eq!(paint.corners, Corners::all(2.0));
+    assert_eq!(*bounds, Rect::new(20.0, 6.0, 8.0, 4.0));
 }
 
 #[test]

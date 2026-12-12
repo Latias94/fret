@@ -3,12 +3,12 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use fret_render::raster::{RasterContent, RasterImage};
 use fret_render::{
     Color, Rect,
     glyph::{GlyphCoverage, GlyphMaskKind, GlyphMaskMeta},
     raster::GlyphPlacement,
 };
-use swash::scale::image::{Content, Image};
 
 use crate::pixel::{Pixel, lerp, premultiply, scale, srgb_to_linear};
 
@@ -42,14 +42,14 @@ impl fmt::Debug for PlacedMask {
 }
 
 impl PlacedMask {
-    pub(super) fn from_image(image: &Image, bounds: Rect) -> Self {
-        let samples = if image.content == Content::Color {
+    pub(super) fn from_image(image: &RasterImage, bounds: Rect) -> Self {
+        let samples = if image.content == RasterContent::Color {
             Samples::Color(Arc::from(image.data.as_chunks::<4>().0))
         } else {
             Samples::Alpha(Arc::from(image.data.as_slice()))
         };
         let extent = [image.placement.width as i32, image.placement.height as i32];
-        let kind = if image.content == Content::Color {
+        let kind = if image.content == RasterContent::Color {
             GlyphMaskKind::ColorBitmap
         } else {
             GlyphMaskKind::LinearIcon
@@ -172,15 +172,13 @@ impl PlacedMask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_render::raster::premultiply_color_image;
     use fret_render::{ColorTransfer, glyph::GammaParams};
-    use swash::scale::{Source, StrikeWith};
 
     #[test]
     fn snapped_monochrome_masks_fetch_the_containing_texel() {
         use fret_render::{Affine2d, GlyphKey, PositionedGlyph, raster::GlyphRaster};
 
-        let mut image = Image::new();
+        let mut image = RasterImage::new();
         image.placement.width = 2;
         image.placement.height = 1;
         image.data.extend([255, 0]);
@@ -215,15 +213,11 @@ mod tests {
 
     #[test]
     fn color_texels_interpolate_in_premultiplied_linear_light() {
-        let mut image = Image::new();
-        image.source = Source::ColorBitmap(StrikeWith::BestFit);
-        image.content = Content::Color;
+        let mut image = RasterImage::new();
+        image.content = RasterContent::Color;
         image.placement.width = 2;
         image.placement.height = 1;
-        image
-            .data
-            .extend_from_slice(&[255, 0, 0, 128, 0, 255, 0, 0]);
-        premultiply_color_image(&mut image);
+        image.data.extend_from_slice(&[188, 0, 0, 128, 0, 0, 0, 0]);
         let mask = PlacedMask::from_image(&image, Rect::new(0.0, 0.0, 2.0, 1.0));
         let coverage =
             GlyphCoverage::new(Color::WHITE, GammaParams::default(), ColorTransfer::Linear);

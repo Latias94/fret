@@ -1,0 +1,208 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { IconButton } from "./icon_button.fret"
+
+import { OutlinerItem, OutlinerPoolRow, OutlinerRow } from "./outliner_row.fret"
+
+export component TreeOutlinerRow(
+    item: OutlinerItem = { id: 0u64, label: "Object" },
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event rename(key: RowKey, label: String)
+    event expand(key: RowKey)
+
+    OutlinerRow(
+        row_key: item.id,
+        label: item.label,
+        branch: item.branch,
+        expanded: item.expanded,
+        selected: item.selected,
+        indent: item.indent,
+        glyph: item.glyph,
+        disabled: item.disabled,
+        editing: item.editing,
+        ...root,
+    ) as export part item = item: Skin<Paint> {
+        on rename(key, label) => emit self::rename(key, label)
+        on expand(key) => emit self::expand(key)
+        fill accessories {
+            slot accessories
+        }
+    }
+}
+
+export(package) component TreeOutlinerPoolRow() {
+    state row_key: String = ""
+    state label: String = ""
+    state drop_zone: String = ""
+
+    OutlinerPoolRow(row_key: row_key, label: label, drop_zone: drop_zone)
+        as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+    }
+}
+
+export(package) component WorkbenchOutlinerPoolRow() {
+    state row_key: String = ""
+    state label: String = ""
+    state drop_zone: String = ""
+
+    OutlinerPoolRow(row_key: row_key, label: label, compact: true, drop_zone: drop_zone)
+        as export part item = item: Skin<Paint> {
+        export part indent = indent: Skin<Paint>
+        export part trigger = trigger: Skin<Paint>
+        export part input = input: Skin<Paint, Typography>
+        export part label = label: Skin<Paint, Typography>
+        fill accessories {
+            IconButton(
+                label: f"Hide {label}",
+                icon: $Icons.eye,
+                icon_color: $StudioTokens.text.secondary,
+            )
+            IconButton(label: f"Lock {label}", icon: $Icons.unlock)
+            IconButton(label: f"Change layer for {label}", icon: $Icons.layers)
+                as export part layer = trigger: Skin<Paint>
+        }
+    }
+}
+
+component OutlinerTree(
+    label: String,
+    inout selection: List<RowKey> = [],
+    row_template: String?,
+    row_capacity: Int,
+    drag_kind: Int?,
+    swipe_toggle: Bool,
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::TreeView {
+    event rename(key: RowKey, label: String)
+    event select(keys: List<RowKey>)
+    event delete(keys: List<RowKey>)
+
+    col &outline(
+        w: 1fr,
+        gap: $StudioTokens.space.xs,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        key: "outline",
+        value <=>? selection,
+        selection_mode: .multiple,
+        row_template: row_template,
+        row_height: $StudioDensityTokens.density.row,
+        indentation: $StudioTokens.space.xl + $StudioTokens.space.sm,
+        row_capacity: row_capacity,
+        row_overscan: 2,
+        drag_kind: drag_kind,
+        swipe_toggle: swipe_toggle,
+        a11y_label: label,
+    ) as export part outliner: Skin<Paint> {
+        slot
+    }
+}
+
+export component TreeOutliner(
+    label: String = "Outliner",
+    items: List<OutlinerItem>? = null,
+    inout selection: List<RowKey> = [],
+    view_height: Size = 144dp,
+    drag_kind: Int? = null,
+    swipe_toggle: Bool = false,
+    empty: Bool = false,
+    empty_label: String = "No objects",
+    compact: Bool = false,
+    row_template: String = compact ? "WorkbenchOutlinerPoolRow" : "TreeOutlinerPoolRow",
+    row_capacity: Int = 32,
+    content_key: String = "outliner-content",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event select(keys: List<RowKey>)
+    event expand(key: RowKey)
+    event rename(key: RowKey, label: String)
+    event delete(keys: List<RowKey>)
+
+    OutlinerTree &outline(
+        label: label,
+        selection <=>? selection,
+        row_template: items == null ? row_template : null,
+        row_capacity: row_capacity,
+        drag_kind: drag_kind,
+        swipe_toggle: swipe_toggle,
+        ...root,
+    ) as export part outliner = outliner: Skin<Paint> {
+        on rename(key: key, label: label) => emit self::rename(key, label)
+        on select(keys) => emit self::select(keys)
+        on delete(keys) => emit self::delete(keys)
+        row(
+            w: 1fr,
+            h: clamp($StudioDensityTokens.density.section, .fit, 60dp),
+            key: "header",
+            pad_x: $StudioTokens.space.sm,
+            align_y: .center,
+            gap: $StudioTokens.space.sm,
+            bg: $StudioTokens.surface.section,
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
+        ) as export part header: Skin<Paint> @visual_from(&outline, .focused) {
+            when .focused { border_color: $StudioTokens.border.focus }
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
+            slot tools
+        }
+        scroll_view(
+            w: 1fr,
+            h: view_height,
+            axis: .y,
+            bg: $StudioTokens.surface.track,
+            key: "rows",
+            focusable: false,
+        ) as export part viewport: Skin<Paint> {
+            if empty {
+                slot empty {
+                    text(
+                        empty_label,
+                        color: $StudioTokens.text.secondary,
+                        pad: $StudioTokens.space.sm,
+                        selectable: false,
+                    )
+                }
+            }
+            if let inline_items = items {
+                col(w: 1fr, h: .fit) as export part content: Skin<Layout, Paint> {
+                    slot rows {
+                        if !empty {
+                            for item in inline_items key item.id {
+                                TreeOutlinerRow(item: item) as part item {
+                                    on rename(key, label) => emit self::rename(key, label)
+                                    on expand(key) => emit self::expand(key)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if content_key == "outline-content" {
+                host_slot &outline_content(w: 1fr, h: .fit, key: "outline-content")
+                    as export part content: Skin<Layout, Paint>
+            } else {
+                host_slot &outliner_content(w: 1fr, h: .fit, key: "outliner-content")
+                    as export part content: Skin<Layout, Paint>
+            }
+        }
+    }
+}

@@ -35,6 +35,7 @@ export(package) fn faction_ink(faction: Faction) -> Color {
 }
 
 component ScoreboardCells(
+    id: RowKey? = null,
     rank: String,
     callsign: String,
     kda: String,
@@ -44,6 +45,7 @@ component ScoreboardCells(
 ) {
     let ink = header ? $GameTokens.muted : $GameTokens.ink
     row &player_row(
+        key: id,
         w: .fill,
         gap: $GameTokens.space_xs,
         pad_y: $GameTokens.space_xs,
@@ -66,8 +68,15 @@ component ScoreboardCells(
             role: header ? .columnheader : .cell,
             font_numeric: .tabular,
             text_align: .end,
+            max_lines: 1,
         )
-        HudLabel(label: callsign, w: 1fr, color: ink, role: header ? .columnheader : .cell)
+        HudLabel(
+            label: callsign,
+            w: 1fr,
+            color: ink,
+            role: header ? .columnheader : .cell,
+            max_lines: 1,
+        )
         HudLabel(
             label: kda,
             w: clamp(
@@ -80,6 +89,7 @@ component ScoreboardCells(
             font_numeric: .tabular,
             text_align: .end,
             direction: .ltr,
+            max_lines: 1,
         )
         HudLabel(
             label: ping,
@@ -92,6 +102,7 @@ component ScoreboardCells(
             role: header ? .columnheader : .cell,
             font_numeric: .tabular,
             text_align: .end,
+            max_lines: 1,
         )
     }
 }
@@ -108,8 +119,12 @@ export component Scoreboard(
     ...root: Props<Layout, Paint, Typography, A11y>,
 ) {
     col &board(
+        key: "game-scoreboard",
         skin: HudPanelSkin,
         w: clamp(0dp, 100%, $GameTokens.scoreboard_width * $GameViewportTokens.scale),
+        pad_y: $GameTokens.space_sm * $GameViewportTokens.scale,
+        gap: $GameTokens.space_xs * $GameViewportTokens.scale,
+        line_height: 1.2x,
         hit: .none,
         role: .table,
         a11y_label: title,
@@ -144,6 +159,7 @@ export component Scoreboard(
                 for player in team.players key player.id {
                     let local = player.id == local_player
                     ScoreboardCells(
+                        id: player.id,
                         rank: f"{player.rank}",
                         callsign: local ? f"{local_label} · {player.callsign}" : player.callsign,
                         kda: f"{player.kills} / {player.deaths} / {player.assists}",

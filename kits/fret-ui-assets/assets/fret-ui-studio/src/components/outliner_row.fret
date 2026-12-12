@@ -1,0 +1,196 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+export struct OutlinerItem {
+    id: RowKey
+    label: String
+    glyph: AssetRef<Icon>? = null
+    indent: Length = 0dp
+    branch: Bool = false
+    expanded: Bool = false
+    selected: Bool = false
+    disabled: Bool = false
+    editing: Bool = false
+}
+
+skin OutlinerDisclosureSkin {
+    radius: $StudioTokens.radius.xs
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+skin OutlinerRowSkin(selected: Bool = false, compact: Bool = false) {
+    h: clamp($StudioDensityTokens.density.row, .fit, 64dp)
+    pad_start: $StudioTokens.space.sm
+    pad_end: compact ? $StudioTokens.space.xs : $StudioTokens.space.lg
+    gap: compact ? 0dp : $StudioTokens.space.sm
+    color: $StudioTokens.text.primary
+    border_width: 0px
+    border_start_width: compact ? 0px : 2px
+    border_color: #0000
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when (.selected || selected) && !.drop_target {
+        bg: $StudioTokens.surface.selected_secondary
+        border_color: $StudioTokens.override.bar
+        when .hover {
+            bg: mix_color(
+                $StudioTokens.surface.selected_secondary,
+                $StudioTokens.surface.hover,
+                0.35,
+            )
+        }
+        when .focused {
+            bg: $StudioTokens.accent.subtle
+            border_color: $StudioTokens.accent.text
+            when .hover {
+                bg: mix_color($StudioTokens.accent.subtle, $StudioTokens.surface.hover, 0.35)
+            }
+        }
+    }
+    when .active && !.focus_visible && !.drop_target {
+        box_shadow: { inset: true, spread: 1px, color: $StudioTokens.border.strong }
+    }
+    when .drop_target {
+        box_shadow: { inset: true, spread: 2px, color: $StudioTokens.border.focus }
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+    when .disabled { color: $StudioTokens.text.disabled }
+}
+
+export component OutlinerRow(
+    label: String = "Object",
+    row_key: RowKey = 0u64,
+    compact: Bool = false,
+    indent: Length = 0dp,
+    branch: Bool = false,
+    expanded: Bool = false,
+    selected: Bool = false,
+    disabled: Bool = false,
+    editing: Bool = false,
+    glyph: AssetRef<Icon>? = null,
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event expand(key: RowKey)
+    event rename(key: RowKey, label: String)
+    state draft: String = label
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: OutlinerRowSkin(selected: selected, compact: compact),
+        ...root,
+        item_key: row_key,
+        a11y_label: label,
+        disabled: disabled,
+    ) as export part item: Skin<Paint> {
+        row(w: indent, h: 1fr, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
+            slot guides
+        }
+        if branch {
+            row(
+                w: compact ? 16dp : 20dp,
+                h: 1fr,
+                align_x: .center,
+                align_y: .center,
+                skin: OutlinerDisclosureSkin,
+                a11y_label: t("fret-ui-studio-tree-outliner-toggle"),
+            ) as export part trigger: Skin<Paint> {
+                on press => emit self::expand(row_key)
+                icon(
+                    expanded ? $Icons.chevron_down : $Icons.chevron_right,
+                    size: compact ? 12dp : 14dp,
+                    mirror_rtl: !expanded,
+                    a11y: .decorative,
+                )
+            }
+        } else {
+            spacer(compact ? 16dp : 20dp)
+        }
+        if let icon = glyph {
+            Icon(glyph: icon, size: 14dp, a11y: .decorative)
+        }
+        stack(w: 1fr, h: .fit) {
+            text(label, w: 1fr, display: editing ? .none : .auto, truncate: true, selectable: false)
+                as export part label: Skin<Paint, Typography>
+            text_input(
+                w: 1fr,
+                display: editing ? .auto : .none,
+                skin: StudioInputSkin,
+                value <=> draft using .change,
+                a11y_label: t("fret-ui-studio-tree-outliner-rename"),
+                disabled: disabled,
+            ) as export part input: Skin<Paint, Typography> {
+                on submit => emit self::rename(row_key, draft)
+            }
+        }
+        slot accessories
+    }
+}
+
+export(package) component OutlinerPoolRow(
+    label: String = "Object",
+    row_key: String = "",
+    compact: Bool = false,
+    drop_zone: String = "",
+) {
+    row(
+        w: 1fr,
+        h: $StudioDensityTokens.density.row,
+        overflow: .clip,
+        align_y: .center,
+        skin: OutlinerRowSkin(compact: compact),
+        key: "row",
+        item_key: row_key,
+        a11y_label: label,
+    ) as export part item: Skin<Paint> {
+        when .drop_target && drop_zone == "before" {
+            box_shadow: { inset: true, offset_y: 1px, color: $StudioTokens.border.focus }
+        }
+        when .drop_target && drop_zone == "after" {
+            box_shadow: { inset: true, offset_y: -1px, color: $StudioTokens.border.focus }
+        }
+        host_slot(key: "indent-guides", h: $StudioDensityTokens.density.row, hit: .none)
+            as export part indent: Skin<Paint>
+        frame(w: compact ? 16dp : 20dp, h: 1fr, hit: .passthrough) {
+            row(
+                w: 1fr,
+                h: 1fr,
+                align_x: .center,
+                align_y: .center,
+                skin: OutlinerDisclosureSkin,
+                a11y_label: t("fret-ui-studio-tree-outliner-toggle"),
+            ) as export part trigger: Skin<Paint> {
+                icon(
+                    $Icons.chevron_right,
+                    size: compact ? 12dp : 14dp,
+                    mirror_rtl: true,
+                    a11y: .decorative,
+                )
+            }
+        }
+        stack(w: 1fr, h: .fit) {
+            text(
+                label,
+                key: "label",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                truncate: true,
+                selectable: false,
+            ) as export part label: Skin<Paint, Typography>
+            text_input(
+                w: 1fr,
+                h: 1fr,
+                anchor: .top_start,
+                skin: StudioInputSkin,
+                a11y_label: t("fret-ui-studio-tree-outliner-rename"),
+            ) as export part input: Skin<Paint, Typography>
+        }
+        slot accessories
+    }
+}

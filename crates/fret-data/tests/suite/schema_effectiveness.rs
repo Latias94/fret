@@ -29,6 +29,26 @@ impl Fixture {
     }
 
     #[track_caller]
+    fn with_externs<const N: usize>(source: &str, values: [(&str, UiValue); N]) -> Self {
+        let mut store = DataStore::new();
+        let extern_paths = values.map(|(name, value)| {
+            let path = store.path(name);
+            assert!(store.set(path, value));
+            path
+        });
+        let bundle = FretBundle::compile_single_module(source)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        Self::mount(
+            &bundle,
+            store,
+            BundleMountOptions {
+                extern_paths: &extern_paths,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[track_caller]
     fn mount(bundle: &FretBundle, mut store: DataStore, options: BundleMountOptions<'_>) -> Self {
         let mut tree = UiTree::new();
         let mount = bundle

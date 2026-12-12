@@ -1246,6 +1246,78 @@ fn subtree_preview_paints_live_children_at_the_pointer_without_reparenting() {
 }
 
 #[test]
+fn subtree_preview_preserves_redraw_child_size() {
+    use fret_core::{
+        DragPreview,
+        behaviors::{Curve, TransitionSpec},
+        paint::{PaintCache, extract_draw_list},
+        text::TextLayoutCache,
+    };
+    use fret_render::{Affine2d, Color, DrawCmd, DrawList};
+
+    let (mut tree, root, source, _) = fixture();
+    let set =
+        |tree: &mut UiTree, node, bounds| tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+    set(&mut tree, source, Rect::new(0.0, 0.0, 50.0, 90.0));
+    let item = child(&mut tree, source, 20.0);
+    set(&mut tree, item, Rect::new(20.0, 0.0, 10.0, 12.0));
+    tree.node_mut(item)
+        .unwrap()
+        .edit_style(|style| style.background = Color::WHITE)
+        .unwrap();
+    assert!(tree.set_screen_pixel_grid(root, 1.0, [0.0; 2]));
+    tree.set_layout_transition(
+        source,
+        Some(TransitionSpec {
+            duration: 1.0,
+            curve: Curve::Linear,
+        }),
+    );
+    set(&mut tree, source, Rect::new(0.0, 0.0, 100.0, 90.0));
+    assert_eq!(tree.flip_state(source).unwrap().bounds.width, 50.0);
+    assert!(tree.set_drag_preview(source, Some(DragPreview::subtree(source))));
+    down(&mut tree, root);
+    motion(&mut tree, root, 75.0, 5.0);
+    let mut out = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::new(),
+        1.0,
+        &mut out,
+    );
+    let mut stack = vec![Affine2d::IDENTITY];
+    let mut boxes = Vec::new();
+    for command in out.commands() {
+        let world = *stack.last().unwrap();
+        match *command {
+            DrawCmd::PushTransform(id) => {
+                let [x, y, _, t] = *out.transform(id).unwrap();
+                stack.push(world.compose(Affine2d::from_cols(
+                    [x[0], x[1]],
+                    [y[0], y[1]],
+                    [t[0], t[1]],
+                )));
+            }
+            DrawCmd::PopTransform => {
+                stack.pop();
+            }
+            DrawCmd::SdfQuad {
+                fill: Color::WHITE,
+                bounds,
+                ..
+            } => boxes.push(world.bounds(bounds)),
+            _ => {}
+        }
+    }
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(boxes[0].width, 10.0);
+    assert_eq!(boxes[1].width, 10.0);
+    assert_eq!(boxes[1].x - boxes[0].x, 83.0);
+}
+
+#[test]
 fn subtree_preview_anchors_in_visual_space_and_falls_back_after_recycling() {
     use fret_core::{
         DragPreview, Transform2d,

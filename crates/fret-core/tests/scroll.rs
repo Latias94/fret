@@ -125,6 +125,40 @@ fn precise_wheel_rebounds_on_end_outside_the_viewport_without_changing_the_offse
 }
 
 #[test]
+fn a_zero_delta_tick_after_catch_up_advances_wheel_motion_exactly_once() {
+    let sample = |split| {
+        let mut tree = UiTree::new();
+        let root = viewport(&mut tree, 120.0, 100.0);
+        tree.spawn_child(root, NodeKind::Box, box_size(120.0, 300.0))
+            .unwrap();
+        layout(&mut tree);
+        tree.set_wheel_glide(root, true);
+        assert!(
+            tree.dispatch(
+                root,
+                PointerPhase::Wheel([0.0, 80.0], Modifiers::default())
+                    .at(PointerId::Mouse, [20.0, 20.0]),
+                Default::default()
+            )
+            .consumed
+        );
+        if split {
+            let _ = tree.catch_up_animations(0.125, 0.0);
+            assert_eq!(tree.scroll_offset(root)[1], 0.0);
+            assert!(tree.tick_animations_domains_for_frame(1, 0.0, 0.0));
+        } else {
+            assert!(tree.tick_animations_domains_for_frame(1, 0.125, 0.0));
+        }
+        let offset = tree.scroll_offset(root)[1];
+        assert!((0.0..80.0).contains(&offset) && offset > 0.0);
+        let _ = tree.tick_animations_domains_for_frame(1, 0.125, 0.0);
+        assert_eq!(tree.scroll_offset(root)[1], offset);
+        offset
+    };
+    assert_eq!(sample(true), sample(false));
+}
+
+#[test]
 fn trackpad_phases_without_usable_deltas_skip_wheel_actions_and_capture_rules() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, box_size(120.0, 100.0));

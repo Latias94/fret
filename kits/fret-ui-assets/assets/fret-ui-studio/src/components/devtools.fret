@@ -1,0 +1,377 @@
+@fret(1)
+import { Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "../themes/dark.fret"
+
+import { StudioDensityTokens } from "../themes/density.fret"
+
+import { StudioCanvas } from "./canvas_editors.fret"
+
+import { DataTable, StudioDataTableColumn, StudioDataTableRow } from "./data_table.fret"
+
+import { DockTab, DockTabBar } from "./dock_tab_bar.fret"
+
+import { IconButton, StudioAction, StudioSelectionSkin } from "./icon_button.fret"
+
+import { LogConsole, LogEntry } from "./log_console.fret"
+
+import { StudioInputSkin } from "./scrub_number.fret"
+
+import { StatusBar } from "./status_bar.fret"
+
+const devtools_tabs: List<DockTab> = [
+    { id: 1u64, label: "Elements" },
+    { id: 2u64, label: "Cascade" },
+    { id: 3u64, label: "Store" },
+    { id: 4u64, label: "Events" },
+    { id: 5u64, label: "Performance" },
+]
+
+const inspection_columns: List<StudioDataTableColumn> = [
+    { id: 1u64, label: "Property" },
+    { id: 2u64, label: "Value" },
+]
+
+export struct DevToolsNode {
+    id: RowKey
+    label: String
+    indent: Length = 0dp
+    branch: Bool = false
+    expanded: Bool = false
+    selected: Bool = false
+}
+
+export component DevToolsElement(
+    node: DevToolsNode = { id: 0u64, label: "Element" },
+    ...root: Props<Layout, Paint, A11y>,
+) wraps headless::Button {
+    event select(key: RowKey)
+    event toggle_branch(key: RowKey)
+
+    row(
+        w: 1fr,
+        align_y: .center,
+        skin: StudioSelectionSkin(selected: node.selected),
+        ...root,
+        a11y_label: node.label,
+    ) as export part item: Skin<Paint> {
+        on press => emit self::select(node.id)
+        spacer(node.indent)
+        if node.branch {
+            IconButton(
+                label: node.expanded ? f"Collapse {node.label}" : f"Expand {node.label}",
+                icon: node.expanded ? $Icons.chevron_down : $Icons.chevron_right,
+            ) {
+                on activate => emit self::toggle_branch(node.id)
+            }
+        } else {
+            spacer($StudioDensityTokens.density.row)
+        }
+        text(
+            node.label,
+            w: 1fr,
+            font_family: $StudioTokens.font.mono,
+            truncate: true,
+            selectable: false,
+        ) as export part label: Skin<Paint, Typography>
+    }
+}
+
+export struct DevToolsStorePath {
+    id: RowKey
+    label: String
+    can_edit: Bool = false
+}
+
+export enum DevToolsOverlay { BoxModel, Clips, Dirty, Batches }
+
+export enum DevToolsState { Hover, FocusVisible, Pressed, Disabled }
+
+struct OverlayCommand {
+    id: DevToolsOverlay;
+    label: String
+}
+
+const overlay_commands: List<OverlayCommand> = [
+    { id: .BoxModel, label: "Box model" },
+    { id: .Clips, label: "Clips" },
+    { id: .Dirty, label: "Dirty" },
+    { id: .Batches, label: "Batches" },
+]
+
+struct StateCommand {
+    id: DevToolsState;
+    label: String
+}
+
+const state_commands: List<StateCommand> = [
+    { id: .Hover, label: "Hover" },
+    { id: .FocusVisible, label: "Focus ring" },
+    { id: .Pressed, label: "Pressed" },
+    { id: .Disabled, label: "Disabled" },
+]
+
+export component DevTools(
+    inout view: RowKey? = 1u64,
+    inout element_query: String = "",
+    inout store_query: String = "",
+    inout store_draft: String = "",
+    elements: List<DevToolsNode> = [],
+    accessibility: List<StudioDataTableRow> = [],
+    cascade: List<StudioDataTableRow> = [],
+    store_paths: List<DevToolsStorePath> = [],
+    store_selected: DevToolsStorePath? = null,
+    store_issue: String = "",
+    page: String = "",
+    can_page_back: Bool = false,
+    can_page_forward: Bool = false,
+    events: List<LogEntry> = [],
+    paused: Bool = false,
+    performance: List<StudioDataTableRow> = [],
+    summary: String = "",
+    ...root: Props<Layout, Paint, A11y>,
+) {
+    event close()
+    event pick()
+    event filter_elements(query: String)
+    event select_element(key: RowKey)
+    event toggle_branch(key: RowKey)
+    event toggle_overlay(overlay: DevToolsOverlay)
+    event toggle_state(state: DevToolsState)
+    event filter_store(query: String)
+    event store_page(forward: Bool)
+    event select_path(key: RowKey)
+    event apply_draft(key: RowKey, draft: String)
+    event pause_events()
+    event filter_events(query: String)
+    event select_view(key: RowKey?)
+
+    state local_view: RowKey? = 1u64
+
+    col(
+        w: 1fr,
+        h: 1fr,
+        bg: $StudioTokens.surface.panel,
+        color: $StudioTokens.text.primary,
+        text_style: $StudioTokens.font.body,
+        ...root,
+        a11y_label: "DevTools",
+    ) as export part devtools: Skin<Paint> {
+        DockTabBar(label: "DevTools", tabs: devtools_tabs, active <=>? view ?? local_view, h: 1fr) {
+            export part tabs = strip: Skin<Paint>
+            on change(key) => emit self::select_view(key)
+            fill tools {
+                IconButton(label: "Pick an element", icon: $Icons.search) {
+                    on activate => emit self::pick()
+                }
+                IconButton(label: "Close DevTools", icon: $Icons.close) {
+                    on activate => emit self::close()
+                }
+            }
+            fill panels(active_key) {
+                match active_key {
+                    2u64 => {
+                        DataTable(
+                            label: "Cascade",
+                            columns: inspection_columns,
+                            rows: cascade,
+                            viewport_height: 1fr,
+                            empty_label: "Select an authored node in Elements",
+                            h: 1fr,
+                        ) as export part cascade = table: Skin<Paint>
+                    }
+                    3u64 => {
+                        col(
+                            w: 1fr,
+                            h: 1fr,
+                            gap: $StudioTokens.space.sm,
+                            pad: $StudioTokens.space.sm,
+                        ) as export part store: Skin<Paint> {
+                            row(w: 1fr, align_y: .center, gap: $StudioTokens.space.xs) {
+                                text_input(
+                                    w: 1fr,
+                                    value <=>? store_query using .change,
+                                    skin: StudioInputSkin,
+                                    a11y_label: "Find store paths",
+                                    placeholder: "Find store paths…",
+                                ) {
+                                    on change => emit self::filter_store(store_query)
+                                }
+                                IconButton(
+                                    label: "Previous page",
+                                    icon: $Icons.chevron_left,
+                                    disabled: !can_page_back,
+                                ) {
+                                    on activate => emit self::store_page(false)
+                                }
+                                if page != "" {
+                                    text(
+                                        page,
+                                        font_numeric: .tabular,
+                                        direction: .ltr,
+                                        selectable: true,
+                                    )
+                                }
+                                IconButton(
+                                    label: "Next page",
+                                    icon: $Icons.chevron_right,
+                                    disabled: !can_page_forward,
+                                ) {
+                                    on activate => emit self::store_page(true)
+                                }
+                            }
+                            scroll_view(
+                                w: 1fr,
+                                h: clamp(44dp, 1fr, .unbounded),
+                                axis: .y,
+                                bg: $StudioTokens.surface.input,
+                            ) {
+                                for path in store_paths key path.id {
+                                    StudioAction(
+                                        label: path.label,
+                                        w: 1fr,
+                                        bg: path.id == store_selected?.id ? $StudioTokens.accent.subtle : $StudioTokens.surface.control,
+                                    ) {
+                                        on activate => emit self::select_path(path.id)
+                                    }
+                                }
+                            }
+                            if let path = store_selected {
+                                row(w: 1fr, align_y: .center, gap: $StudioTokens.space.sm) {
+                                    text_input(
+                                        w: 1fr,
+                                        value <=>? store_draft using .change,
+                                        skin: StudioInputSkin,
+                                        readonly: !path.can_edit,
+                                        a11y_label: "Proposed value",
+                                        placeholder: "Proposed value",
+                                        font_family: $StudioTokens.font.mono,
+                                    ) {
+                                        on submit => {
+                                            if path.can_edit {
+                                                emit self::apply_draft(path.id, store_draft)
+                                            }
+                                        }
+                                    }
+                                    StudioAction(label: "Apply", disabled: !path.can_edit) {
+                                        on activate => emit self::apply_draft(path.id, store_draft)
+                                    }
+                                }
+                                slot store_details(path: path)
+                            }
+                            if store_issue != "" {
+                                text(
+                                    store_issue,
+                                    w: 1fr,
+                                    color: $StudioTokens.status.danger,
+                                    overflow_wrap: .anywhere,
+                                    selectable: true,
+                                )
+                            }
+                        }
+                    }
+                    4u64 => {
+                        LogConsole(
+                            label: "Event trace",
+                            rows: events,
+                            view_height: 1fr,
+                            h: 1fr,
+                            can_clear: false,
+                        ) as export part events = console: Skin<Paint> {
+                            on search(query) => emit self::filter_events(query)
+                            fill tools {
+                                StudioAction(
+                                    label: paused ? "Resume trace" : "Pause trace",
+                                    icon: paused ? $Icons.play : $Icons.pause,
+                                ) {
+                                    on activate => emit self::pause_events()
+                                }
+                            }
+                        }
+                    }
+                    5u64 => {
+                        col(w: 1fr, h: 1fr, gap: $StudioTokens.space.sm)
+                            as export part performance: Skin<Paint> {
+                            StudioCanvas(label: "Performance history", h: 104dp, focusable: false)
+                                as export part perf_plot = canvas: Skin<Paint>
+                            DataTable(
+                                label: "Performance metrics",
+                                columns: inspection_columns,
+                                rows: performance,
+                                viewport_height: 1fr,
+                                h: 1fr,
+                            )
+                        }
+                    }
+                    _ => {
+                        col(
+                            w: 1fr,
+                            h: 1fr,
+                            gap: $StudioTokens.space.sm,
+                            pad: $StudioTokens.space.sm,
+                        ) as export part elements: Skin<Paint> {
+                            text_input(
+                                w: 1fr,
+                                value <=>? element_query using .change,
+                                skin: StudioInputSkin,
+                                a11y_label: "Find nodes",
+                                placeholder: "Find nodes…",
+                            ) {
+                                on change => emit self::filter_elements(element_query)
+                            }
+                            flow(
+                                w: 1fr,
+                                wrap: true,
+                                gap: $StudioTokens.space.xs,
+                                a11y_label: "Inspection overlays",
+                            ) {
+                                for command in overlay_commands key command.id {
+                                    StudioAction(label: command.label) {
+                                        on activate => emit self::toggle_overlay(command.id)
+                                    }
+                                }
+                            }
+                            flow(
+                                w: 1fr,
+                                wrap: true,
+                                gap: $StudioTokens.space.xs,
+                                a11y_label: "Preview states",
+                            ) {
+                                for command in state_commands key command.id {
+                                    StudioAction(label: command.label) {
+                                        on activate => emit self::toggle_state(command.id)
+                                    }
+                                }
+                            }
+                            scroll_view(
+                                w: 1fr,
+                                h: clamp(44dp, 1fr, .unbounded),
+                                axis: .y,
+                                bg: $StudioTokens.surface.input,
+                            ) as export part element_rows: Skin<Paint> {
+                                slot elements {
+                                    for node in elements key node.id {
+                                        DevToolsElement(node: node) {
+                                            on select(key) => emit self::select_element(key)
+                                            on toggle_branch(key) => emit self::toggle_branch(key)
+                                        }
+                                    }
+                                }
+                            }
+                            if len(accessibility) > 0 {
+                                DataTable(
+                                    label: "Accessibility",
+                                    columns: inspection_columns,
+                                    rows: accessibility,
+                                ) as export part accessibility_details = table: Skin<Paint>
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if summary != "" {
+            StatusBar(label: summary)
+        }
+    }
+}

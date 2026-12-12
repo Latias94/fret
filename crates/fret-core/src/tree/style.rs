@@ -2,8 +2,8 @@
 
 use bitflags::bitflags;
 use fret_render::{
-    BlendMode, BorderWidths, ClipPolygon, Color, Corners, Isolation, MAX_CLIP_POLYGON_VERTICES,
-    QuadDecoration, Rect,
+    BlendMode, BorderColors, BorderWidths, ClipPolygon, Color, Corners, Isolation,
+    MAX_CLIP_POLYGON_VERTICES, QuadDecoration, Rect, TextureSampling,
 };
 use slotmap::SparseSecondaryMap;
 
@@ -20,7 +20,7 @@ use crate::runtime::{AxisSizing, ContainerTopology, DisplayMode, LayoutAxis};
 
 use super::{
     CursorIcon, DenseColumn, Dirty, FocusMode, NodeId, NodeMap, PAINT_A11Y, PAINT_HIT,
-    PointerFilter, STYLE_LAYOUT, UiTree, UiValue, release_column, update, update_sparse,
+    PointerFilter, STYLE_LAYOUT, TreeError, UiTree, UiValue, release_column, update, update_sparse,
 };
 
 mod decoration;
@@ -186,7 +186,7 @@ macro_rules! style_columns {
             })+
         }
 
-        #[allow(non_camel_case_types)]
+        #[expect(non_camel_case_types, reason = "Each generated variant matches its column name")]
         #[derive(Clone, Copy)]
         #[repr(u8)]
         enum Cold { $($scolumn,)+ $($ocolumn,)+ grid, calcs, cursors }
@@ -761,6 +761,21 @@ style_columns! {
         border_width_overrides in border_widths: [Option<f32>; 4] [STYLE_LAYOUT] = [None; 4],
         /// Logical border widths, in start and end order.
         border_inline_widths in border_inline_widths: [Option<f32>; 2] [STYLE_LAYOUT] = [None; 2],
+        /// Physical border color overrides, in left, right, top, bottom order.
+        border_color_overrides in border_colors: [Option<Color>; 4] [Dirty::PAINT] = [None; 4],
+        /// Logical border color overrides, in start and end order.
+        border_inline_colors in border_inline_colors: [Option<Color>; 2] [Dirty::PAINT] = [None; 2],
+        /// Filtering override for sprite and viewport textures.
+        texture_sampling in texture_samplings: TextureSampling [Dirty::PAINT] = TextureSampling::Linear => "sampling" =>
+            parse_enum!(v, TextureSampling, "linear" => Linear, "nearest" => Nearest),
+        /// Allows pixel alignment or preserves fractional edges throughout the painted subtree.
+        pixel_snap in pixel_snaps: Option<bool> [Dirty::PAINT] = None => "pixel-snap" =>
+            match (v, v.as_str()) {
+                (UiValue::Bool(value), _) => Some(*value),
+                (_, Some("auto")) => None,
+                (_, Some("none")) => Some(false),
+                _ => return None,
+            },
         /// Logical corner radii, in top-start, top-end, bottom-end, bottom-start order.
         logical_corners in logical_corners: [Option<f32>; 4] [PAINT_HIT] = [None; 4],
         /// Cascade precedence mask (per top/bottom row) where physical corner radii beat logical ones.
@@ -771,8 +786,10 @@ style_columns! {
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         /// Space outside the border box.
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
-        /// Cascade precedence for the horizontal edges of padding, margin, inset, and border, respectively.
+        /// Cascade precedence for the horizontal edges of padding, margin, inset, and border width, respectively.
         inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 4] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 4],
+        /// Independent cascade precedence for horizontal border color overrides (start/end vs left/right).
+        border_color_edge_precedence in border_color_precedence: InlineEdgePrecedence [Dirty::PAINT] = InlineEdgePrecedence::default(),
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(read_length()?),
         /// Insets the scroll target region used when revealing content.
@@ -971,6 +988,26 @@ fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
 }
 
 impl UiTree {
+    /// Returns the node's texture filtering policy, defaulting to the registered sampler.
+    pub fn texture_sampling(&self, id: NodeId) -> TextureSampling {
+        self.styles
+            .texture_sampling(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_texture_sampling(
+        &mut self,
+        id: NodeId,
+        sampling: TextureSampling,
+    ) -> Result<(), TreeError> {
+        self.kind(id).ok_or(TreeError::MissingNode)?;
+        if self.styles.set_texture_sampling(id, sampling) {
+            self.mark_dirty(id, Dirty::PAINT);
+        }
+        Ok(())
+    }
+
     /// Whether the retained overflow and reveal settings clip the node's children.
     pub fn node_clips_children(&self, id: NodeId) -> bool {
         self.clip_axes(id).contains(&true)
@@ -1004,6 +1041,8 @@ impl UiTree {
 #[derive(PartialEq)]
 pub(super) struct StyleKeys {
     pub(super) order: (Display, i32, [bool; 2]),
+    pub(super) focus_mode: FocusMode,
+    pub(super) foreground: Color,
     pub(super) hit: (
         PointerFilter,
         Corners,
@@ -1073,6 +1112,8 @@ impl StyleColumns {
         let flags = self.flags[id];
         StyleKeys {
             order: (flags.display(), flags.z_index, self.clip_axes(id)),
+            focus_mode: flags.focus_mode(),
+            foreground: self.visual[id].text_color,
             hit: (
                 flags.pointer_filter,
                 self.resolved_corners(id, direction),
@@ -1128,6 +1169,58 @@ impl StyleColumns {
         self.paint_border(id)
             .copied()
             .unwrap_or_else(|| self.layout_border(id, direction))
+    }
+
+    pub(crate) fn has_border_color_overrides(&self, id: NodeId) -> bool {
+        self.border_color_overrides(id).is_some() || self.border_inline_colors(id).is_some()
+    }
+
+    pub(crate) fn resolved_border_colors(
+        &self,
+        id: NodeId,
+        direction: Direction,
+    ) -> Option<BorderColors> {
+        let physical = self.border_color_overrides(id);
+        let inline = self.border_inline_colors(id);
+        if physical.is_none() && inline.is_none() {
+            return self
+                .decoration(id)
+                .and_then(|decoration| decoration.border_colors);
+        }
+        let mut colors = physical.copied().unwrap_or_default();
+        if let Some(&inline) = inline {
+            let precedence = self
+                .border_color_edge_precedence(id)
+                .copied()
+                .unwrap_or_default();
+            precedence.resolve_overrides(&mut colors, inline, direction);
+        }
+        let [left, right, top, bottom] =
+            colors.map(|color| color.unwrap_or(self.visual[id].border_color));
+        Some(BorderColors {
+            left,
+            right,
+            top,
+            bottom,
+        })
+    }
+
+    pub(crate) fn border_edge_precedence(&self, id: NodeId) -> InlineEdgePrecedence {
+        self.inline_edge_precedence(id)
+            .map_or_else(InlineEdgePrecedence::default, |orders| orders[3])
+    }
+
+    pub(crate) fn preserves_pixel_edges(&self, id: NodeId) -> bool {
+        self.pixel_snap(id) == Some(&Some(false))
+    }
+
+    fn set_texture_sampling(&mut self, id: NodeId, sampling: TextureSampling) -> bool {
+        store_cold!(
+            self,
+            id,
+            texture_samplings,
+            (sampling != TextureSampling::Linear).then_some(sampling)
+        )
     }
 
     pub(crate) fn resolved_corners(&self, id: NodeId, direction: Direction) -> Corners {

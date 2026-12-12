@@ -1,4 +1,4 @@
-use fret_render::{Color, Corners, Rect, TextureFit};
+use fret_render::{Color, Corners, Rect, TextureFit, TextureSampling};
 use smol_str::SmolStr;
 
 use crate::{CursorIcon, UiValue, semantics::SemanticsNode, text::TextStyle};
@@ -23,12 +23,9 @@ impl UiTree {
 impl NodeMut<'_> {
     /// Updates authoring provenance without invalidating presentation or accessibility.
     pub fn set_source_span(&mut self, span: crate::semantics::SourceSpan) {
-        self.tree
-            .semantics
-            .entry(self.id)
-            .expect("live node")
-            .or_default()
-            .source_span = Some(span);
+        if let Some(entry) = self.tree.semantics.entry(self.id) {
+            entry.or_default().source_span = Some(span);
+        }
     }
 }
 
@@ -72,11 +69,16 @@ node_setters! {
     /// Updates the visual transform and reports whether transform state changed.
     /// Non-finite values are rejected before reaching paint or hit testing.
     set_transform(transform: Transform2d) -> bool;
+    /// Sets the minimum scrollable content width and height in logical pixels, excluding padding.
+    /// An extent of zero uses the measured children alone on that axis.
+    set_scroll_content_extent(extent: [f32; 2]) -> ();
     /// Sets the positive logical content extent used for fitting a viewport image and its input region.
     /// Passing `None` clears the explicit extent.
     set_viewport_content_size(size: Option<[f32; 2]>) -> ();
     /// Selects how the viewport content fits its box and reports whether the fit changed.
     set_viewport_fit(fit: TextureFit) -> bool;
+    /// Selects the filtering policy for a sprite or viewport texture.
+    set_texture_sampling(sampling: TextureSampling) -> ();
     /// Sets the divisor used for the viewport's target extent. Invalid factors reset it to one.
     set_viewport_stretch_shrink(factor: f32) -> bool;
 }

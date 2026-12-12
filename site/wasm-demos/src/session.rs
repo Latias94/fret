@@ -449,6 +449,7 @@ impl Session {
             return Ok(SurfaceFrameResult {
                 repainted: false,
                 motion_busy: false,
+                wake: fret_core::WakeDemand::Parked,
             });
         };
         let ns = (timestamp_ms * 1_000_000.0) as u64;

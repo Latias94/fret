@@ -17,7 +17,9 @@ use smol_str::SmolStr;
 
 use crate::{
     ValueKey,
-    patch::{AdmittedWindow, VirtualAdapterSnapshot, VirtualAdmission, WindowBudget},
+    patch::{
+        AdmittedWindow, VirtualAdapterSnapshot, VirtualAdmission, VirtualItemKey, WindowBudget,
+    },
     store::ValueField,
 };
 
@@ -25,10 +27,14 @@ use super::rom::{NO_REF, Owner};
 use super::{
     Binding, BundleError, DataStore, FretBundle, Guard, Instance, LiveBinding, MountedBundle,
     NodeDefaults, QUOTA, Retained, UiValue, WriteChannel, WriteTarget, rom, style, tree_error,
+    virtual_window::{
+        AdmittedItems, EditPin, EditPins, Occupant, WindowGeometry, admit_window, occupant_value,
+    },
 };
 
 pub(super) const MAX_MOUNT_NODES: usize = 32_768;
-const MAX_EXPANSION_DEPTH: usize = 96;
+const MAX_SETTLE_PASSES: usize = 96;
+const MAX_EXPANSION_DEPTH: usize = 256;
 
 pub(super) struct VirtualSource {
     pub(super) name: SmolStr,
@@ -43,12 +49,20 @@ pub(super) struct VirtualWindow {
     pub(super) rows: Vec<VirtualRow>,
     pub(super) identity: u64,
     pub(super) parent: Option<usize>,
+    pub(super) extents: [Option<u64>; 2],
+    pub(super) geometry: WindowGeometry,
+    pub(super) grid_placements: Option<Vec<super::virtual_window::Placement>>,
+    pub(super) edit_pins: SmallVec<[EditPin; 1]>,
+    pub(super) max_items: u64,
 }
 
 #[derive(Clone)]
 pub(super) struct VirtualRow {
     pub(super) frames: Range<usize>,
     pub(super) nodes: Range<usize>,
+    pub(super) occupant: Occupant,
+    pub(super) lease: crate::patch::VirtualKeyLease,
+    pub(super) public_geometry: bool,
 }
 
 #[cfg(feature = "source")]
@@ -106,6 +120,7 @@ struct Build<'a> {
     controller_scopes: BTreeMap<usize, usize>,
     public_parts: BTreeMap<(usize, u32), SmallVec<[usize; 1]>>,
     settled_branches: BTreeMap<(u64, usize), u32>,
+    edit_pins: Option<&'a EditPins>,
     prior_state: Option<super::reload::PriorState<'a>>,
     #[cfg(feature = "source")]
     seeded_entry: bool,
@@ -223,6 +238,7 @@ struct Site {
     keyed_row: bool,
     structural_branch: bool,
     controller: Option<(&'static str, usize)>,
+    wrapped_symbol: Option<u32>,
     root_directives: SmallVec<[(usize, usize); 2]>,
 }
 
@@ -279,7 +295,12 @@ struct LoopFrame {
     virtualized: bool,
     loop_identity: u64,
     items: Option<Arc<[UiValue]>>,
-    window: Option<(SmolStr, VirtualAdapterSnapshot, VirtualWindow)>,
+    window: Option<(
+        SmolStr,
+        VirtualAdapterSnapshot,
+        VirtualWindow,
+        Vec<Occupant>,
+    )>,
     count: usize,
     ordinal: usize,
     duplicates: BTreeMap<u64, u32>,
@@ -299,11 +320,16 @@ impl MountedBundle {
         entry: u16,
         parameters: &[(&str, UiValue)],
         input_roles: &[(SmolStr, fret_core::SeatId)],
-        previous: Option<(&MountedBundle, Option<&super::reload::RetainedOutput<'_>>)>,
+        previous: Option<(
+            &MountedBundle,
+            Option<&super::reload::RetainedOutput<'_>>,
+            Option<&EditPins>,
+        )>,
         #[cfg(feature = "source")] mut row_seed: Option<&mut super::row_pool::RowSeed<'_>>,
     ) -> Result<(), BundleError> {
-        let prior_state = previous.map(|(mount, retained_output)| {
+        let prior_state = previous.map(|(mount, retained_output, _)| {
             let mut prior = super::reload::PriorState::new(mount);
+            prior.forget_revoked_rows(&self.virtual_adapters);
             prior.retained_output = retained_output;
             prior
         });
@@ -324,19 +350,20 @@ impl MountedBundle {
             controller_scopes: BTreeMap::new(),
             public_parts: BTreeMap::new(),
             settled_branches: BTreeMap::new(),
+            edit_pins: previous.and_then(|(_, _, pins)| pins),
             prior_state,
             #[cfg(feature = "source")]
             seeded_entry: false,
         };
-        if !previous.is_some_and(|(prior, _)| {
+        if !previous.is_some_and(|(prior, ..)| {
             Arc::ptr_eq(&prior.rom, &build.mount.rom)
                 && prior.entry.name == build.mount.entry.name
                 && prior.input_roles == input_roles
         }) {
             build.validate_input_roles(entry)?;
         }
-        for pass in 0..MAX_EXPANSION_DEPTH {
-            let instance = build.instance(entry, None, None, parameters)?;
+        for pass in 0..MAX_SETTLE_PASSES {
+            let instance = build.instance(entry, None, None, None, parameters)?;
             let site = Site {
                 instance,
                 parent: None,
@@ -349,6 +376,7 @@ impl MountedBundle {
                 keyed_row: false,
                 structural_branch: false,
                 controller: build.controller(entry).map(|tag| (tag, instance)),
+                wrapped_symbol: build.wrapped_symbol(entry),
                 root_directives: SmallVec::new(),
             };
             #[cfg(feature = "source")]
@@ -361,7 +389,7 @@ impl MountedBundle {
             if !build.settle_branches()? {
                 break;
             }
-            if pass + 1 == MAX_EXPANSION_DEPTH {
+            if pass + 1 == MAX_SETTLE_PASSES {
                 return Err(super::mount_error(
                     "E216",
                     "structural output dependencies did not settle",
@@ -376,8 +404,15 @@ impl MountedBundle {
             }
             build.clear_cold_projection()?;
         }
-        let loop_dags = std::mem::take(&mut build.loop_dags);
-        let branches = std::mem::take(&mut build.branches);
+        build.finish()
+    }
+}
+
+impl Build<'_> {
+    fn finish(self) -> Result<(), BundleError> {
+        let build = self;
+        let loop_dags = build.loop_dags;
+        let branches = build.branches;
         let branch_dags: Vec<_> = branches
             .iter()
             .flat_map(|branch| branch.dags(build.mount).map(|dag| (branch.instance, dag)))
@@ -403,9 +438,6 @@ impl MountedBundle {
         build.mount.reindex_nodes();
         Ok(())
     }
-}
-
-impl Build<'_> {
     fn settle_branches(&mut self) -> Result<bool, BundleError> {
         if self.mount.port_schedule.is_empty() || self.branches.is_empty() {
             return Ok(false);
@@ -543,11 +575,16 @@ impl Build<'_> {
         .map(|spec| spec.tag)
     }
 
+    fn wrapped_symbol(&self, owner: u16) -> Option<u32> {
+        super::anatomy::wrapper_symbol(self.mount.rom.owners.get(&owner)?)
+    }
+
     fn instance(
         &mut self,
         owner: u16,
         caller: Option<(usize, usize)>,
         theme_parent: Option<usize>,
+        projection: Option<(u64, Option<usize>)>,
         provided: &[(&str, UiValue)],
     ) -> Result<usize, BundleError> {
         let id = self.mount.instances.len();
@@ -560,7 +597,7 @@ impl Build<'_> {
             .bundle
             .string(definition.name)
             .ok_or(rom::INVALID)?;
-        let identity = if let Some((parent, record)) = caller {
+        let mut identity = if let Some((parent, record)) = caller {
             let parent = self.mount.instances.get(parent).ok_or(rom::INVALID)?;
             let caller_owner = self
                 .mount
@@ -571,6 +608,12 @@ impl Build<'_> {
             site_identity(&self.mount.bundle, parent.identity, caller_owner, record)?
         } else {
             blake3_64(name.as_bytes())
+        };
+        let theme_parent = if let Some((projection_id, projected_theme)) = projection {
+            identity = scoped_identity(identity, projection_id);
+            projected_theme
+        } else {
+            theme_parent
         };
         let bundle = self.mount.bundle.clone();
         let params = parameters(&bundle, definition)?;
@@ -602,7 +645,8 @@ impl Build<'_> {
             } else if let Some((parent, _)) = caller
                 && let Some(actual) = actuals.iter().find(|actual| {
                     bundle.string(actual.value.name) == Some(name)
-                        && self.has_actual(parent, **actual)
+                        && (self.has_actual(parent, **actual)
+                            || self.write_channel(parent, **actual).is_some())
                 })
             {
                 let channel = self.write_channel(parent, *actual);
@@ -625,7 +669,7 @@ impl Build<'_> {
             } else if let Some(default) = default {
                 if mode == 0 {
                     self.mount.instances[id].actuals.push((id, slot, default));
-                } else if default.taint == TAINT_PUBLIC {
+                } else {
                     self.mount.instances[id].channels.insert(
                         slot,
                         WriteChannel {
@@ -707,7 +751,7 @@ impl Build<'_> {
                             index: body,
                             site: row_site,
                         });
-                    } else if let Some((adapter, _, window)) = frame.window {
+                    } else if let Some((adapter, _, window, _)) = frame.window {
                         self.mount
                             .virtual_windows
                             .entry(adapter)
@@ -1038,7 +1082,9 @@ impl Build<'_> {
                     (record.tag == rom::FILL && self.mount.bundle.string(record.symbol) == name)
                         .then_some(index)
                 });
-                if let Some(fill) = fill {
+                if let Some(fill) = fill
+                    && self.fill_is_supplied(caller_site.clone(), fill)?
+                {
                     let bindings = caller_owner
                         .children(fill)
                         .filter(|(_, r)| r.tag == rom::FILL_ARG);
@@ -1117,7 +1163,14 @@ impl Build<'_> {
                         .filter(|(_, r)| {
                             matches!(
                                 r.tag,
-                                rom::NODE | rom::IF | rom::MATCH | rom::FOR | rom::SLOT
+                                rom::NODE
+                                    | rom::IF
+                                    | rom::MATCH
+                                    | rom::FOR
+                                    | rom::SLOT
+                                    | rom::LET
+                                    | rom::PROVIDE
+                                    | rom::CONSUME
                             )
                         })
                         .map(|(index, _)| index)
@@ -1127,7 +1180,7 @@ impl Build<'_> {
                         return Ok((!children.is_empty()).then_some(Step::Items {
                             remaining_rev: children,
                             site: caller_site,
-                            handle_provide: false,
+                            handle_provide: true,
                         }));
                     }
                 }
@@ -1139,6 +1192,95 @@ impl Build<'_> {
             site: site.clone(),
             handle_provide: true,
         }))
+    }
+
+    fn fill_is_supplied(&self, mut site: Site, mut fill: usize) -> Result<bool, BundleError> {
+        let mut depth = 0usize;
+        loop {
+            let owner = self.owner(&site)?;
+            let record = owner.records.get(fill).ok_or(rom::INVALID)?;
+            if record.flags & rom::FILL_RELAY == 0 {
+                return Ok(true);
+            }
+            let mut children = owner.children(fill).filter(|(_, r)| r.tag != rom::FILL_ARG);
+            let Some((first_index, first_record)) = children.next() else {
+                return Ok(true);
+            };
+            if children.next().is_some() {
+                return Ok(true);
+            }
+            let slot_index = if first_record.tag == rom::BODY {
+                let mut body_children = owner.children(first_index);
+                let Some((slot_index, slot_record)) = body_children.next() else {
+                    return Ok(true);
+                };
+                if slot_record.tag != rom::SLOT || body_children.next().is_some() {
+                    return Ok(true);
+                }
+                slot_index
+            } else if first_record.tag == rom::SLOT {
+                first_index
+            } else {
+                return Ok(true);
+            };
+            let has_fallback = owner.children(slot_index).any(|(i, r)| {
+                if r.tag == rom::SLOT_ARGS {
+                    false
+                } else if r.tag == rom::BODY {
+                    owner.children(i).next().is_some()
+                } else {
+                    true
+                }
+            });
+            if has_fallback {
+                return Ok(true);
+            }
+            let Some((upstream_caller, upstream_call)) = site.caller else {
+                return Ok(false);
+            };
+            depth += 1;
+            if depth > 64 {
+                return Err(QUOTA.into());
+            }
+            let slot_record = owner.records.get(slot_index).ok_or(rom::INVALID)?;
+            let upstream_name = self.mount.bundle.string(slot_record.symbol);
+            site = Site {
+                instance: upstream_caller,
+                caller: self.mount.instances[upstream_caller].caller,
+                ..site
+            };
+            let upstream_owner = self.owner(&site)?;
+            let Some(body) = upstream_owner
+                .children(upstream_call)
+                .find_map(|(i, r)| (r.tag == rom::NODE_BODY).then_some(i))
+            else {
+                return Ok(false);
+            };
+            if let Some(upstream_fill) = upstream_owner.children(body).find_map(|(i, r)| {
+                (r.tag == rom::FILL && self.mount.bundle.string(r.symbol) == upstream_name)
+                    .then_some(i)
+            }) {
+                fill = upstream_fill;
+                continue;
+            }
+            if upstream_name.is_none() {
+                let has_default = upstream_owner.children(body).any(|(_, r)| {
+                    matches!(
+                        r.tag,
+                        rom::NODE
+                            | rom::IF
+                            | rom::MATCH
+                            | rom::FOR
+                            | rom::SLOT
+                            | rom::LET
+                            | rom::PROVIDE
+                            | rom::CONSUME
+                    )
+                });
+                return Ok(has_default);
+            }
+            return Ok(false);
+        }
     }
 
     #[inline(never)]
@@ -1166,18 +1308,24 @@ impl Build<'_> {
             (record.tag == rom::DIRECTIVE_ATTACHMENT
                 && matches!(
                     self.mount.bundle.string(record.symbol),
-                    Some("attach_to" | "input_seat")
+                    Some(
+                        "attach_to"
+                            | "input_seat"
+                            | "theme"
+                            | "portal"
+                            | "portal_host"
+                            | "anchor_to"
+                            | "visual_from"
+                            | "focus"
+                            | "focus_scope"
+                            | "container"
+                    )
                 ))
             .then_some((site.instance, index))
         }));
         let projects_directives = !root_directives.is_empty();
         let ports = super::ports::decode(self.mount, callee, ports)?;
-        let instance = self.instance(callee, Some(caller), site.parent, &[])?;
-        if let Some((projection, theme_parent)) = site.projection {
-            let callee = &mut self.mount.instances[instance];
-            callee.identity = scoped_identity(callee.identity, projection);
-            callee.theme_parent = theme_parent;
-        }
+        let instance = self.instance(callee, Some(caller), site.parent, site.projection, &[])?;
         for port in ports {
             if self
                 .ports
@@ -1203,6 +1351,7 @@ impl Build<'_> {
                 .controller(callee)
                 .map(|tag| (tag, instance))
                 .or(site.controller),
+            wrapped_symbol: self.wrapped_symbol(callee).or(site.wrapped_symbol),
             root_directives,
             ..site.clone()
         };
@@ -1332,6 +1481,10 @@ impl Build<'_> {
         let mut props = Vec::new();
         let actuals = self.projected_actuals(owner, index, site.instance);
         for (instance, actual) in actuals {
+            if !self.has_actual(instance, actual) && self.write_channel(instance, actual).is_none()
+            {
+                continue;
+            }
             if let Some(name) = bundle.string(actual.value.name) {
                 let property = style::property_key(tag, name);
                 writebacks.retain(|(key, _)| key != &property);
@@ -1540,6 +1693,7 @@ impl Build<'_> {
         self.mount.nodes.push(Retained {
             record: node_record,
             tag,
+            wrapped_symbol: site.wrapped_symbol,
             part_name,
             self_part,
             input_role,
@@ -1572,7 +1726,11 @@ impl Build<'_> {
             material: false,
             text_reveal_mask: 0,
             media_mask: 0,
+            authored_pseudo_mask: fret_core::PseudoState::empty(),
+            authored_display: None,
+            projected_text_hash: None,
             motion: None,
+            host_slot_style: None,
         });
         for part in parts {
             self.publish_part(site.instance, part, parent)?;
@@ -1610,6 +1768,7 @@ impl Build<'_> {
                         gates: site.gates.clone(),
                         projection: site.projection.map(|(scope, _)| (scope, Some(parent))),
                         controller: None,
+                        wrapped_symbol: None,
                         root_directives: SmallVec::new(),
                         ..site.clone()
                     },
@@ -1696,6 +1855,7 @@ impl Build<'_> {
                             root,
                             caller,
                             record.tag == rom::PART,
+                            record.flags != 0,
                         );
                     if (local || forwarded)
                         && style::gates_pass(
@@ -1731,13 +1891,19 @@ impl Build<'_> {
         callee_root: usize,
         caller: usize,
         is_part: bool,
+        exported: bool,
     ) -> bool {
         match self.nearest_controller(Some(endpoint)) {
-            // A nested controller can be an enclosing controller's part when
-            // the enclosing controller explicitly selects that public root.
-            Some((root, _)) if root == endpoint => self
-                .nearest_controller(self.mount.nodes[root].parent)
-                .is_some_and(|(_, scope)| scope == caller),
+            // A nested controller root tracks its own role via `self_part`. An
+            // unexported `as part X = Y` always targets the enclosing controller,
+            // whereas `as export part` / `export part` binds only when the
+            // enclosing controller itself owns the call.
+            Some((root, _)) if root == endpoint => {
+                (is_part && !exported)
+                    || self
+                        .nearest_controller(self.mount.nodes[root].parent)
+                        .is_some_and(|(_, scope)| scope == caller)
+            }
             boundary => is_part && boundary.is_none_or(|(root, _)| root < callee_root),
         }
     }
@@ -1831,7 +1997,7 @@ impl Build<'_> {
     }
 
     fn write_channel(&mut self, instance: usize, actual: Actual) -> Option<WriteChannel> {
-        if actual.flags & 3 < 2 || actual.value.taint != TAINT_PUBLIC {
+        if actual.flags & 3 < 2 {
             return None;
         }
         let (opcode, slot, fields) = self.actual_source(instance, actual.value)?;
@@ -1844,9 +2010,19 @@ impl Build<'_> {
                 .get(&slot)?
                 .clone(),
             OP_LOAD_EXTERN => {
-                let path = self.mount.writeback_channel(slot)?;
+                let external = self.mount.bus.externs.get(&slot)?;
+                if external.descriptor.flags & fret_loader::EXTERN_FLAG_READONLY != 0 {
+                    return None;
+                }
+                let path = external.path;
+                let expect_secret = actual.value.taint != TAINT_PUBLIC
+                    || external.descriptor.flags
+                        & (fret_loader::EXTERN_FLAG_IS_OUTER_SECRET
+                            | fret_loader::EXTERN_FLAG_CONTAINS_SECRET)
+                        != 0;
                 if !self.store.is_host_source(path)
-                    || self.store.privacy(path) != Some(crate::PathPrivacy::Public)
+                    || (self.store.privacy(path) == Some(crate::PathPrivacy::Secret))
+                        != expect_secret
                 {
                     return None;
                 }
@@ -2055,8 +2231,19 @@ impl Build<'_> {
         let loop_identity =
             u64::from_le_bytes([byte0, byte1, byte2, byte3, byte4, byte5, byte6, byte7]);
         let (items, window) = if virtualized {
-            let Some((adapter, snapshot, budget, item_ty, admitted)) =
-                self.virtual_window(index, &site, source)?
+            let Some((
+                adapter,
+                snapshot,
+                budget,
+                item_ty,
+                extents,
+                AdmittedItems {
+                    admitted,
+                    occupants,
+                    pins,
+                    grid_placements,
+                },
+            )) = self.virtual_window(index, &site, source, loop_identity)?
             else {
                 return Ok(None);
             };
@@ -2068,11 +2255,17 @@ impl Build<'_> {
                     VirtualWindow {
                         budget,
                         item_ty,
-                        rows: Vec::with_capacity(admitted.rows.len()),
+                        rows: Vec::with_capacity(occupants.len()),
                         admitted,
                         identity: loop_identity,
                         parent: site.parent,
+                        extents,
+                        geometry: WindowGeometry::default(),
+                        grid_placements,
+                        edit_pins: pins,
+                        max_items: max,
                     },
+                    occupants,
                 )),
             )
         } else {
@@ -2092,7 +2285,7 @@ impl Build<'_> {
         };
         let count = window.as_ref().map_or_else(
             || items.as_ref().map_or(0, |items| items.len()),
-            |(_, _, window)| window.admitted.rows.len(),
+            |(_, _, _, occupants)| occupants.len(),
         );
         if count as u64 > max {
             return Err(super::mount_error(
@@ -2124,11 +2317,11 @@ impl Build<'_> {
     #[inline(never)]
     fn step_loop(&mut self, frame: &mut LoopFrame) -> Result<Option<(usize, Site)>, BundleError> {
         if let Some((id, first_node, row_ordinal)) = frame.active_row.take()
-            && let Some((adapter, snapshot, window)) = &mut frame.window
+            && let Some((adapter, snapshot, window, occupants)) = &mut frame.window
         {
+            let occupant = occupants.get(row_ordinal).ok_or(rom::INVALID)?.clone();
             #[cfg(feature = "source")]
             {
-                let (_, key) = &window.admitted.rows[row_ordinal];
                 let generation = snapshot.generation();
                 for index in first_node..self.mount.nodes.len() {
                     if self.mount.nodes[index].parent == frame.site.parent {
@@ -2138,16 +2331,26 @@ impl Build<'_> {
                             .or_insert_with(|| VirtualRowRoot {
                                 adapter: adapter.clone(),
                                 generation,
-                                key: crate::patch::VirtualItemKey::Row(key.clone()),
+                                key: occupant.key.clone(),
                             });
                     }
                 }
             }
             #[cfg(not(feature = "source"))]
-            let _ = (adapter, snapshot, row_ordinal);
+            let _ = snapshot;
+            let lease = self
+                .mount
+                .virtual_adapters
+                .lease_admitted_key(adapter, occupant.key.clone())
+                .ok_or(rom::INVALID)?;
             window.rows.push(VirtualRow {
                 frames: id..self.mount.instances.len(),
                 nodes: first_node..self.mount.nodes.len(),
+                occupant,
+                lease,
+                public_geometry: self.mount.nodes[first_node..]
+                    .iter()
+                    .all(|node| !node.secret),
             });
         }
         if frame.ordinal >= frame.count {
@@ -2157,13 +2360,19 @@ impl Build<'_> {
         frame.ordinal += 1;
         let id = self.mount.instances.len();
         let (item, virtual_key, item_index) =
-            if let Some((adapter, snapshot, window)) = &frame.window {
-                let (index, key) = &window.admitted.rows[ordinal];
-                let item = snapshot.row_at(*index).ok_or(rom::INVALID)?;
+            if let Some((adapter, snapshot, window, occupants)) = &frame.window {
+                let occupant = occupants.get(ordinal).ok_or(rom::INVALID)?;
+                let value = occupant_value(snapshot, &window.edit_pins, occupant)?;
+                let item = occupant.project_value(value, window.budget)?;
+                let index = occupant.index()?;
                 (
                     item,
-                    Some((adapter.as_str(), snapshot.generation(), key)),
-                    *index,
+                    Some((
+                        adapter.as_str(),
+                        snapshot.generation(),
+                        occupant.key.clone(),
+                    )),
+                    index,
                 )
             } else {
                 (
@@ -2171,9 +2380,10 @@ impl Build<'_> {
                         .items
                         .as_ref()
                         .and_then(|items| items.get(ordinal))
-                        .ok_or(rom::INVALID)?,
+                        .ok_or(rom::INVALID)?
+                        .clone(),
                     None,
-                    ordinal,
+                    UiValue::I64(i64::try_from(ordinal).map_err(|_| rom::INVALID)?),
                 )
             };
         if id >= MAX_MOUNT_NODES {
@@ -2186,13 +2396,10 @@ impl Build<'_> {
             .ok_or(rom::INVALID)?;
         let mut parameters = outer.parameters.clone();
         if let Some(slot) = frame.item_slot {
-            parameters.insert(slot, item.clone());
+            parameters.insert(slot, item);
         }
         if let Some(slot) = frame.index_slot {
-            parameters.insert(
-                slot,
-                UiValue::I64(i64::try_from(item_index).map_err(|_| rom::INVALID)?),
-            );
+            parameters.insert(slot, item_index);
         }
         self.mount.instances.push(Instance {
             owner: outer.owner,
@@ -2227,7 +2434,7 @@ impl Build<'_> {
         );
         let key_hash = if let Some((adapter, generation, key)) = virtual_key {
             scoped_identity(
-                virtual_key_hash(generation, key).ok_or(rom::INVALID)?,
+                virtual_key_hash(generation, &key).ok_or(rom::INVALID)?,
                 blake3_64(adapter.as_bytes()),
             )
         } else {
@@ -2264,6 +2471,7 @@ impl Build<'_> {
         index: usize,
         site: &Site,
         source: u32,
+        identity: u64,
     ) -> Result<Option<AdmittedLoop>, BundleError> {
         let owner = self.owner(site)?;
         let bundle = self.mount.bundle.clone();
@@ -2300,10 +2508,52 @@ impl Build<'_> {
         if !(1..=MAX_MOUNT_NODES).contains(&capacity) {
             return Err(QUOTA.into());
         }
+        let mut extent = |name| -> Result<Option<u64>, BundleError> {
+            let Some(binding) = binding(name) else {
+                return Ok(None);
+            };
+            if let Some(crate::runtime::bundle::Constant {
+                ty: fret_loader::TY_LENGTH_ID,
+                value: crate::runtime::bundle::ConstantValue::Bits(bits),
+            }) = rom::literal(&bundle, binding.dag)
+            {
+                return Ok(Some(bits));
+            }
+            let input = style::Inputs::app(
+                self.mount,
+                self.store,
+                Some(site.instance),
+                site.parent,
+                Some(self.tree),
+            );
+            let bits =
+                super::vm::evaluate_with(&bundle, binding.dag, &input, self.tree, |value, _| {
+                    let length = value.value().as_length()?;
+                    match length {
+                        super::vm::LengthValue::Unit(unit, amount)
+                            if amount.is_finite() && amount > 0.0 && unit.tag() != 6 =>
+                        {
+                            Some((u64::from(unit.tag()) << 32) | u64::from(amount.to_bits()))
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()
+                .flatten()
+                .ok_or(rom::INVALID)?;
+            Ok(Some(bits))
+        };
+        let row_extent = match extent("@virtual:extent")? {
+            Some(bits) => Some(bits),
+            None => extent("@virtual:row_extent")?,
+        };
+        let col_extent = extent("@virtual:col_extent")?;
+        let extents = [row_extent, col_extent];
+        let grid = extents[1].is_some();
         let budget = WindowBudget {
             rows: integer("@virtual:rows", capacity)?,
-            columns: binding("@virtual:cols")
-                .map(|_| integer("@virtual:cols", capacity))
+            columns: grid
+                .then(|| integer("@virtual:cols", capacity))
                 .transpose()?,
             cells: capacity,
             frozen_rows: integer("@virtual:frozen_rows", 0)?,
@@ -2370,33 +2620,32 @@ impl Build<'_> {
             .virtual_adapters
             .get(&adapter)
             .ok_or_else(|| super::mount_error("E410", "virtual adapter snapshot is missing"))?;
-        let windows = self
-            .mount
-            .virtual_windows
-            .get(&adapter)
-            .into_iter()
-            .flatten();
-        let admitted =
-            if let Some(window) = windows.into_iter().find(|window| window.budget == budget) {
-                Arc::clone(&window.admitted)
-            } else {
-                VirtualAdmission::default()
-                    .admit(&adapter, snapshot, budget)
-                    .map_err(BundleError::VirtualAdapter)?
-            };
-        if admitted.columns.is_some() {
-            return Err(super::mount_error(
-                "E307",
-                "expected a one-dimensional virtual adapter",
-            ));
-        }
+        let pins = self
+            .edit_pins
+            .and_then(|pins| pins.get(&identity))
+            .cloned()
+            .unwrap_or_default();
+        let admitted = admit_window(
+            &mut VirtualAdmission::default(),
+            &adapter,
+            snapshot,
+            budget,
+            pins,
+        )?;
         let adapter_items = bundle.child_type(dag.result_ty, 0).ok_or(rom::INVALID)?;
         let item_ty = bundle.child_type(adapter_items, 0).ok_or(rom::INVALID)?;
-        for (index, _) in &admitted.rows {
-            let item = snapshot.row_at(*index).ok_or(rom::INVALID)?;
+        for occupant in &admitted.occupants {
+            let item = occupant_value(snapshot, &admitted.pins, occupant)?;
             self.mount.check_virtual_item(item_ty, item)?;
         }
-        Ok(Some((adapter, snapshot.clone(), budget, item_ty, admitted)))
+        Ok(Some((
+            adapter,
+            snapshot.clone(),
+            budget,
+            item_ty,
+            extents,
+            admitted,
+        )))
     }
 
     fn owner(&self, site: &Site) -> Result<&Owner, BundleError> {
@@ -2419,7 +2668,8 @@ type AdmittedLoop = (
     VirtualAdapterSnapshot,
     WindowBudget,
     u16,
-    Arc<AdmittedWindow>,
+    [Option<u64>; 2],
+    AdmittedItems,
 );
 
 impl MountedBundle {
@@ -2444,7 +2694,7 @@ pub(super) fn virtual_row_identity(
     loop_id: u64,
     adapter: &str,
     generation: u64,
-    key: &ValueKey,
+    key: &VirtualItemKey,
 ) -> Option<u64> {
     let key = scoped_identity(
         virtual_key_hash(generation, key)?,
@@ -2461,24 +2711,35 @@ fn row_identity(loop_id: u64, key: u64, duplicate: u32) -> u64 {
     blake3_64(&bytes)
 }
 
-fn virtual_key_hash(generation: u64, key: &ValueKey) -> Option<u64> {
+fn virtual_key_hash(generation: u64, key: &VirtualItemKey) -> Option<u64> {
     let mut hash = fret_loader::Blake3Hasher::new();
     hash.update(&generation.to_le_bytes());
+    let mut feed = |key: &ValueKey| {
+        match key {
+            ValueKey::I64(value) => {
+                hash.update(b"i");
+                hash.update(&value.to_le_bytes());
+            }
+            ValueKey::U64(value) => {
+                hash.update(b"u");
+                hash.update(&value.to_le_bytes());
+            }
+            ValueKey::Str(value) => {
+                hash.update(b"s");
+                hash.update(&(value.len() as u64).to_le_bytes());
+                hash.update(value.as_bytes());
+            }
+            _ => return None,
+        }
+        Some(())
+    };
     match key {
-        ValueKey::I64(value) => {
-            hash.update(b"i");
-            hash.update(&value.to_le_bytes());
+        VirtualItemKey::Row(row) => feed(row)?,
+        VirtualItemKey::Cell { row, column } => {
+            feed(row)?;
+            feed(column)?;
         }
-        ValueKey::U64(value) => {
-            hash.update(b"u");
-            hash.update(&value.to_le_bytes());
-        }
-        ValueKey::Str(value) => {
-            hash.update(b"s");
-            hash.update(value.as_bytes());
-        }
-        _ => return None,
-    }
+    };
     let [a, b, c, d, e, f, g, h, ..] = hash.finalize();
     Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }

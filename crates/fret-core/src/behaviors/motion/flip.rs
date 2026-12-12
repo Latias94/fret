@@ -1,18 +1,18 @@
-use fret_render::{Affine2d, Rect};
+use fret_render::Rect;
 use rustc_hash::FxHashMap;
 
-use super::{Curve, SpringState, TransitionSpec, valid_duration};
+use super::{TransitionSpec, curve::CurveTrack, spring::Epsilon, valid_duration};
 use crate::{
-    ChangeSource, ClockDomain, DirtyFlags, EventKind, NodeId, OccupantEpoch, UiTree, WakeReason,
+    ChangeSource, ClockDomain, DirtyFlags, EventKind, FlipMode, NodeId, OccupantEpoch, UiTree,
+    WakeDemand, WakeReason, spatial::FlipProjection,
 };
 
 #[derive(Debug, Default)]
 pub(crate) struct LayoutTransitions {
-    specs: FxHashMap<NodeId, TransitionSpec>,
+    specs: FxHashMap<NodeId, (TransitionSpec, FlipMode)>,
     tracks: FxHashMap<NodeId, Flip>,
     changed_scratch: Vec<NodeId>,
     completed_scratch: Vec<(NodeId, OccupantEpoch)>,
-    tick_count: u64,
 }
 
 /// A FLIP sample in the layout parent's coordinates, before inherited transforms.
@@ -27,112 +27,21 @@ pub struct FlipState {
 #[derive(Debug, Clone, Copy)]
 struct Flip {
     occupant: OccupantEpoch,
-    track: FlipTrack,
+    track: CurveTrack,
+    mode: FlipMode,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Sample {
-    offset: [f32; 4],
-    velocity: [f32; 4],
-}
-
-#[derive(Debug, Clone, Copy)]
-enum FlipTrack {
-    Timed {
-        spec: TransitionSpec,
-        elapsed: f32,
-        initial: [f32; 4],
-        correction: [f32; 4],
-        sample: Sample,
-    },
-    Spring {
-        axes: [SpringState; 4],
-        response: f32,
-        damping: f32,
-    },
-}
-
-impl FlipTrack {
-    fn new(spec: TransitionSpec, offset: [f32; 4], velocity: Option<[f32; 4]>) -> Self {
-        match spec.curve {
-            Curve::Spring { response, damping } => Self::Spring {
-                axes: std::array::from_fn(|axis| SpringState {
-                    pos: offset[axis],
-                    vel: velocity.map_or(0.0, |v| v[axis]),
-                    target: 0.0,
-                }),
-                response,
-                damping,
-            },
-            _ => {
-                let slope = spec.curve.slope_at(0.0);
-                let correction = velocity.map_or([0.0; 4], |velocity| {
-                    std::array::from_fn(|i| velocity[i] * spec.duration + offset[i] * slope)
-                });
-                Self::Timed {
-                    spec,
-                    elapsed: 0.0,
-                    initial: offset,
-                    correction,
-                    sample: Sample {
-                        offset,
-                        velocity: velocity
-                            .unwrap_or_else(|| offset.map(|px| -px * slope / spec.duration)),
-                    },
-                }
-            }
-        }
-    }
-
-    fn sample(self) -> Sample {
-        match self {
-            Self::Timed { sample, .. } => sample,
-            Self::Spring { axes, .. } => Sample {
-                offset: axes.map(|spring| spring.pos),
-                velocity: axes.map(|spring| spring.vel),
-            },
-        }
-    }
-
-    fn advance(&mut self, seconds: f32) -> bool {
-        match self {
-            Self::Timed {
-                spec,
-                elapsed,
-                initial,
-                correction,
-                sample,
-            } => {
-                if seconds == 0.0 {
-                    return true;
-                }
-                *elapsed += seconds;
-                if *elapsed >= spec.duration {
-                    return false;
-                }
-                let t = *elapsed / spec.duration;
-                let remaining = 1.0 - spec.curve.sample(t);
-                let slope = spec.curve.slope_at(t);
-                // This Hermite term matches the incoming tangent and vanishes at the end.
-                let blend = t * (1.0 - t).powi(2);
-                let blend_slope = (1.0 - t) * (1.0 - 3.0 * t);
-                sample.offset =
-                    std::array::from_fn(|i| initial[i] * remaining + correction[i] * blend);
-                sample.velocity = std::array::from_fn(|i| {
-                    (-initial[i] * slope + correction[i] * blend_slope) / spec.duration
-                });
-                true
-            }
-            Self::Spring {
-                axes,
-                response,
-                damping,
-            } => {
-                for axis in axes.iter_mut() {
-                    axis.advance(seconds, *response, *damping);
-                }
-                !axes.iter().all(|axis| axis.settled())
-            }
+impl Flip {
+    fn project(self, layout: Rect, [x, y, width, height]: [f32; 4]) -> FlipProjection {
+        let [rest_x, rest_y, _, _] = self.track.target();
+        FlipProjection {
+            bounds: Rect::new(
+                layout.x + (x - rest_x),
+                layout.y + (y - rest_y),
+                width.max(0.0),
+                height.max(0.0),
+            ),
+            mode: self.mode,
         }
     }
 }
@@ -147,52 +56,46 @@ impl LayoutTransitions {
         !self.tracks.is_empty()
     }
 
-    pub(crate) fn affine(&self, id: NodeId, bounds: Rect) -> Option<Affine2d> {
-        self.projection(id, bounds).map(|(_, resize)| resize)
+    pub(crate) fn contains(&self, id: NodeId) -> bool {
+        self.tracks.contains_key(&id)
     }
 
-    pub(crate) fn projection(&self, id: NodeId, bounds: Rect) -> Option<(Rect, Affine2d)> {
-        if bounds.width <= 0.0 || bounds.height <= 0.0 {
-            return None;
-        }
-        let [x, y, dw, dh] = self.tracks.get(&id)?.track.sample().offset;
-        let displayed = Rect::new(
-            bounds.x + x,
-            bounds.y + y,
-            bounds.width + dw,
-            bounds.height + dh,
-        );
-        let (width, height) = (
-            displayed.width / bounds.width,
-            displayed.height / bounds.height,
-        );
-        let resize = Affine2d::from_cols(
-            [width, 0.0],
-            [0.0, height],
-            [x + bounds.x * (1.0 - width), y + bounds.y * (1.0 - height)],
-        );
-        Some((displayed, resize))
+    pub(super) fn active_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.tracks.keys().copied()
+    }
+
+    pub(crate) fn projection(&self, id: NodeId, bounds: Rect) -> Option<FlipProjection> {
+        let flip = self.live_projection(id, bounds)?;
+        Some(flip.project(bounds, flip.track.sample().position))
+    }
+
+    pub(crate) fn endpoints(&self, id: NodeId, bounds: Rect) -> Option<[FlipProjection; 2]> {
+        let flip = self.live_projection(id, bounds)?;
+        Some(
+            [flip.track.start().position, flip.track.target()]
+                .map(|pose| flip.project(bounds, pose)),
+        )
+    }
+
+    fn live_projection(&self, id: NodeId, bounds: Rect) -> Option<Flip> {
+        (bounds.width > 0.0 && bounds.height > 0.0).then(|| self.tracks.get(&id).copied())?
     }
 }
 
 impl UiTree {
     /// Reads the displayed border box and velocity contributed by an active FLIP.
     pub fn flip_state(&self, id: NodeId) -> Option<FlipState> {
-        let flip = self.motion.flips.tracks.get(&id)?;
-        let rect = self.local_bounds(id)?;
-        let Sample {
-            offset: [x, y, w, h],
-            velocity,
-        } = flip.track.sample();
+        let sample = self.motion.flips.tracks.get(&id)?.track.sample();
+        let [x, y, width, height] = sample.position;
         Some(FlipState {
-            bounds: Rect::new(rect.x + x, rect.y + y, rect.width + w, rect.height + h),
-            velocity,
+            bounds: Rect::new(x, y, width.max(0.0), height.max(0.0)),
+            velocity: sample.velocity,
         })
     }
 
     /// Counts accepted Core animation ticks, including zero-delta ticks.
     pub fn animation_tick_count(&self) -> u64 {
-        self.motion.flips.tick_count
+        self.motion.tick_count
     }
 
     /// The most recent explicit frame epoch accepted by the animation clock.
@@ -203,49 +106,75 @@ impl UiTree {
     pub(crate) fn any_surface_motion(
         &self,
         root: NodeId,
-        mut accepts: impl FnMut(WakeReason, Option<NodeId>) -> bool,
+        now: u64,
+        mut accepts: impl FnMut(WakeReason, Option<NodeId>, WakeDemand) -> bool,
     ) -> bool {
+        use WakeDemand::ContinuousFrame;
         let on_surface = |id| self.is_presented_on(root, id);
         self.motion
             .starting
             .iter()
             .copied()
-            .any(|id| on_surface(id) && accepts(WakeReason::Entrance, Some(id)))
+            .any(|id| on_surface(id) && accepts(WakeReason::Entrance, Some(id), ContinuousFrame))
             || self.motion.flips.tracks.iter().any(|(&id, flip)| {
                 self.occupant_epoch(id) == Some(flip.occupant)
                     && on_surface(id)
-                    && accepts(WakeReason::Flip, Some(id))
+                    && accepts(WakeReason::Flip, Some(id), ContinuousFrame)
             })
             || self.motion.active.iter().copied().any(|id| {
                 let node = &self.motion.nodes[&id];
                 on_surface(id)
                     && !node.frozen
-                    && (node.exit_phase.is_some() && accepts(WakeReason::Exit, Some(id))
-                        || node.transitions_need_tick()
-                            && accepts(WakeReason::Transition, Some(id))
+                    && (node.exit_needs_frame()
+                        && accepts(WakeReason::Exit, Some(id), ContinuousFrame)
+                        || node.transitions_need_frame()
+                            && accepts(WakeReason::Transition, Some(id), ContinuousFrame)
                         || node.player.as_ref().is_some_and(|player| {
-                            player.waking_timelines(self, id).next().is_some()
-                        }) && accepts(WakeReason::Animation, Some(id)))
+                            player.waking_timelines(self, id).any(|(timeline, exit)| {
+                                let reason = if exit {
+                                    WakeReason::Exit
+                                } else {
+                                    WakeReason::Animation
+                                };
+                                accepts(reason, Some(id), timeline.wake(self, node.clock, now))
+                            })
+                        }))
             })
             || self.text_selection_scroll_active(root)
-                && accepts(WakeReason::TextSelectionScroll, self.focused())
-            || self.scroll_motion.running_on(root, on_surface) && accepts(WakeReason::Scroll, None)
-            || self.has_surface_pointer_work(root) && accepts(WakeReason::PointerWork, None)
+                && accepts(
+                    WakeReason::TextSelectionScroll,
+                    self.focused(),
+                    ContinuousFrame,
+                )
+            || self.scroll_motion.running_on(root, on_surface)
+                && accepts(WakeReason::Scroll, None, ContinuousFrame)
+            || self.has_surface_pointer_work(root)
+                && accepts(WakeReason::PointerWork, None, ContinuousFrame)
             || !self.reduced_motion()
                 && self.text_effect_nodes.iter().copied().any(|id| {
                     on_surface(id)
                         && self.text_effect_visible(id, true)
-                        && accepts(WakeReason::TextEffect, Some(id))
+                        && accepts(WakeReason::TextEffect, Some(id), ContinuousFrame)
                 })
     }
 
-    /// Animates subsequent layout changes with an independent paint-space transform.
+    /// Animates subsequent layout changes, redrawing each sampled border box.
     pub fn set_layout_transition(&mut self, id: NodeId, spec: Option<TransitionSpec>) {
+        self.set_layout_transition_with_mode(id, spec, FlipMode::Redraw);
+    }
+
+    /// Chooses the paint policy for subsequent layout transitions.
+    pub fn set_layout_transition_with_mode(
+        &mut self,
+        id: NodeId,
+        spec: Option<TransitionSpec>,
+        mode: FlipMode,
+    ) {
         if self.kind(id).is_none() {
             return;
         }
         if let Some(spec) = spec.filter(|spec| valid_duration(spec.duration)) {
-            self.motion.flips.specs.insert(id, spec);
+            self.motion.flips.specs.insert(id, (spec, mode));
         } else {
             self.motion.flips.specs.remove(&id);
             self.retire_flip_occupant(id);
@@ -275,7 +204,7 @@ impl UiTree {
     }
 
     pub(crate) fn layout_transition_changed(&mut self, id: NodeId, previous: Rect, bounds: Rect) {
-        let Some(&spec) = self.motion.flips.specs.get(&id) else {
+        let Some(&(spec, mode)) = self.motion.flips.specs.get(&id) else {
             return;
         };
         let Some(occupant) = self.occupant_epoch(id) else {
@@ -296,44 +225,42 @@ impl UiTree {
             .tracks
             .get(&id)
             .filter(|flip| flip.occupant == occupant)
-            .map(|flip| flip.track.sample());
-        let delta = [
-            previous.x - bounds.x,
-            previous.y - bounds.y,
-            previous.width - bounds.width,
-            previous.height - bounds.height,
-        ];
-        // The track carries a displayed rectangle and its tangent in parent coordinates.
-        // The pivot and resize both follow that rectangle when the node's mapping is composed.
-        let offset = prior.map_or(delta, |sample| {
-            std::array::from_fn(|i| delta[i] + sample.offset[i])
-        });
-        if offset.into_iter().all(f32::is_finite) {
+            .map(|flip| flip.track);
+        let from = prior.map_or(
+            [previous.x, previous.y, previous.width, previous.height],
+            |track| track.sample().position,
+        );
+        let target = [bounds.x, bounds.y, bounds.width, bounds.height];
+        if from.into_iter().chain(target).all(f32::is_finite)
+            && let Some(track) = CurveTrack::new(spec, from, target, prior, Epsilon::PIXELS)
+        {
             self.motion.flips.tracks.insert(
                 id,
                 Flip {
                     occupant,
-                    track: FlipTrack::new(spec, offset, prior.map(|sample| sample.velocity)),
+                    track,
+                    mode,
                 },
             );
             self.invalidate_flip(id);
+        } else {
+            self.retire_flip_occupant(id);
         }
     }
 
     pub(super) fn tick_layout_transitions(&mut self, deltas: [f32; 2]) -> bool {
-        self.motion.flips.tick_count = self.motion.flips.tick_count.wrapping_add(1);
         let reduced = self.reduced_motion();
         let mut changed = std::mem::take(&mut self.motion.flips.changed_scratch);
         let mut completed = std::mem::take(&mut self.motion.flips.completed_scratch);
         let nodes = &self.motion.nodes;
         self.motion.flips.tracks.retain(|&id, flip| {
             let clock = nodes.get(&id).map_or(ClockDomain::Real, |node| node.clock);
-            let offset = flip.track.sample().offset;
+            let offset = flip.track.sample().position;
             if reduced || !flip.track.advance(deltas[clock.index()]) {
                 completed.push((id, flip.occupant));
                 false
             } else {
-                if flip.track.sample().offset != offset {
+                if flip.track.sample().position != offset {
                     changed.push(id);
                 }
                 true
@@ -365,7 +292,7 @@ impl UiTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionId, NodeKind, UiAction, WakeDemand};
+    use crate::{ActionId, NodeKind, UiAction, behaviors::Curve};
 
     #[test]
     fn recycled_slot_cannot_complete_an_earlier_flip() {
@@ -401,7 +328,7 @@ mod tests {
         let current = tree.retire_occupant(row).unwrap();
         assert!(current.get() > middle.get() && middle.get() > original.epoch.get());
         assert!(!original.is_live_in(&tree));
-        assert!(tree.motion.flips.affine(row, a).is_none());
+        assert!(tree.motion.flips.projection(row, a).is_none());
         assert_eq!(
             tree.surface_wake_demand(surface, 0).demand,
             WakeDemand::Parked

@@ -13,7 +13,7 @@ use crate::matrix::{
     suites::trigger_count,
 };
 
-/// Aims east on a two-sector wheel, checks blur cancellation and confirms `matrix.selected("east")`.
+/// Aims east on a two-sector wheel, checks blur cancellation and confirms `matrix.radial_selected("east")`.
 /// Maps `radial.root` and `radial.east`.
 pub fn run_radial_menu_contract(session: &mut MatrixSession<'_>) -> Result<(), StepError> {
     let driver = RadialDriver {
@@ -23,7 +23,7 @@ pub fn run_radial_menu_contract(session: &mut MatrixSession<'_>) -> Result<(), S
     let root = session.node(driver.root)?;
     let item = session.node(driver.item)?;
     let select_count = |session: &MatrixSession<'_>| {
-        trigger_count(session, "matrix.selected", Some(&"east".into()))
+        trigger_count(session, "matrix.radial_selected", Some(&"east".into()))
     };
     if session.accesskit().is_some() {
         require(
@@ -154,8 +154,8 @@ pub fn run_slot_transfer_contract(session: &mut MatrixSession<'_>) -> Result<(),
                 UiAction::Trigger {
                     payload: Some(UiValue::Object(fields)),
                     ..
-                } if fields.get("from").and_then(UiValue::as_str) == Some("sword")
-                    && fields.get("to").and_then(UiValue::as_str) == Some("shield")
+                } if fields.get("from") == Some(&UiValue::U64(1))
+                    && fields.get("to") == Some(&UiValue::U64(2))
             )
         });
     require(transferred, || {

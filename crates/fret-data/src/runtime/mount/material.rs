@@ -181,23 +181,24 @@ fn uniform_value(
         return (value.ty() == TY_COLOR_ID).then(|| value.as_color().map(UiValue::Color))?;
     }
     let vector = |size| {
-        if bundle.nominal_kind(value.ty()) != Some(NominalTypeKind::Tuple)
-            || value.len() != Some(size)
+        if !matches!(
+            bundle.nominal_kind(value.ty()),
+            Some(NominalTypeKind::Tuple | NominalTypeKind::Struct)
+        ) || value.len() != Some(size)
         {
             return None;
         }
         let mut lanes = [0.0; 4];
         for (index, lane) in lanes[..size].iter_mut().enumerate() {
-            let field = value.field(index)?;
-            if field.ty() != TY_NUMBER_ID {
-                return None;
-            }
-            *lane = field.as_f64()? as f32;
+            *lane = super::style::number(value.field(index)?)?;
         }
         Some(lanes)
     };
     Some(match (descriptor.kind, value.ty()) {
-        (UniformType::Float, TY_NUMBER_ID) => UiValue::F64(value.as_f64()?),
+        (UniformType::Float, TY_NUMBER_ID | fret_loader::TY_RATIO_ID) => {
+            UiValue::F64(value.as_f64()?)
+        }
+        (UniformType::Float, TY_INT_ID) => UiValue::F64(value.as_i64()? as f64),
         (UniformType::U32, TY_INT_ID) => UiValue::I64(value.as_i64()?),
         (UniformType::U32, TY_U64_ID) => UiValue::U64(value.as_u64()?),
         (UniformType::Vec2, _) => {

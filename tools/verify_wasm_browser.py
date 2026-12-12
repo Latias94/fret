@@ -283,45 +283,35 @@ HARNESS_HTML = r"""<!doctype html>
     }
 
     const SCENE_V1 = `@fret(1)
-template Demo {
+export component Demo {
     state count: Int = 1
     state query: String = "Alpha"
     state enabled: Bool = true
-    col {
-        width: 400px
-        height: 260px
-        bg: #141820
-        padding: 16px
-        gap: 10px
-        text &title {
-            key: "title"
-            value: f"Fret Browser E2E ({count})"
-            color: #f3f6fb
-            font-size: 16px
-        }
-        text_input &editor {
-            key: "editor"
-            width: 240px
-            height: 32px
-            padding: 6px
-            bg: #1f2633
-            color: #ffffff
-            border-width: 1
-            border-color: #4f7cff
-            value <=> query
+    col(w: 400px, h: 260px, bg: #141820, pad: 16px, gap: 10px) {
+        text(f"Fret Browser E2E ({count})", key: "title", color: #f3f6fb, font_size: 16px) &title
+        text_input(
+            key: "editor",
+            w: 240px,
+            h: 32px,
+            pad: 6px,
+            bg: #1f2633,
+            color: #ffffff,
+            border_width: 1px,
+            border_color: #4f7cff,
+            value <-> query,
             focusable: true
-        }
-        row {
-            gap: 8px
-            box &btn {
-                key: "btn"
-                width: 96px
-                height: 30px
-                bg: #2563eb
-                radius: 6
+        ) &editor
+        row(gap: 8px) {
+            frame(
+                key: "btn",
+                w: 96px,
+                h: 30px,
+                bg: #2563eb,
+                radius: 6px,
                 focusable: true
-                text { value: "Click"; color: #ffffff; font-size: 13px }
-                on click => { set count = count + 1 }
+            ) &btn {
+                text("Click", color: #ffffff, font_size: 13px)
+                on click { set count = count + 1 }
             }
         }
     }
@@ -329,7 +319,7 @@ template Demo {
 `;
 
     const SCENE_V2 = SCENE_V1.replace('#141820', '#1e293b').replace('Fret Browser E2E', 'Reloaded E2E');
-    const SCENE_BROKEN = `@fret(1)\ntemplate Demo { box { width: ??? } }\n`;
+    const SCENE_BROKEN = `@fret(1)\nexport component Demo { frame(w: ???) {} }\n`;
 
     async function main() {
       await init('./pkg/fret_web_player_bg.wasm');

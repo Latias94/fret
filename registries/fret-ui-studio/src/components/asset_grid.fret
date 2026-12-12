@@ -13,28 +13,38 @@ export struct AssetItem {
     disabled: Bool = false
 }
 
-skin AssetTileSkin(selected: Bool = false, drop_rejected: Bool = false) {
+skin AssetTileSkin(lifting: Bool = false, drop_rejected: Bool = false) {
     bg: $StudioTokens.surface.panel
     border: { width: 1px, color: $StudioTokens.border.default }
     radius: $StudioTokens.radius.sm
     @transition(prop: .bg, duration: 90ms, curve: .ease_out)
-    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
-    when selected || .selected {
+    when .hover && !.disabled && !.drop_target { bg: $StudioTokens.surface.hover }
+    when .selected && !.drop_target {
         bg: $StudioTokens.accent.subtle
         border_color: $StudioTokens.accent.text
     }
-    when .pressed && !.disabled {
+    when .pressed && !.disabled && !.drop_target {
         bg: $StudioTokens.surface.pressed
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .active && !.disabled { border: { width: 1px, color: $StudioTokens.border.strong } }
-    when drop_rejected {
+    when .active && !.disabled && !.drop_target {
+        box_shadow: { inset: true, spread: 1px, color: $StudioTokens.border.strong }
+    }
+    when lifting && !.drop_target {
+        bg: $StudioTokens.accent.subtle
+        border_color: $StudioTokens.accent.text
+        border_style: .dashed
+    }
+    when drop_rejected && !.drop_target {
         bg: $StudioTokens.status.danger_tint
         border_color: $StudioTokens.status.danger
+        border_style: .dashed
     }
     when .drop_target {
         bg: $StudioTokens.status.success_tint
         border_color: $StudioTokens.status.success
+        border_style: .solid
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
     when .disabled { color: $StudioTokens.text.disabled }
@@ -82,17 +92,21 @@ export component AssetTile(
     drag_preview: String? = null,
     drop_rejected: Bool = false,
     ...root: Props<Layout, Paint, A11y>,
-) wraps headless::Button {
+) {
     event select(key: RowKey)
+    state lifting: Bool = false
 
     col &tile(
         w: 112dp,
         h: 74dp,
         overflow: .clip,
-        skin: AssetTileSkin(selected: selected, drop_rejected: drop_rejected),
+        skin: AssetTileSkin(lifting: lifting, drop_rejected: drop_rejected),
         ...root,
         key: "tile",
         item_key: asset_key,
+        selected: selected,
+        focusable: true,
+        a11y_role: .button,
         a11y_label: label,
         disabled: disabled,
         draggable: draggable,
@@ -100,7 +114,10 @@ export component AssetTile(
         drag_handle: drag_handle,
         drag_preview: drag_preview,
     ) as export part option: Skin<Paint> {
-        on press => emit self::select(asset_key)
+        on click => emit self::select(asset_key)
+        on drag_start => set lifting = true
+        on drag_end => set lifting = false
+        on drag_cancel => set lifting = false
         AssetTileBody(label: label, kind_label: kind_label, glyph: glyph) {
             export part preview = preview: Skin<Paint>
             export part caption = caption: Skin<Paint, Typography>
@@ -278,13 +295,23 @@ export component AssetGrid(
         row(
             w: 1fr,
             h: clamp($StudioDensityTokens.density.section, .fit, 64dp),
+            key: "header",
             pad_x: $StudioTokens.space.md,
             gap: $StudioTokens.space.sm,
             align_y: .center,
             bg: $StudioTokens.surface.section,
+            border_bottom_width: 1px,
+            border_color: $StudioTokens.border.default,
         ) as export part header: Skin<Paint> {
-            text(label, w: 1fr, font_weight: 600, truncate: true, selectable: false)
-                as export part title: Skin<Paint, Typography>
+            text(
+                label,
+                key: "title",
+                w: 1fr,
+                color: $StudioTokens.text.primary,
+                font_weight: 600,
+                truncate: true,
+                selectable: false,
+            ) as export part title: Skin<Paint, Typography>
             slot tools
         }
         if empty {

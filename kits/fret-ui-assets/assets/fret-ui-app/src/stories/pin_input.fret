@@ -1,0 +1,55 @@
+@fret(1)
+import { PinInput } from "../components/pin_input.fret"
+
+import { AppTokens } from "../themes/light.fret"
+
+export import { light } from "../themes/light.fret"
+
+export import { dark } from "../themes/dark.fret"
+
+export import { high_contrast } from "../themes/high_contrast.fret"
+
+export component PinInputStory(...root: Props<Layout, Paint, Typography>) {
+    state sample: String = "28"
+    state retry: String = "138"
+    state inactive: String = "4729"
+    state completed: Bool = false
+    col(
+        w: 100vw,
+        h: clamp(100vh, .fit, .unbounded),
+        pad: $AppTokens.space.xl,
+        gap: $AppTokens.space.lg,
+        bg: $AppTokens.surface.base,
+        text_style: $AppTokens.font.body,
+        ...root,
+    ) {
+        col(test_id: "sample-code", gap: $AppTokens.space.xs) {
+            PinInput(value <=> sample, separator_at: 3) {
+                on complete => set completed = true
+            }
+            if completed {
+                text(
+                    "Code entered",
+                    role: .status,
+                    aria_live: .polite,
+                    color: $AppTokens.text.secondary,
+                    font_size: $AppTokens.font.size_sm,
+                    selectable: false,
+                )
+            }
+        }
+        PinInput(
+            value <=> retry,
+            label: "New code",
+            error: "The previous code expired.",
+            test_id: "invalid-code",
+        )
+        PinInput(
+            value <=> inactive,
+            label: "Code used",
+            length: 4,
+            disabled: true,
+            test_id: "disabled-code",
+        )
+    }
+}

@@ -178,11 +178,20 @@ pub(super) struct SeatScopes {
 }
 
 impl BaseRuntime {
+    pub(super) fn retire_seat_scopes(
+        &mut self,
+        tree: &mut UiTree,
+        instance: fret_data::patch::InstanceId,
+    ) {
+        self.seat_scopes.remove(&instance);
+        self.arbitrate_seat_scopes(tree);
+    }
+
     pub(super) fn sync_seat_scopes(
         &mut self,
         tree: &mut UiTree,
         store: &DataStore,
-        mount: &fret_data::patch::MountedBlueprint,
+        mount: super::ControlMount<'_>,
         delta: &fret_data::patch::MountDelta,
     ) {
         let instance = mount.root_instance();
@@ -190,6 +199,10 @@ impl BaseRuntime {
         if root == NodeId::default() {
             self.seat_scopes.remove(&instance);
         } else {
+            let mut changed = !delta.removed.is_empty()
+                || !delta.spawned.is_empty()
+                || !delta.props_changed.is_empty()
+                || !delta.sessions_reset.is_empty();
             if let Some(scopes) = self.seat_scopes.get_mut(&instance) {
                 for node in &delta.removed {
                     scopes.boundaries.remove(node);
@@ -208,13 +221,14 @@ impl BaseRuntime {
                     .parent(node)
                     .and_then(|parent| mount.input_seat_role(parent));
                 if role.is_some() && (node == root || role != inherited) {
-                    self.seat_scopes
+                    changed |= self
+                        .seat_scopes
                         .entry(instance)
                         .or_default()
                         .boundaries
                         .insert(node);
                 } else if let Some(scopes) = self.seat_scopes.get_mut(&instance) {
-                    scopes.boundaries.remove(&node);
+                    changed |= scopes.boundaries.remove(&node);
                 }
             }
             if let Some(scopes) = self.seat_scopes.get_mut(&instance) {
@@ -238,11 +252,33 @@ impl BaseRuntime {
                     self.seat_scopes.remove(&instance);
                 }
             }
+            if !changed
+                && self.owned_seat_scopes.iter().all(|(&seat, &occupant)| {
+                    occupant.is_live_in(tree)
+                        && tree.interaction_mount_live(occupant.node)
+                        && tree.seat_default_scope(seat) == Some(occupant.node)
+                })
+                && self.seat_scopes.values().all(|scopes| {
+                    scopes.claims.iter().all(|(&seat, &(occupant, stamp))| {
+                        !tree.is_seat_stamp_live(stamp)
+                            || !occupant.is_live_in(tree)
+                            || !tree.interaction_mount_live(occupant.node)
+                            || self.owned_seat_scopes.contains_key(&seat)
+                    })
+                })
+            {
+                return;
+            }
         }
+        self.arbitrate_seat_scopes(tree);
+    }
+
+    fn arbitrate_seat_scopes(&mut self, tree: &mut UiTree) {
         if self.seat_scopes.is_empty() && self.owned_seat_scopes.is_empty() {
             return;
         }
-        let mut candidates = rustc_hash::FxHashMap::<SeatId, fret_core::OccupantId>::default();
+        let mut candidates = std::mem::take(&mut self.seat_scope_candidates);
+        candidates.clear();
         for scopes in self.seat_scopes.values() {
             for (&seat, &(occupant, stamp)) in &scopes.claims {
                 if tree.is_seat_stamp_live(stamp)
@@ -270,13 +306,14 @@ impl BaseRuntime {
             }
             false
         });
-        for (seat, occupant) in candidates {
+        for (seat, occupant) in candidates.drain() {
             if tree.seat_default_scope(seat).is_none()
                 && tree.set_seat_default_scope(seat, Some(occupant.node))
             {
                 self.owned_seat_scopes.insert(seat, occupant);
             }
         }
+        self.seat_scope_candidates = candidates;
     }
 
     /// Registers a control root or bound part during collection or while routing PointerDown.
@@ -508,7 +545,17 @@ impl BaseRuntime {
                         .activate_menus(tree, store, surface, id, target, seat, source, enter);
                 }
                 Behavior::Layers(_) => {
-                    return self.activate_layers(tree, store, surface, id, target, seat, source);
+                    return self.activate_layers(
+                        tree,
+                        store,
+                        id,
+                        EditOrigin {
+                            surface,
+                            target,
+                            seat,
+                            source,
+                        },
+                    );
                 }
                 Behavior::Feedback(_) => {
                     return self.activate_feedback(tree, store, surface, id, target, seat, source);
@@ -734,6 +781,9 @@ impl BaseRuntime {
         options: DispatchOptions<'_>,
         (device, press): (Option<InputDeviceId>, Option<PointerSequenceKey>),
     ) -> InputResponse {
+        if self.owns(tree, store) {
+            self.sample_floating_hover_time(tree);
+        }
         if matches!(sample.event, InputEvent::TextCommit(_))
             && self.owns(tree, store)
             && let Some(response) = self.filter_pin_input_sample(tree, surface, &mut sample)

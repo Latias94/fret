@@ -16,6 +16,7 @@ use fret_render::{
 use fret_wgpu::{
     PassTargetKey, RenderError, UiPassState, UiRenderPass, WgpuUiRenderer, renderer::InstanceUpload,
 };
+use skrifa::MetadataProvider;
 
 const SIDE: u32 = 128;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -186,7 +187,7 @@ fn glyph_length_edits_keep_the_unchanged_suffix_and_following_quad() {
     let mut state = gpu.renderer.create_pass_state();
     let mut list = DrawList::new();
     let font = font_test_data::AHEM;
-    let charmap = swash::FontRef::from_index(font, 0).unwrap().charmap();
+    let charmap = skrifa::FontRef::from_index(font, 0).unwrap().charmap();
     let fonts = font_resolver(|_| {
         Some(FontSource {
             data: font,
@@ -199,7 +200,7 @@ fn glyph_length_edits_keep_the_unchanged_suffix_and_following_quad() {
     let glyph = |ch, x, y| PositionedGlyph {
         key: GlyphKey {
             font_id: 0,
-            glyph_id: charmap.map(ch),
+            glyph_id: charmap.map(ch).unwrap_or_default().to_u32() as u16,
             size_px_q4: 8 * 16,
         },
         x,

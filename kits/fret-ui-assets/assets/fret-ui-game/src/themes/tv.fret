@@ -1,0 +1,9 @@
+@fret(1)
+import { GameViewportTokens } from "./desktop.fret"
+
+export theme tv for GameViewportTokens {
+    scale = 1.5
+    // The inset is per edge, leaving 90% for titles and 95% for actions.
+    title_inset = 0.05
+    action_inset = 0.025
+}

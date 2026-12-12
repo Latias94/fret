@@ -32,7 +32,10 @@ use crate::state::{DiagnosticBuffer, OccupantTable};
 pub use crate::state::{PseudoChange, PseudoState};
 use crate::{
     spatial::{SpatialCache, multiply_matrices},
-    text::{RichText, TextContent, TextEditState, TextStyle, TextVerticalAlign, VisibleCharsMode},
+    text::{
+        RichText, TextContent, TextEditState, TextPresentation, TextStyle, TextVerticalAlign,
+        VisibleCharsMode,
+    },
     value::{UiValue, update, update_str},
 };
 
@@ -52,7 +55,8 @@ static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_identity() -> u64 {
     let mut id = NEXT_IDENTITY.load(Ordering::Relaxed);
     loop {
-        let next = id.checked_add(1).expect("identity space exhausted");
+        assert!(id < u64::MAX, "identity space exhausted");
+        let next = id + 1;
         match NEXT_IDENTITY.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return id,
             Err(current) => id = current,
@@ -408,6 +412,7 @@ macro_rules! parse_enum {
 pub(crate) use parse_enum;
 
 mod exit;
+pub use exit::{PanelExit, PanelPresence};
 mod mod_runtime;
 mod node;
 mod paint_slots;
@@ -566,7 +571,11 @@ impl KindColumn {
 
     fn insert_payload(&mut self, id: NodeId, kind: NodeKind) {
         debug_assert!(!matches!(kind, NodeKind::Box));
-        let row = u32::try_from(self.payloads.len()).expect("node kind column exhausted");
+        assert!(
+            self.payloads.len() < u32::MAX as usize,
+            "node kind column exhausted"
+        );
+        let row = self.payloads.len() as u32;
         self.indices.insert_with_fill(id, row, u32::MAX);
         self.payloads.push((id, kind));
     }
@@ -716,8 +725,10 @@ tree_columns! {
         transform_origin_sources: SparseSecondaryMap<NodeId, TransformOriginSources>,
         pub(crate) layer_projections: SparseSecondaryMap<NodeId, LayerProjection>,
         nonzero_z_children: SparseSecondaryMap<NodeId, usize>,
-        pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f32; 2]>
-            => "Returns the horizontal and vertical scroll offsets in logical pixels, defaulting to zero." scroll_offset -> [f32; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_offsets: SparseSecondaryMap<NodeId, [f64; 2]>
+            => "Returns the horizontal and vertical logical scroll offsets at full precision." scroll_offset_f64 -> [f64; 2] [copied, unwrap_or_default],
+        pub(crate) scroll_scene_origins: SparseSecondaryMap<NodeId, [f64; 2]>,
+        pub(crate) scroll_content_extents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_contents: SparseSecondaryMap<NodeId, [f32; 2]>,
         viewport_shrink: SparseSecondaryMap<NodeId, f32>,
         sprite_fits: SparseSecondaryMap<NodeId, TextureFit>
@@ -736,6 +747,7 @@ tree_columns! {
         pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
         pub(crate) control_semantic_feedback: SparseSecondaryMap<NodeId, crate::semantics::SemanticFeedback>,
         control_display: SparseSecondaryMap<NodeId, Display>,
+        pub(crate) parked_panels: SparseSecondaryMap<NodeId, crate::OccupantEpoch>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
         themed_backgrounds: SparseSecondaryMap<NodeId, ThemedBackground>,
         frozen_backgrounds: SparseSecondaryMap<NodeId, paint_slots::FrozenBackground>,
@@ -748,6 +760,10 @@ tree_columns! {
         exit_snapshots: exit::ExitSnapshots,
         dirty: DenseColumn<(Dirty, u32)>,
         dirty_queue: Vec<NodeId>,
+        subtree_paint_rev: DenseColumn<u64>,
+        paint_mutation_rev: u64,
+        paint_rev_observed: std::sync::atomic::AtomicBool,
+        global_paint_rev: u64,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
         pub(crate) visual_links: crate::state::VisualLinks,
         paint_order_revision: u64,
@@ -806,10 +822,16 @@ impl UiTree {
         }
         let edit = self.text_edit(id);
         let align = |semantics| self.text_alignment(id, edit, semantics);
-        let presentation = self.text_presentation(id);
-        let changed = align(old) != align(new)
-            || presentation.layout_placeholder(edit, old)
-                != presentation.layout_placeholder(edit, new);
+        let presentation = |own| {
+            TextPresentation::resolve(id, &self.links, &self.semantics, own, edit, || {
+                self.has_layout_children(id)
+            })
+        };
+        let previous = presentation(old);
+        let next = presentation(new);
+        let changed = previous != next
+            || align(old) != align(new)
+            || previous.layout_placeholder(edit, old) != next.layout_placeholder(edit, new);
         if changed {
             TEXT_LAYOUT
         } else {
@@ -899,6 +921,15 @@ impl UiTree {
         /// Returns the authored layout direction before inheritance.
         pub fn authored_layout_direction(&self, id: NodeId) -> Option<LayoutDirection> =
             self.links.contains_key(id).then(|| self.styles.layout[id].direction);
+        /// Returns the node's raw `display` field (excluding `set_control_hidden` masking)
+        /// without cloning its full style snapshot.
+        pub fn layout_display(&self, id: NodeId) -> Option<Display> =
+            self.links.contains_key(id).then(|| {
+                self.control_display
+                    .get(id)
+                    .copied()
+                    .unwrap_or(self.styles.flags[id].display)
+            });
         /// Borrows the key stored on this node, if a key was assigned.
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
@@ -946,7 +977,7 @@ impl UiTree {
             self.finished_editing.extract_if(matches);
         pub(crate) fn reset_scroll(&mut self, id: NodeId) -> () = {
             self.stop_scroll_motion(id);
-            let scrolled = self.scroll_offsets.remove(id).is_some();
+            let scrolled = self.scroll_offsets.remove(id).is_some() | self.scroll_scene_origins.remove(id).is_some();
             self.scroll_geometry_changed(id, scrolled);
         };
         /// Invalidates text measurements when the caller changes the font database.
@@ -962,7 +993,11 @@ impl UiTree {
             let mut pending: SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
             while let Some(id) = pending.pop() {
                 if self.kinds[id].text_content().is_some() {
-                    if let Some(edit) = self.text_edits.get_mut(id) { edit.invalidate_geometry(); }
+                    let secret = self.text_edits.contains_key(id) && self.text_presentation(id).is_masked();
+                    if let Some(edit) = self.text_edits.get_mut(id) {
+                        if secret { edit.protect_shared_text(); }
+                        edit.invalidate_geometry();
+                    }
                     self.mark_dirty(id, TEXT_LAYOUT);
                 }
                 pending.extend_from_slice(self.children(id));
@@ -975,7 +1010,7 @@ impl UiTree {
         /// including when the draft already has the supplied bytes.
         pub fn set_text_authoritative(&mut self, id: NodeId, text: impl Into<SmolStr>) -> Result<(), TreeError> =
             self.set_kind(id, NodeKind::Text(text.into()));
-        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.layer_projections.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
+        pub(crate) fn has_visual_transforms(&self) -> bool = !self.transforms.is_empty() || !self.scroll_offsets.is_empty() || !self.scroll_scene_origins.is_empty() || !self.layer_projections.is_empty() || self.has_sticky_nodes() || self.scroll_motion.has_overshoot() || self.motion.flips.running();
         pub(crate) fn paint_order_revision(&self) -> u64 = self.paint_order_revision;
         pub(crate) fn invalidate_paint_order(&mut self) -> () = {
             self.dirty_visuals = true;
@@ -1037,8 +1072,11 @@ impl UiTree {
         /// Updates the fill color with paint-only invalidation.
         pub(crate) fn set_background(&mut self, id: NodeId, background: Color) -> Result<(), TreeError> =
             self.set_paint_property(id, "background", UiValue::Color(background));
-        pub(crate) fn set_text_color(&mut self, id: NodeId, color: Color) -> Result<(), TreeError> =
-            self.set_paint_property(id, "color", UiValue::Color(color));
+        pub(crate) fn set_text_color(&mut self, id: NodeId, color: Color) -> Result<(), TreeError> = {
+            self.set_paint_property(id, "color", UiValue::Color(color))?;
+            self.ensure_projected_foreground_color(id);
+            Ok(())
+        };
         pub(crate) fn set_opacity(&mut self, id: NodeId, opacity: f32) -> Result<(), TreeError> =
             self.set_paint_property(id, "opacity", UiValue::F64(0.0_f32.max(opacity).min(1.0) as f64));
         pub(crate) fn set_border(&mut self, id: NodeId, width: f32, color: Color) -> Result<(), TreeError> = {
@@ -1065,6 +1103,7 @@ impl UiTree {
         pub(crate) fn set_bounds(&mut self, id: NodeId, rect: Rect) -> () = {
             let local = self.relative_bounds(id, rect);
             if self.write_local_bounds(id, local) {
+                self.publish_manual_geometry(id);
                 self.request_placement_refresh(id);
                 self.dirty_visuals = true;
                 self.layout.dirty_surface(id, &self.layers);
@@ -1092,6 +1131,7 @@ impl UiTree {
     fn insert_node(&mut self, parent: Option<NodeId>, kind: NodeKind, style: NodeStyle) -> NodeId {
         let id = self.links.insert(NodeLinks { parent });
         self.dirty.insert(id, (DirtyFlags::empty(), 0));
+        self.subtree_paint_rev.insert(id, 0);
         if !matches!(kind, NodeKind::Box) {
             self.kinds.insert_payload(id, kind);
         }
@@ -1267,6 +1307,7 @@ impl UiTree {
             self.motion.remove(curr);
             self.invalidate_exit(curr);
             self.forget_exit_presentation(curr);
+            self.parked_panels.remove(curr);
             self.remove_node_theme(curr);
             self.stop_scroll_motion(curr);
             self.layout.remove(curr);
@@ -1322,11 +1363,10 @@ impl UiTree {
     }
 
     fn push_child(&mut self, parent: NodeId, child: NodeId) {
-        self.child_lists
-            .entry(parent)
-            .expect("live parent")
-            .or_default()
-            .push(child);
+        let Some(entry) = self.child_lists.entry(parent) else {
+            return;
+        };
+        entry.or_default().push(child);
         if self.styles.flags[child].z_index != 0 {
             self.update_child_z(parent, true);
         }
@@ -1347,11 +1387,9 @@ impl UiTree {
     }
     fn update_child_z(&mut self, parent: NodeId, increment: bool) {
         if increment {
-            *self
-                .nonzero_z_children
-                .entry(parent)
-                .expect("live parent")
-                .or_default() += 1;
+            if let Some(entry) = self.nonzero_z_children.entry(parent) {
+                *entry.or_default() += 1;
+            }
         } else if let Some(value) = self.nonzero_z_children.get_mut(parent) {
             *value -= 1;
             if *value == 0 {
@@ -1399,15 +1437,33 @@ impl UiTree {
         id: NodeId,
         text: impl Into<SmolStr>,
     ) -> Result<(), TreeError> {
-        use crate::layout::{AlignItems, Length, Overflow};
+        use crate::layout::{AlignItems, AxisSizing, Length, Overflow};
         use crate::text::WhiteSpace;
         let text = text.into();
-        let kind = self.kind(id).ok_or(TreeError::MissingNode)?;
+        use crate::text::TextContent;
+        if self.kind(id).is_none() {
+            return Err(TreeError::MissingNode);
+        }
         let layout = &self.styles.layout[id];
         let flags = &self.styles.flags[id];
         let style = TextStyle::defaulted(self.text_styles.get(id));
-        let fixed =
+        let capped_to_one_line = self.node_text_leaf_options(id).map_or_else(
+            || style.max_lines.is_some_and(|lines| lines.get() == 1),
+            |leaf| leaf.max_lines.is_some_and(|lines| lines.get() == 1),
+        );
+        let fixed_len =
             |length| matches!(length, Length::Px(value) if value.is_finite() && value >= 0.0);
+        let fixed_axis = |sizing: Option<AxisSizing>, legacy: Length| match sizing {
+            Some(AxisSizing::Fixed(length) | AxisSizing::Length(length)) => fixed_len(length),
+            Some(AxisSizing::Clamp { min, value, max }) => {
+                fixed_len(value)
+                    && (min == Length::Auto || fixed_len(min))
+                    && (max == Length::Auto || fixed_len(max))
+            }
+            Some(_) => false,
+            None => fixed_len(legacy),
+        };
+        let [w, h] = self.styles.sizing.get(id);
         let single_line = |value: &str| {
             !value.contains([
                 '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -1421,16 +1477,19 @@ impl UiTree {
             });
             align == Some(AlignItems::BASELINE)
         });
-        let hides_axis =
-            |axis| axis == Overflow::Hidden || (axis == Overflow::Visible && flags.clip_children());
-        if self.kinds.has_cached_text(id)
-            || !matches!(kind, NodeKind::Text(old) if single_line(old))
+        let hides_axis = |axis| {
+            matches!(axis, Overflow::Hidden | Overflow::Clip)
+                || (axis == Overflow::Visible && flags.clip_children())
+        };
+        if !matches!(self.text_content(id), Some(TextContent::Plain(old)) if single_line(old))
             || !single_line(&text)
-            || !fixed(layout.width)
-            || !fixed(layout.height)
+            || !fixed_axis(w, layout.width)
+            || !fixed_axis(h, layout.height)
             || !hides_axis(flags.overflow_x)
             || !hides_axis(flags.overflow_y)
-            || style.wrap && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
+            || !capped_to_one_line
+                && style.wrap
+                && !matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
             || baseline
             || self.text_edits.contains_key(id)
             || !self.children(id).is_empty()
@@ -1438,14 +1497,17 @@ impl UiTree {
         {
             return self.set_text_authoritative(id, text);
         }
+        if matches!(self.text_content(id), Some(TextContent::Plain(old)) if old == text.as_str()) {
+            return Ok(());
+        }
+        self.kinds.clear_cached_text(id);
         let Some(NodeKind::Text(current)) = self.kinds.get_mut(id) else {
             unreachable!()
         };
-        if update(current, text) {
-            let mut dirty = Dirty::PAINT;
-            dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
-            self.mark_dirty(id, dirty);
-        }
+        *current = text;
+        let mut dirty = Dirty::PAINT;
+        dirty.set(Dirty::A11Y, self.eligibility(id).is_a11y_projected());
+        self.mark_dirty(id, dirty);
         Ok(())
     }
 
@@ -1478,14 +1540,20 @@ impl UiTree {
         edit: impl FnOnce(&mut NodeKind) -> Option<bool>,
     ) -> Result<Option<bool>, TreeError> {
         self.links.get(id).ok_or(TreeError::MissingNode)?;
-        let (was_text, was_sprite, was_viewport, mut changed) = self.kinds.edit(id, |kind| {
-            (
-                kind.text_content().is_some(),
-                matches!(kind, NodeKind::Sprite { .. }),
-                matches!(kind, NodeKind::Viewport { .. }),
-                edit(kind),
-            )
-        });
+        let (was_text, was_sprite, was_viewport, mut changed, icon_metadata_changed) =
+            self.kinds.edit(id, |kind| {
+                let was_text = kind.text_content().is_some();
+                let was_sprite = matches!(kind, NodeKind::Sprite { .. });
+                let was_viewport = matches!(kind, NodeKind::Viewport { .. });
+                let previous_icon = match kind {
+                    NodeKind::Icon(icon) => Some(icon.clone()),
+                    _ => None,
+                };
+                let changed = edit(kind);
+                let icon_metadata_changed = changed == Some(false)
+                    && matches!((previous_icon, kind), (Some(previous), NodeKind::Icon(current)) if previous != *current);
+                (was_text, was_sprite, was_viewport, changed, icon_metadata_changed)
+            });
         if changed.is_some() && self.kinds.clear_cached_text(id) {
             changed = Some(true);
         }
@@ -1536,19 +1604,28 @@ impl UiTree {
                 was_viewport || is_viewport || was_sprite || is_sprite,
             );
             self.mark_dirty(id, flags);
+        } else if icon_metadata_changed {
+            // Draw lists retain the complete icon, including paint properties unused by its mask.
+            self.mark_subtree_paint(id);
         }
         Ok(changed)
     }
     /// Sets the shared inherited layout direction and default text locale.
     pub fn set_root_language(&mut self, direction: Direction, locale: Option<SmolStr>) {
         let mut dirty = SmallVec::<[_; 4]>::new();
-        if update(&mut self.root_direction, direction) {
+        let direction_changed = update(&mut self.root_direction, direction);
+        let locale_changed = update(&mut self.root_locale, locale);
+        if direction_changed || locale_changed {
+            self.invalidate_global_paint();
+        }
+        if direction_changed {
+            self.sync_root_direction(direction);
             dirty.extend(self.layout.root_ids().filter_map(|id| {
                 (self.styles.layout[id].direction == LayoutDirection::Inherit)
                     .then_some((id, TEXT_LAYOUT | Dirty::HIT))
             }));
         }
-        if update(&mut self.root_locale, locale) {
+        if locale_changed {
             dirty.extend(self.kinds.iter().filter_map(|(id, kind)| {
                 let inherits = self
                     .text_style(id)
@@ -1611,11 +1688,16 @@ impl UiTree {
         value: UiValue,
     ) -> Result<(), TreeError> {
         self.kind(id).ok_or(TreeError::MissingNode)?;
-        let property = MotionProperty::from_name(name).expect("known paint property");
+        let Some(property) = MotionProperty::from_name(name) else {
+            return Ok(());
+        };
         if !self.update_animation_base(id, property, &value)
             && !self.animate_property(id, property, &value)
             && let Some(flags) = self.styles.apply_property(id, name, &value)
         {
+            if !flags.is_empty() && property == MotionProperty::TextColor {
+                self.invalidate_projected_foreground(id);
+            }
             self.style_changed(id, flags, false, false);
         }
         Ok(())
@@ -1645,6 +1727,9 @@ impl UiTree {
             return false;
         }
         let new = self.styles.keys(id, self.layout.direction(id));
+        if old.foreground != new.foreground {
+            self.invalidate_projected_foreground(id);
+        }
         if (old.order.1 == 0) != (new.order.1 == 0)
             && let Some(parent) = self.parent(id)
         {
@@ -1654,9 +1739,16 @@ impl UiTree {
             self.request_placement_refresh(id);
         }
         let changed = self.style_changed(id, flags, old.order != new.order, old.hit != new.hit);
+        if (old.order.0 == Display::None) != (new.order.0 == Display::None) {
+            self.refresh_motion_visibility(id);
+        }
         if old.order.0 != Display::None && new.order.0 == Display::None {
             self.on_lifecycle_transition(Transition::NodeHidden(id));
-        } else if old.order.0 != Display::Contents && new.order.0 == Display::Contents {
+        } else if (old.order.0 != Display::Contents && new.order.0 == Display::Contents)
+            || (old.focus_mode != FocusMode::None
+                && new.focus_mode == FocusMode::None
+                && self.focus_mode(id) == FocusMode::None)
+        {
             self.recover_focus_where(id, |_, focused| focused == id);
         }
         changed
@@ -1680,8 +1772,8 @@ impl UiTree {
         if edit.consume_controlled_text_echo(&next) {
             return false;
         }
-        edit.sync_external_authoritative(next);
-        self.sync_text_draft(id);
+        edit.sync_external_authoritative(next.clone());
+        self.sync_text_draft_from(id, Some(&next));
         true
     }
 
@@ -1868,6 +1960,9 @@ impl UiTree {
                 self.dirty_queue.push(id);
             }
             entry.insert(flags);
+            if flags.intersects(Dirty::STYLE | TEXT_LAYOUT) {
+                self.mark_subtree_paint(id);
+            }
             if flags.intersects(TEXT_LAYOUT) {
                 self.dirty_visuals = true;
                 self.layout.dirty_surface(id, &self.layers);
@@ -1885,6 +1980,46 @@ impl UiTree {
                 self.invalidate_pointer_geometry();
             }
             self.observe_invalidation(id, flags, cause);
+        }
+    }
+
+    pub(crate) fn subtree_paint_revision(&self, id: NodeId) -> u64 {
+        self.paint_rev_observed.store(true, Ordering::Relaxed);
+        self.subtree_paint_rev[id]
+    }
+
+    pub(crate) fn global_paint_revision(&self) -> u64 {
+        self.global_paint_rev
+    }
+
+    /// Shared inputs such as lexical theme tables can affect disjoint paint branches.
+    pub(crate) fn invalidate_global_paint(&mut self) {
+        self.global_paint_rev = next_identity();
+    }
+
+    /// Retained paint stamps advance independently of the transient dirty queue.
+    pub(crate) fn mark_subtree_paint(&mut self, id: NodeId) {
+        if self.paint_mutation_rev == 0 || *self.paint_rev_observed.get_mut() {
+            if self.paint_mutation_rev == u64::MAX {
+                self.subtree_paint_rev.iter_mut().for_each(|rev| *rev = 0);
+                self.paint_mutation_rev = 0;
+                self.invalidate_global_paint();
+            }
+            self.paint_mutation_rev += 1;
+            *self.paint_rev_observed.get_mut() = false;
+        }
+        let revision = self.paint_mutation_rev;
+        let mut current = Some(id);
+        while let Some(node) = current {
+            let Some(links) = self.links.get(node) else {
+                break;
+            };
+            let stamp = &mut self.subtree_paint_rev[node];
+            if *stamp == revision {
+                break;
+            }
+            *stamp = revision;
+            current = links.parent;
         }
     }
 }
@@ -2044,6 +2179,7 @@ fn texture_fit(value: &UiValue, default: TextureFit) -> Option<TextureFit> {
         (_, Some("fill")) => TextureFit::Fill,
         (_, Some("contain")) => TextureFit::Contain,
         (_, Some("cover")) => TextureFit::Cover,
+        (_, Some("scale-down" | "scale_down")) => TextureFit::ScaleDown,
         _ => return None,
     })
 }
@@ -2151,6 +2287,11 @@ impl UiTree {
                 id, TransformOriginSources::TRANSFORM, transform.origin != Transform2d::default().origin,
             );
             let old = self.transform(id).unwrap_or_default();
+            if self.interrupts_translation(id, transform.translate.map(Some)) {
+                self.retain_glide_start(id);
+            } else if self.translation_motion_endpoints(id).is_none() && !self.motion.flips.contains(id) {
+                self.motion.glide_starts.remove(&id);
+            }
             self.motion.retarget_transform(id, old, &mut transform);
             Ok(self.write_transform(id, transform) || origin_changed)
         };
@@ -2161,6 +2302,17 @@ impl UiTree {
         /// Returns the full fitted image in layout coordinates, before cropping Cover at the border box.
         pub fn viewport_content_rect(&self, id: NodeId) -> Option<Rect> =
             self.viewport_fit_rect(id, self.bounds(id)?);
+        pub(crate) fn set_scroll_content_extent(&mut self, id: NodeId, extent: [f32; 2]) -> Result<(), TreeError> = {
+            if extent.into_iter().any(|size| !size.is_finite() || size < 0.0) {
+                return Err(TreeError::InvalidGeometry);
+            }
+            let extent = (extent != [0.0; 2]).then_some(extent);
+            if update_sparse(&mut self.scroll_content_extents, id, extent) {
+                self.mark_dirty(id, Dirty::LAYOUT | PAINT_HIT);
+            }
+            Ok(())
+        };
+
         /// Uses this aspect ratio to fit both the viewport image and its interactive region.
         pub(crate) fn set_viewport_content_size(&mut self, id: NodeId, size: Option<[f32; 2]>) -> Result<(), TreeError> = {
             if !matches!(self.kind(id).ok_or(TreeError::MissingNode)?, NodeKind::Viewport { .. }) {

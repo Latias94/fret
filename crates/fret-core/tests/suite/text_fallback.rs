@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
 use font_test_data::AHEM;
-use fret_core::layout::Direction;
-use fret_core::text::{Blob, CjkLocale, GenericFamily, TextLayoutCache, TextStyle};
+use fret_core::layout::{Direction, LayoutPass, ViewportMetrics};
+use fret_core::paint::{PaintCache, extract_draw_list};
+use fret_core::text::{
+    Blob, CjkLocale, GenericFamily, RichText, TextLayoutCache, TextSpan, TextStyle,
+};
 use fret_core::{NodeId, NodeKind, NodeStyle, TreeId, UiTree};
+use fret_render::{DrawList, PositionedGlyph};
 
 #[cfg(feature = "bundled-fonts")]
 #[test]
@@ -27,13 +31,16 @@ fn bundled_cache_resolves_noto_sans_without_system_font_discovery() {
     );
     assert_eq!(cache.fallback_families(CjkLocale::Ja).len(), 0);
 }
-use parley::fontique::{FamilyId, FontInfoOverride};
+use parley::fontique::{FamilyId, FontInfoOverride, UnicodeRangeSet};
 
 const CJK: &[u8] = include_bytes!("../../../fret-wgpu/tests/fixtures/atlas_cjk.otf");
 
 fn register(cache: &mut TextLayoutCache, name: &str, bytes: &'static [u8]) -> (FamilyId, u64) {
+    register_blob(cache, name, Blob::new(Arc::new(bytes)))
+}
+
+fn register_blob(cache: &mut TextLayoutCache, name: &str, blob: Blob<u8>) -> (FamilyId, u64) {
     // Distinct blobs let us observe the chosen face even when the glyph outlines are identical.
-    let blob = Blob::new(Arc::new(bytes));
     let id = blob.id();
     let families = cache.font_collection_mut().register_fonts(
         blob,
@@ -46,6 +53,253 @@ fn register(cache: &mut TextLayoutCache, name: &str, bytes: &'static [u8]) -> (F
     (families[0].0, id)
 }
 
+fn rich_glyphs(
+    cache: &mut TextLayoutCache,
+    rich: RichText,
+    locale: Option<&str>,
+) -> Vec<PositionedGlyph> {
+    rich_glyphs_with_family(cache, rich, locale, None)
+}
+
+fn rich_glyphs_with_family(
+    cache: &mut TextLayoutCache,
+    rich: RichText,
+    locale: Option<&str>,
+    family: Option<&str>,
+) -> Vec<PositionedGlyph> {
+    let mut tree = UiTree::new();
+    tree.set_root_language(Direction::Ltr, locale.map(Into::into));
+    let root = tree.spawn(NodeKind::RichText(Arc::new(rich)), NodeStyle::default());
+    if let Some(family) = family {
+        tree.node_mut(root)
+            .unwrap()
+            .set_text_style(Some(TextStyle::default().with(|style| {
+                style.font_family = family.into();
+            })))
+            .unwrap();
+    }
+    tree.layout(LayoutPass::new(ViewportMetrics::new([400.0, 80.0])).with_text(cache, 1.0));
+    let mut list = DrawList::new();
+    extract_draw_list(&tree, root, cache, &mut PaintCache::new(), 1.0, &mut list);
+    list.glyphs().to_vec()
+}
+
+#[test]
+fn explicit_emoji_family_precedes_the_generic_color_families() {
+    let mut cache = TextLayoutCache::new();
+    let (generic, generic_face) = register(&mut cache, "Generic Color", font_test_data::CBDT);
+    let (explicit, explicit_face) = register(&mut cache, "Explicit Color", font_test_data::CBDT);
+    cache
+        .font_collection_mut()
+        .set_generic_families(GenericFamily::Emoji, [generic, explicit].into_iter());
+    let shape = |cache: &mut TextLayoutCache, span_family: Option<&str>| {
+        let glyphs = rich_glyphs(
+            cache,
+            RichText {
+                text: "😀".into(),
+                spans: vec![TextSpan {
+                    range: 0..4,
+                    font_family: span_family.map(Into::into),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(glyphs.len(), 1);
+        assert_ne!(glyphs[0].key.glyph_id, 0);
+        cache.font(glyphs[0].key.font_id).unwrap().face.data.id()
+    };
+    assert_eq!(shape(&mut cache, None), generic_face);
+    assert_eq!(shape(&mut cache, Some("Explicit Color")), explicit_face);
+}
+
+#[test]
+fn japanese_span_uses_regional_fallback_before_the_paragraphs_authored_han_face() {
+    let mut cache = TextLayoutCache::new();
+    let (_, latin) = register(&mut cache, "Latin", AHEM);
+    let (_, paragraph) = register(&mut cache, "Paragraph Han", CJK);
+    let (_, japanese) = register(&mut cache, "Japanese Han", CJK);
+    cache.set_fallback_families(CjkLocale::Ja, &["Japanese Han"]);
+    let glyphs = rich_glyphs_with_family(
+        &mut cache,
+        RichText {
+            text: "丁 A丁".into(),
+            spans: vec![TextSpan {
+                range: 4..8,
+                font_family: Some("Latin".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        Some("ja-JP"),
+        Some("Paragraph Han, Latin"),
+    );
+    let glyphs: Vec<_> = glyphs
+        .iter()
+        .filter(|glyph| glyph.key.glyph_id != 0)
+        .collect();
+    assert_eq!(glyphs.len(), 4);
+    for (i, expected) in [(0, paragraph), (2, latin), (3, japanese)] {
+        assert_eq!(
+            cache.font(glyphs[i].key.font_id).unwrap().face.data.id(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn family_local_features_apply_to_span_subsets_that_exclude_space() {
+    for tag in [*b"cv01", *b"ss01"] {
+        let mut cache = TextLayoutCache::new();
+        let mut data = font_test_data::NOTOSERIF_AUTOHINT_SHAPING.to_vec();
+        let liga = data.windows(4).position(|bytes| bytes == b"liga").unwrap();
+        data[liga..liga + 4].copy_from_slice(&tag);
+        let subset = Blob::new(Arc::new(data));
+        let face = subset.id();
+        let letters = UnicodeRangeSet::new(std::iter::once(u32::from('a')..=u32::from('z')));
+        let families = cache.font_collection_mut().register_fonts(
+            subset,
+            Some(FontInfoOverride {
+                family_name: Some("Letters Only"),
+                unicode_range: Some(&letters),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(families.len(), 1);
+        let shape = |cache: &mut TextLayoutCache, value| {
+            rich_glyphs(
+                cache,
+                RichText {
+                    text: "ffi".into(),
+                    spans: vec![TextSpan {
+                        range: 0..3,
+                        font_family: Some("Letters Only".into()),
+                        font_features: Some([(tag, value)].into_iter().collect()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        assert_eq!(shape(&mut cache, 0).len(), 3);
+        let ligature = shape(&mut cache, 1);
+        assert_eq!(ligature.len(), 1);
+        assert_ne!(ligature[0].key.glyph_id, 0);
+        assert_eq!(
+            cache.font(ligature[0].key.font_id).unwrap().face.data.id(),
+            face
+        );
+    }
+}
+
+#[test]
+fn mono_span_preserves_the_regional_cjk_and_general_fallbacks() {
+    let mut cache = TextLayoutCache::new();
+    let (_, mono) = register(&mut cache, "mono", AHEM);
+    let (_, regional) = register(&mut cache, "Han", CJK);
+    let (_, general) = register(&mut cache, "General", ttf_noto_sans::REGULAR);
+    cache.set_fallback_families(CjkLocale::Ja, &["Han"]);
+    cache.set_default_fallback_families(&["General"]);
+    let text = "A丁Ж";
+    let glyphs = rich_glyphs(
+        &mut cache,
+        RichText {
+            text: text.into(),
+            spans: vec![TextSpan {
+                range: 0..text.len(),
+                font_family: Some("mono".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        Some("ja-JP"),
+    );
+    assert_eq!(glyphs.len(), 3);
+    for (glyph, face) in glyphs.iter().zip([mono, regional, general]) {
+        assert_ne!(glyph.key.glyph_id, 0);
+        assert_eq!(cache.font(glyph.key.font_id).unwrap().face.data.id(), face);
+    }
+}
+
+#[test]
+fn span_character_variants_and_stylistic_sets_apply_only_to_the_primary_family() {
+    for tag in [*b"cv01", *b"ss01"] {
+        let mut cache = TextLayoutCache::new();
+        let mut font = font_test_data::NOTOSERIF_AUTOHINT_SHAPING.to_vec();
+        let liga = font.windows(4).position(|bytes| bytes == b"liga").unwrap();
+        font[liga..liga + 4].copy_from_slice(&tag);
+        let (_, serif) = register_blob(&mut cache, "Feature Serif", Blob::new(Arc::new(font)));
+        let (_, primary) = register(&mut cache, "Primary Han", CJK);
+        cache.set_default_fallback_families(&["Feature Serif"]);
+        let shape = |cache: &mut TextLayoutCache, value| {
+            rich_glyphs(
+                cache,
+                RichText {
+                    text: "ffi 丁ffi".into(),
+                    spans: vec![
+                        TextSpan {
+                            range: 0..3,
+                            font_family: Some("Feature Serif".into()),
+                            font_features: Some([(tag, value)].into_iter().collect()),
+                            ..Default::default()
+                        },
+                        TextSpan {
+                            range: 4..10,
+                            font_family: Some("Primary Han".into()),
+                            font_features: Some([(tag, value)].into_iter().collect()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        let disabled = shape(&mut cache, 0);
+        let enabled = shape(&mut cache, 1);
+        assert_eq!(disabled.len(), 8);
+        assert_eq!(enabled.len(), 6);
+        assert_ne!(enabled[0].key.glyph_id, disabled[0].key.glyph_id);
+        assert_eq!(
+            cache.font(enabled[0].key.font_id).unwrap().face.data.id(),
+            serif
+        );
+        assert_eq!(
+            cache.font(enabled[2].key.font_id).unwrap().face.data.id(),
+            primary
+        );
+        assert_eq!(
+            enabled[3..]
+                .iter()
+                .map(|glyph| glyph.key)
+                .collect::<Vec<_>>(),
+            disabled[5..]
+                .iter()
+                .map(|glyph| glyph.key)
+                .collect::<Vec<_>>()
+        );
+        assert!(enabled[3..].iter().all(|glyph| glyph.key.glyph_id != 0
+            && cache.font(glyph.key.font_id).unwrap().face.data.id() == serif));
+    }
+}
+
+#[test]
+fn emoji_presentation_prefers_registered_color_while_vs15_preserves_the_primary() {
+    let mut cache = TextLayoutCache::new();
+    let node = text_node();
+    let (_, mono) = register(&mut cache, "Mono", font_test_data::LAST_RESORT_HE);
+    let color = Blob::new(Arc::new(font_test_data::CBDT));
+    let emoji = color.id();
+    assert_eq!(cache.register_font_blob(color), 1);
+    for (text, expected) in [("😀", emoji), ("😀\u{fe0f}", emoji), ("😀\u{fe0e}", mono)] {
+        let selected = faces(&mut cache, node, text, "Mono", None);
+        assert_eq!(selected.first(), Some(&expected), "{text:?}");
+        assert!(selected.iter().all(|face| *face == expected), "{text:?}");
+    }
+}
+
 #[test]
 fn text_and_text_input_render_the_same_fallback_color_emoji_and_advance() {
     use fret_core::{
@@ -56,9 +310,8 @@ fn text_and_text_input_render_the_same_fallback_color_emoji_and_advance() {
     };
     use fret_render::{
         Affine2d, DrawCmd, DrawList, FontResolver, GlyphRunSource, UiSurface,
-        raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT},
+        raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT, RasterContent, RasterImage},
     };
-    use swash::scale::image::{Content, Image};
 
     let mut cache = TextLayoutCache::new();
     let (_, latin) = register(&mut cache, "Primary", ttf_noto_sans::REGULAR);
@@ -128,7 +381,7 @@ fn text_and_text_input_render_the_same_fallback_color_emoji_and_advance() {
                 .unwrap()
                 .placement(*smile, 0.0)
                 .unwrap();
-            let mut image = Image::new();
+            let mut image = RasterImage::new();
             let bitmap = rasterizer
                 .scale(
                     cache.font_scope(),
@@ -139,7 +392,7 @@ fn text_and_text_input_render_the_same_fallback_color_emoji_and_advance() {
                 .unwrap()
                 .render_into(&mut image)
                 .unwrap();
-            assert_eq!(image.content, Content::Color);
+            assert_eq!(image.content, RasterContent::Color);
             assert!(
                 image
                     .data

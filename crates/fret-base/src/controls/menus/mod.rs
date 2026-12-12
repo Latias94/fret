@@ -19,8 +19,8 @@ use fret_core::{
     semantics::{Orientation, SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R},
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue,
-    schema::{PropSpec, PropType},
+    DataStore, SandboxTags, UiValue, ValueKind,
+    schema::{PropSpec, PropType, PropertyCoercion, PropertyCoercionSpec},
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -31,7 +31,7 @@ use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlSpec, ControlState, EditKey, EditOrigin, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
-    controls::{Behavior, drag_number::scalar},
+    controls::{Behavior, drag_number::length_px_or_scalar},
     hover::HoverTracker,
     logical_axis::is_rtl,
     pending_intent::{PendingIntent, PendingIntentSlot},
@@ -44,7 +44,7 @@ use context_menu::{ContextHold, ContextInvocation};
 pub(super) use dismissal::MenuSwitch;
 use dismissal::{MenuAfter, MenuClose, MenuCloseResult, MenuSelection, MenuTab};
 pub(super) use hover::MenuPointerFocusTable;
-use hover::{MenuCorridorHover, MenuHover, MenuLeave, menu_scope_eligible};
+use hover::{MenuHover, MenuLeave, menu_scope_eligible};
 use input::{MenuSearch, release_allows_target};
 use menu::{MenuInitialFocus, MenuIntent, MenuLayer, MenuOpening, PendingMenuOpenPayload};
 pub(super) use menu_bar::{MenuBarPress, MenuKeyEntry};
@@ -80,6 +80,15 @@ const ITEM_STATE: &[&str] = &["data-state", "data-invalid", "data-disabled"];
 const OPEN_STATE: &[&str] = &["data-state", "data-orientation"];
 const PANEL_STATE: &[&str] = &["data-state", "data-orientation", "data-instant"];
 const CLOSE_ON_SELECT: PropSpec = PropSpec::new("close-on-select", PropType::Bool);
+const ARG: PropSpec = PropSpec::new("arg", PropType::Any);
+const MENU_GROUP: PropSpec = PropSpec::new("menu-group", PropType::Text);
+const MENU_PROPERTIES: [PropSpec; 5] = [
+    OPEN.value_properties()[0],
+    OPEN.value_properties()[1],
+    MENU_GROUP,
+    CLOSE_ON_SELECT,
+    ARG,
+];
 const MENU_KEYS: ControlKeys = ControlKeys::VERTICAL
     .union(ControlKeys::HORIZONTAL)
     .union(ControlKeys::EDGES)
@@ -94,18 +103,19 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     sandbox_tag: SandboxTags::BOX,
     parts: &POPUP_PARTS,
     schema_parts: &schema_parts(POPUP_PARTS),
-    ports: &[OPEN, action_port("open_change"), action_port("select")],
+    ports: &[
+        OPEN,
+        action_port("open_change"),
+        action_port("select"),
+        action_port("dismiss"),
+    ],
     focus_owner: Some(TRIGGER),
     active_descendant_target: None,
     keyed_parts: &[ITEM],
     visual_outputs: PANEL_STATE,
     parked_input_keepalive: false,
     metadata: crate::spec::TagMetadata::EMPTY,
-    properties: &[
-        OPEN.value_properties()[0],
-        OPEN.value_properties()[1],
-        PropSpec::new("menu-group", PropType::Text),
-    ],
+    properties: &MENU_PROPERTIES,
     projections: &[
         project(None, R::Box, P::OPEN.union(P::INVALID), OPEN_STATE),
         project(
@@ -122,6 +132,14 @@ pub(crate) const CONTEXT_MENU: ControlSpec = ControlSpec {
     tag: "context_menu",
     kind: ControlKind::ContextMenu,
     focus_owner: Some(ITEM),
+    properties: &[
+        OPEN.value_properties()[0],
+        OPEN.value_properties()[1],
+        MENU_GROUP,
+        CLOSE_ON_SELECT,
+        ARG,
+        PropSpec::new("placement-point", PropType::Value(ValueKind::Vec2)),
+    ],
     ..MENU
 };
 const COMPOSITE_TRIGGER: ControlSpec = ControlSpec {
@@ -154,7 +172,7 @@ pub(crate) const MENU_ITEM: ControlSpec = ControlSpec {
     parts: &[],
     schema_parts: &[],
     ports: &[action_port("select")],
-    properties: &[CLOSE_ON_SELECT],
+    properties: &[CLOSE_ON_SELECT, ARG],
     projections: &[project(None, R::MenuItem, P::empty(), ITEM_STATE)],
     focus_owner: None,
     active_descendant_target: None,
@@ -219,7 +237,17 @@ pub(crate) const RADIAL_MENU: ControlSpec = ControlSpec {
     keyed_parts: &[ITEM],
     visual_outputs: OPEN_STATE,
     parked_input_keepalive: false,
-    metadata: crate::spec::TagMetadata::EMPTY,
+    metadata: crate::spec::TagMetadata {
+        scalar_coercions: &[
+            PropertyCoercionSpec::new("deadzone", "deadzone", PropertyCoercion::LengthPxToF64),
+            PropertyCoercionSpec::new(
+                "confirm-radius",
+                "confirm-radius",
+                PropertyCoercion::LengthPxToF64,
+            ),
+        ],
+        ..crate::spec::TagMetadata::EMPTY
+    },
     properties: &[
         RADIAL_VALUE.value_properties()[0],
         RADIAL_VALUE.value_properties()[1],
@@ -245,7 +273,8 @@ pub(crate) struct Menus {
     dismiss_handler: Option<u64>,
     completion: Option<(EditKey, MenuClose)>,
     delegated_close: Option<Box<MenuClose>>,
-    presentation: u64,
+    delegated_dismissal: Option<crate::overlay::PendingDismiss>,
+    guarded_revision: Option<u64>,
     closing: bool,
     opening: Option<MenuOpening>,
     direction: fret_core::layout::LayoutDirection,
@@ -255,14 +284,13 @@ pub(crate) struct Menus {
     hover: Option<MenuHover>,
     hover_leave: Option<MenuLeave>,
     branch_hovers: HoverTracker,
-    corridor_hovers: Vec<MenuCorridorHover>,
     context_hold: Option<ContextHold>,
     parent: Option<ControlId>,
     children: SmallVec<[ControlId; 4]>,
     trigger: Option<OccupantId>,
     pending_open: PendingIntentSlot<PendingMenuOpenPayload>,
     context_anchor: Option<Option<NodeId>>,
-    context_point: Option<[f32; 2]>,
+    context_anchor_source: Option<crate::AnchorSource>,
     context_authored_focus: bool,
     select_args: FxHashMap<NodeId, UiValue>,
     focus_order: SmallVec<[NodeId; 12]>,
@@ -290,7 +318,8 @@ impl Menus {
             dismiss_handler: None,
             completion: None,
             delegated_close: None,
-            presentation: 0,
+            delegated_dismissal: None,
+            guarded_revision: None,
             closing: false,
             opening: None,
             direction: fret_core::layout::LayoutDirection::Inherit,
@@ -300,14 +329,13 @@ impl Menus {
             hover: None,
             hover_leave: None,
             branch_hovers: HoverTracker::default(),
-            corridor_hovers: Vec::new(),
             context_hold: None,
             parent: None,
             children: SmallVec::new(),
             trigger: None,
             pending_open: PendingIntentSlot::default(),
             context_anchor: None,
-            context_point: None,
+            context_anchor_source: None,
             context_authored_focus: false,
             select_args: FxHashMap::default(),
             focus_order: SmallVec::new(),
@@ -328,7 +356,9 @@ impl Menus {
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         if self.kind == ControlKind::ContextMenu {
-            self.context_point = prop("placement-point").as_vec2();
+            self.context_anchor_source = prop("placement-point")
+                .as_vec2()
+                .map(crate::AnchorSource::Point);
         }
         self.close_on_select = prop("close-on-select").as_bool();
         self.group = prop(if self.popup() { "menu-group" } else { "group" })
@@ -337,20 +367,24 @@ impl Menus {
             .unwrap_or_default();
         self.host_owned_group = self.kind == ControlKind::MenuItemRadio
             && prop("host-owned-group").as_bool().unwrap_or_default();
-        self.deadzone = scalar(&prop("deadzone"))
+        self.deadzone = length_px_or_scalar(&prop("deadzone"))
             .unwrap_or(12.0)
             .clamp(0.0, f64::from(f32::MAX)) as f32;
         if self.kind == ControlKind::RadialMenu {
             self.confirm_radius = prop("drag-through").as_bool().unwrap_or_default().then(|| {
-                scalar(&prop("confirm-radius"))
+                length_px_or_scalar(&prop("confirm-radius"))
                     .unwrap_or(48.0)
                     .clamp(f64::from(self.deadzone), f64::from(f32::MAX)) as f32
             });
+            // Typed angles are published as radians. Integer start angles use degrees.
+            let radians = match prop("start-angle") {
+                UiValue::I64(degrees) => (degrees.rem_euclid(360) as f64).to_radians(),
+                UiValue::U64(degrees) => ((degrees % 360) as f64).to_radians(),
+                UiValue::F64(radians) if radians.is_finite() => radians,
+                _ => 0.0,
+            };
+            self.start_angle = radians.rem_euclid(std::f64::consts::TAU) as f32;
         }
-        self.start_angle = scalar(&prop("start-angle"))
-            .unwrap_or(0.0)
-            .rem_euclid(360.0)
-            .to_radians() as f32;
     }
 
     pub(super) fn configure_select_args(

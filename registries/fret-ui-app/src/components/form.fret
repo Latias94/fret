@@ -1,10 +1,13 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+import { ButtonSkin, ButtonSizeSkin } from "./button.fret"
+
+const click_cue: AssetRef<Cue> = "cues/click.wav"
 
 export component Form(
     label: String = "",
+    show_label: Bool = true,
     labelled_by: String? = null,
     show_submit: Bool = false,
     submit_label: String = "Submit",
@@ -13,28 +16,34 @@ export component Form(
 ) wraps headless::Form {
     event submit()
     col(
+        key: "form",
         w: 100%,
         gap: $AppTokens.space.md,
         ...root,
         disabled: disabled,
+        cue_asset: click_cue,
+        cue_haptic: .light,
         a11y_label: label,
         labelled_by: labelled_by,
     ) as export part root: Skin<Layout, Paint> {
         on submit => emit self::submit()
-        col as part label {
-            slot label
+        if show_label {
+            col(display: .contents) as part label {
+                slot label
+            }
         }
         slot
-        slot submit(part: trigger) {
-            row(
-                w: .fit,
-                display: show_submit ? .auto : .none,
-                skin: [ButtonSkin, ButtonSizeSkin, FocusSkin],
-                align_x: .center,
-                a11y_label: submit_label,
-                disabled: disabled,
-            ) as export part trigger: Skin<Paint, Typography> {
-                text(submit_label, selectable: false)
+        slot submit {
+            if show_submit {
+                row(
+                    w: .fit,
+                    skin: [ButtonSkin, ButtonSizeSkin],
+                    align_x: .center,
+                    a11y_label: submit_label,
+                    disabled: disabled,
+                ) as export part trigger: Skin<Paint, Typography> {
+                    text(submit_label, selectable: false)
+                }
             }
         }
     }

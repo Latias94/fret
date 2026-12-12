@@ -343,6 +343,50 @@ impl BorderWidths {
     }
 }
 
+/// Straight linear border colors in physical left, right, top, bottom order.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BorderColors {
+    /// Left edge color.
+    pub left: Color,
+    /// Right edge color.
+    pub right: Color,
+    /// Top edge color.
+    pub top: Color,
+    /// Bottom edge color.
+    pub bottom: Color,
+}
+
+impl BorderColors {
+    /// Uses the same color on all four sides.
+    #[must_use]
+    pub const fn uniform(color: Color) -> Self {
+        Self {
+            left: color,
+            right: color,
+            top: color,
+            bottom: color,
+        }
+    }
+
+    /// Whether all four sides have the same color.
+    #[must_use]
+    pub fn is_uniform(self) -> bool {
+        self.left == self.right && self.left == self.top && self.left == self.bottom
+    }
+
+    /// Whether any side has positive alpha.
+    #[must_use]
+    pub fn any_visible(self) -> bool {
+        self.to_array().into_iter().any(|color| color.a > 0.0)
+    }
+
+    /// Returns the colors in the same physical order as [`BorderWidths`].
+    #[must_use]
+    pub const fn to_array(self) -> [Color; 4] {
+        [self.left, self.right, self.top, self.bottom]
+    }
+}
+
 /// Size the sampled image within its destination rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -354,6 +398,8 @@ pub enum TextureFit {
     Contain = 1,
     /// Center the image while preserving its aspect ratio and covering the destination.
     Cover = 2,
+    /// Center at natural size or shrink to contain the image if it is too large.
+    ScaleDown = 3,
 }
 
 impl TextureFit {
@@ -369,6 +415,7 @@ impl TextureFit {
         let scale = match self {
             Self::Contain => x.min(y),
             Self::Cover => x.max(y),
+            Self::ScaleDown => x.min(y).min(1.0),
             Self::Fill => return bounds,
         };
         let [width, height] = [(w * scale) as f32, (h * scale) as f32];
@@ -379,6 +426,17 @@ impl TextureFit {
             height,
         )
     }
+}
+
+/// Per-draw filtering for a sampled texture.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TextureSampling {
+    /// Use the texture's registered sampler, normally configured for linear filtering.
+    #[default]
+    Linear = 0,
+    /// Select the nearest texel from the base level.
+    Nearest = 1,
 }
 
 /// Four-sided source insets (`left`, `right`, `top`, `bottom`) for 9-slice sprites.

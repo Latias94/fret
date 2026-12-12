@@ -1,7 +1,7 @@
 use smallvec::{SmallVec, smallvec};
 
 use crate::{
-    ChangeSource, NodeId, SeatId, UiTree,
+    ChangeSource, NodeId, UiTree,
     behaviors::{FocusCause, Interaction},
 };
 
@@ -39,6 +39,7 @@ pub(crate) enum Transition<'a> {
         root: NodeId,
         surface: NodeId,
         editing: LayerClose,
+        preserve_motion: bool,
     },
 }
 
@@ -66,22 +67,20 @@ impl UiTree {
             Transition::NodeHidden(root) if self.layers.is_closed(root) => {}
             Transition::NodeHidden(root)
             | Transition::NodeDisabled(root)
-            | Transition::NodeExiting(root)
             | Transition::SubtreeSuspended(root)
             | Transition::NodeRemoved(root) => {
                 self.invalidate_command_scope(root);
                 self.cancel_text_edits_in(root);
-                let keep = matches!(transition, Transition::NodeExiting(_)).then_some(root);
-                if keep.is_some() {
-                    self.mark_layer_retiring(root);
-                }
-                self.close_layers_in(root, keep);
-                if keep.is_some() {
-                    self.recover_focus_where(root, |tree, id| tree.is_lexically_within(id, root));
-                    self.cancel_unavailable_input();
-                } else {
-                    self.recover_focus(root);
-                }
+                self.close_layers_in(root);
+                self.recover_focus(root);
+                self.retire_node_input(root);
+            }
+            Transition::NodeExiting(root) => {
+                self.invalidate_command_scope(root);
+                self.cancel_text_edits_in(root);
+                self.retire_layer_branch(root, true);
+                self.recover_focus_where(root, |tree, id| tree.is_lexically_within(id, root));
+                self.cancel_unavailable_input();
                 self.retire_node_input(root);
             }
             Transition::NodeReadOnly(root) => {
@@ -147,27 +146,39 @@ impl UiTree {
                 root,
                 surface,
                 editing,
+                preserve_motion,
             } => {
-                self.invalidate_command_scope(root);
-                self.clear_layer_hover_corridors(root);
-                self.cancel_nav_continuations_in(root);
-                self.close_layer_animation(root, surface);
-                match editing {
-                    LayerClose::Blur => self.blur_layer_edits(root),
-                    LayerClose::Cancel => self.cancel_text_edits_in(root),
+                if !preserve_motion {
+                    self.close_layer_animation(root, surface);
                 }
-                let seats: SmallVec<[_; 1]> = self
-                    .focused_seats()
-                    .filter_map(|(seat, id)| self.is_within(id, root).then_some(seat))
-                    .collect();
-                for seat in seats {
-                    self.focus_in(surface, seat, None, FocusCause::Restored);
-                }
-                self.retire_node_input(root);
-                self.tooltip_layer_closed(surface, root);
+                self.retire_layer_routes(root, surface, editing);
             }
         }
         false
+    }
+
+    pub(crate) fn retire_layer_routes(
+        &mut self,
+        root: NodeId,
+        surface: NodeId,
+        editing: LayerClose,
+    ) {
+        self.invalidate_command_scope(root);
+        self.clear_layer_hover_corridors(root);
+        self.cancel_nav_continuations_in(root);
+        match editing {
+            LayerClose::Blur => self.blur_layer_edits(root),
+            LayerClose::Cancel => self.cancel_text_edits_in(root),
+        }
+        let seats: SmallVec<[_; 1]> = self
+            .focused_seats()
+            .filter_map(|(seat, id)| self.is_within(id, root).then_some(seat))
+            .collect();
+        for seat in seats {
+            self.focus_in(surface, seat, None, FocusCause::Restored);
+        }
+        self.retire_node_input(root);
+        self.tooltip_layer_closed(surface, root);
     }
 
     pub(crate) fn retire_node_input(&mut self, root: NodeId) {
@@ -196,25 +207,7 @@ impl UiTree {
     }
 
     pub(crate) fn resume_read_only_edits(&mut self, root: NodeId) {
-        let Some(focused) = self.focused() else {
-            return;
-        };
-        if self.is_text_editing(focused) || !self.is_text_input(focused) {
-            return;
-        }
-        let in_scope = self.is_within(focused, root)
-            || self
-                .layers
-                .paint_order()
-                .map(|layer| layer.root)
-                .any(|layer| {
-                    self.is_within(focused, layer)
-                        && self.surface_ancestors(layer).skip(1).any(|id| id == root)
-                });
-        if in_scope {
-            let surface = self.interaction_root(focused);
-            let _ = self.begin_text(surface, focused);
-        }
+        self.resume_text_sessions_in(root);
     }
 
     fn reparent_with_lifecycle(
@@ -236,7 +229,7 @@ impl UiTree {
         if previous != next {
             self.close_reparented_layers(root);
         } else if retires_sessions {
-            self.close_layers_in(root, None);
+            self.close_layers_in(root);
         }
         let mount_changed = self.close_layers_changing_mount(root, new_parent);
         let focused: SmallVec<[_; 1]> = self
@@ -269,9 +262,7 @@ impl UiTree {
                 || trap.is_some_and(|scope| !self.is_within(id, scope))
                 || !self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
             if loses_focus {
-                if seat == SeatId::PRIMARY {
-                    let _ = self.cancel_text_editing(id);
-                }
+                self.cancel_text_session_owned_by(id, seat);
                 self.clear_focus_for_seat(seat);
                 if let Some(scope) = trap {
                     self.focus_layer(surface, scope, seat, |_, _| true);
@@ -303,21 +294,10 @@ impl UiTree {
         self.clear_dismiss_key(root);
         self.clear_gamepad_axes(root);
         self.cancel_nav_continuations_in(root);
-        let target = self
-            .focused()
-            .filter(|&id| self.can_interact_in(root, id, Interaction::Focus));
-        let editor = target.filter(|&id| self.selection_edit(id).is_some());
-        let editing = editor.filter(|&id| self.is_text_editing(id));
-        if !transferring {
-            if let Some(id) = editing {
-                self.blur_editor_ime(root, id);
-            } else if let Some(id) = editor {
-                self.blur_text(id, source);
-            }
-        }
+        let editing = self.blur_text_sessions_for_window(root, source, transferring);
         self.cancel_key_chord(root);
         self.change_window_focus(root, false);
-        let consumed = editing.is_some()
+        let consumed = editing
             | self.clear_pointers(root, false)
             | self.blur_surface_scroll(root)
             | self.leave_external_files(root).consumed

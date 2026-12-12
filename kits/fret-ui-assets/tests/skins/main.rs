@@ -30,3 +30,6 @@ mod wave22_rem_icons;
 mod wave4b_text_tabs_skins;
 mod wave5b_value_skins;
 mod wave6b_data_studio_skins;
+
+#[path = "../fixtures/packages.rs"]
+mod package_fixtures;

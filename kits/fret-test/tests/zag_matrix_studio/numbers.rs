@@ -2,7 +2,7 @@ use fret_a11y::accesskit::{Action, Role};
 use fret_base::{ControlId, PartId};
 use fret_core::{
     ChangeReason, EditMode, EditPhase, InputEvent, KeyCode, Modifiers, NavDirection, NodeId,
-    PointerId, SeatId, UiAction,
+    PointerId, PseudoState, SeatId, UiAction,
     semantics::{SemanticsFlags, SemanticsRole},
 };
 use fret_data::{UiValue, expr::VectorChannel};
@@ -18,8 +18,8 @@ use super::{
 };
 
 const NUMBERS: &str = r#"
-import "@fret-ui/studio/components/scrub_number.fret"
-import "@fret-ui/studio/components/property_row.fret"
+import "@fret_ui/studio/components/scrub_number.fret"
+import "@fret_ui/studio/components/property_row.fret"
 extern gain: Number?
 "#;
 
@@ -61,12 +61,18 @@ fn scalar_scene(initial: UiValue) -> FretTester {
     mount(
         NUMBERS,
         r#"
-        ScrubNumber(target <=> gain, label: "Gain", accessible_name: "Gain value",
-            min: -100, max: 100, step: 1, drag_speed: 0.125) {
-            root { width: 160px }
-        }
-        button("Elsewhere") { key: "elsewhere"; width: 120px; height: 32px }
-        "#,
+ScrubNumber(
+    value <=> gain,
+    label: "Gain",
+    accessible_name: "Gain value",
+    min: -100,
+    max: 100,
+    step: 1,
+    drag_speed: 0.125,
+    w: 160px,
+)
+button(a11y_label: "Elsewhere", key: "elsewhere", w: 120px, h: 32px)
+"#,
         &[("gain", initial)],
     )
 }
@@ -341,10 +347,8 @@ fn typed_mixed_value_unifies_the_selection_only_after_the_host_receipt() {
 }
 
 const VECTORS: &str = r#"
-import "@fret-ui/studio/components/vec3_row.fret"
-import "@fret-ui/studio/components/vec_rows.fret"
-import "@fret-ui/studio/components/scrub_number.fret"
-import "@fret-ui/studio/components/property_row.fret"
+import "@fret_ui/studio/components/vec3_row.fret"
+import "@fret_ui/studio/components/vec_rows.fret"
 "#;
 
 fn values(ui: &FretTester, controls: &[ControlId], displayed: bool) -> Vec<f64> {
@@ -364,31 +368,37 @@ fn values(ui: &FretTester, controls: &[ControlId], displayed: bool) -> Vec<f64> 
 }
 
 struct VectorCase<'a> {
-    dimension: usize,
     body: &'a str,
-    initial: UiValue,
     before: &'a [f64],
     after: &'a [f64],
     channels: &'a [VectorChannel],
+    locked: &'a [(usize, PseudoState)],
 }
 
 impl VectorCase<'_> {
     fn start(&self) -> (FretTester, Vec<ControlId>, [f32; 2]) {
-        let declarations = format!("{VECTORS}\nextern position: Vec{}", self.dimension);
-        let mut ui = mount(
-            &declarations,
-            self.body,
-            &[("position", self.initial.clone())],
-        );
+        let dimension = self.before.len();
+        let declarations = format!("{VECTORS}\nextern position: Vec{dimension}");
+        let position = match *self.before {
+            [x, y] => UiValue::Vec2([x as f32, y as f32]),
+            [x, y, z] => UiValue::Vec3([x as f32, y as f32, z as f32]),
+            [x, y, z, w] => UiValue::Vec4([x as f32, y as f32, z as f32, w as f32]),
+            _ => unreachable!("unsupported vector dimension {dimension}"),
+        };
+        let mut ui = mount(&declarations, self.body, &[("position", position)]);
         let editors: Vec<_> = ["Vector X", "Vector Y", "Vector Z", "Vector W"]
             .into_iter()
-            .take(self.dimension)
+            .take(dimension)
             .map(|name| labelled_role(&ui, name, Some(SemanticsRole::SpinButton)))
             .collect();
         let controls: Vec<_> = editors
             .iter()
             .map(|&editor| scrubber(&ui, editor))
             .collect();
+        for &(index, state) in self.locked {
+            let field = ui.base.state(controls[index]).unwrap().node();
+            ui.tree.set_pseudo_state(field, state, true);
+        }
         let start = center(&ui, handle(&ui, editors[0]));
         let end = [start[0] + 8.0, start[1]];
         assert_eq!(values(&ui, &controls, false), self.before);
@@ -466,47 +476,32 @@ fn official_vector_rows_scale_two_three_and_four_axes_with_one_receipt_barrier()
 
     let cases = [
         VectorCase {
-            dimension: 2,
             body: r#"Vec2Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
-            initial: UiValue::Vec2([2.0, 5.0]),
             before: &[2.0, 5.0],
             after: &[4.0, 10.0],
             channels: &[X, Y],
+            locked: &[],
         },
         VectorCase {
-            dimension: 3,
             body: r#"Vec3Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125, max: 6)"#,
-            initial: UiValue::Vec3([0.0, -3.0, 4.0]),
             before: &[0.0, -3.0, 4.0],
             after: &[0.0, -6.0, 6.0],
             channels: &[X, Y, Z],
+            locked: &[],
         },
         VectorCase {
-            dimension: 4,
             body: r#"Vec4Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
-            initial: UiValue::Vec4([2.0, 4.0, 6.0, 8.0]),
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 8.0, 12.0, 16.0],
             channels: &[X, Y, Z, W],
+            locked: &[],
         },
         VectorCase {
-            dimension: 4,
-            body: r#"
-                PropertyRow(label: "Vector") {
-                    slot control {
-                        row {
-                            ScrubNumber(target <=> position.x, label: "X", accessible_name: "Vector X", proportional: true, scrub_group: "transform", drag_speed: 0.125)
-                            ScrubNumber(target <=> position.y, label: "Y", accessible_name: "Vector Y", proportional: true, scrub_group: "transform", read_only: true)
-                            ScrubNumber(target <=> position.z, label: "Z", accessible_name: "Vector Z", proportional: true, scrub_group: "transform", disabled: true)
-                            ScrubNumber(target <=> position.w, label: "W", accessible_name: "Vector W", proportional: true, scrub_group: "transform")
-                        }
-                    }
-                }
-            "#,
-            initial: UiValue::Vec4([2.0, 4.0, 6.0, 8.0]),
+            body: r#"Vec4Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
             before: &[2.0, 4.0, 6.0, 8.0],
             after: &[4.0, 4.0, 6.0, 16.0],
             channels: &[X, W],
+            locked: &[(1, PseudoState::READ_ONLY), (2, PseudoState::DISABLED)],
         },
     ];
     for case in cases {
@@ -536,12 +531,11 @@ fn official_vector_rows_scale_two_three_and_four_axes_with_one_receipt_barrier()
 #[test]
 fn proportional_host_rejection_rolls_back_even_after_one_axis_is_acknowledged() {
     let case = VectorCase {
-        dimension: 3,
         body: r#"Vec3Row(label: "Vector", value <=> position, proportional: true, drag_speed: 0.125)"#,
-        initial: UiValue::Vec3([2.0, 5.0, 8.0]),
         before: &[2.0, 5.0, 8.0],
         after: &[4.0, 10.0, 16.0],
         channels: &[VectorChannel::X, VectorChannel::Y, VectorChannel::Z],
+        locked: &[],
     };
     let (mut ui, controls, end) = case.start();
     let preview = values(&ui, &controls, true);
@@ -594,20 +588,31 @@ fn driven_property_keeps_copy_and_reason_accessible_while_blocking_numeric_edits
     let mut ui = mount(
         &format!("{NUMBERS}\naction copy_gain() = \"studio.copy-gain\""),
         r#"
-        PropertyRow(label: "Exposure", mixed: true, keyframe_state: Driven,
-            reason: "Driven by lighting rig", read_only: true, can_copy: true) {
-            on copy => emit copy_gain()
-            slot control(reason_ref) {
-                ScrubNumber(target <=> gain, label: "Gain", accessible_name: "Exposure gain",
-                    reason_ref: reason_ref, read_only: true)
-            }
-        }
-        "#,
+PropertyRow(
+    label: "Exposure",
+    mixed: true,
+    keyframe_state: .Driven,
+    reason: "Driven by lighting rig",
+    read_only: true,
+    can_copy: true,
+) {
+    on copy => emit copy_gain()
+    fill control(field_label: _, field_reason: reason, field_disabled: _, field_readonly: read_only) {
+        ScrubNumber(
+            value <=> gain,
+            label: "Gain",
+            accessible_name: "Exposure gain",
+            reason: reason,
+            read_only: read_only,
+        )
+    }
+}
+"#,
         &[("gain", UiValue::Null)],
     );
     let editor = labelled(&ui, "Exposure gain");
     let reason = ui.tree.node_ids().find(|&id| {
-        matches!(ui.tree.kind(id), Some(fret_core::NodeKind::Text(text)) if text == "Driven by lighting rig")
+        matches!(ui.tree.text_content(id), Some(fret_core::text::TextContent::Plain(text)) if text == "Driven by lighting rig")
     }).expect("visible reason text");
     assert!(ui.tree.is_text_selectable(reason));
     assert!(

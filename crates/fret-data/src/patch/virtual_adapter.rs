@@ -1,7 +1,7 @@
 use std::{
     hash::{Hash, Hasher},
     ops::Range,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use fret_core::{NodeId, OccupantId};
@@ -124,6 +124,7 @@ struct EagerSnapshot {
     lookup: FxHashMap<ValueKey, usize>,
     visible: Range<usize>,
     sizes: VirtualRowSize,
+    offsets: Box<[f32]>,
 }
 
 impl VirtualAdapterSnapshot {
@@ -160,6 +161,19 @@ impl VirtualAdapterSnapshot {
         if visible.start > visible.end || visible.end > rows.len() || !valid_sizes {
             return Err(VirtualAdapterError::InvalidWindow);
         }
+        let offsets = match &sizes {
+            VirtualRowSize::Fixed(_) => Box::default(),
+            VirtualRowSize::Measured(sizes) => {
+                let mut offsets = Vec::with_capacity(sizes.len() + 1);
+                let mut total = 0.0;
+                offsets.push(total);
+                for size in sizes.iter().copied() {
+                    total += size;
+                    offsets.push(total);
+                }
+                offsets.into_boxed_slice()
+            }
+        };
         let mut lookup = FxHashMap::with_capacity_and_hasher(rows.len(), Default::default());
         for (index, (key, _)) in rows.iter().enumerate() {
             if !stable_key(key) || lookup.insert(key.clone(), index).is_some() {
@@ -174,6 +188,7 @@ impl VirtualAdapterSnapshot {
                 lookup,
                 visible,
                 sizes,
+                offsets,
             })),
         })
     }
@@ -297,7 +312,9 @@ pub struct VirtualAdapters {
 struct AdapterEntry {
     revision: VirtualRevision,
     snapshot: Option<VirtualAdapterSnapshot>,
-    leases: FxHashMap<VirtualItemKey, Weak<()>>,
+    // Clones of one unpublished/published revision share its registrations. An insert
+    // forks the map, so rejecting an update cannot revoke credentials on the live revision.
+    leases: Arc<Mutex<FxHashMap<VirtualItemKey, Weak<()>>>>,
 }
 
 impl VirtualAdapters {
@@ -323,12 +340,17 @@ impl VirtualAdapters {
                 return Err(VirtualAdapterError::StaleRevision);
             }
             if revision.generation == old.revision.generation {
-                for (key, proof) in &old.leases {
+                let registered = old
+                    .leases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                for (key, proof) in registered {
                     if proof.strong_count() != 0
-                        && let Some(position) = snapshot.item_indices(key)?
+                        && let Some(position) = snapshot.item_indices(&key)?
                     {
-                        leases.insert(key.clone(), proof.clone());
                         positions.insert(key.clone(), position);
+                        leases.insert(key, proof);
                     }
                 }
             }
@@ -346,7 +368,7 @@ impl VirtualAdapters {
             AdapterEntry {
                 revision,
                 snapshot: Some(snapshot),
-                leases,
+                leases: Arc::new(Mutex::new(leases)),
             },
         );
         Ok(())
@@ -355,7 +377,7 @@ impl VirtualAdapters {
     /// Removes a registered adapter and reports whether it existed.
     pub fn remove(&mut self, id: &str) -> bool {
         self.entries.get_mut(id).is_some_and(|entry| {
-            entry.leases.clear();
+            entry.leases = Default::default();
             entry.snapshot.take().is_some()
         })
     }
@@ -376,7 +398,7 @@ impl VirtualAdapters {
         id: &str,
         key: VirtualItemKey,
     ) -> Result<Option<VirtualKeyLease>, VirtualAdapterError> {
-        let Some(entry) = self.entries.get_mut(id) else {
+        let Some(entry) = self.entries.get(id) else {
             return Ok(None);
         };
         let Some(snapshot) = &entry.snapshot else {
@@ -385,21 +407,37 @@ impl VirtualAdapters {
         if snapshot.item_indices(&key)?.is_none() {
             return Ok(None);
         }
-        entry.leases.retain(|_, proof| proof.strong_count() != 0);
-        let proof = entry
-            .leases
-            .get(&key)
-            .and_then(Weak::upgrade)
-            .unwrap_or_else(|| {
-                let proof = Arc::new(());
-                entry.leases.insert(key.clone(), Arc::downgrade(&proof));
-                proof
-            });
-        Ok(Some(VirtualKeyLease {
+        Ok(self.lease_admitted_key(id, key))
+    }
+
+    pub(crate) fn lease_admitted_key(
+        &self,
+        id: &str,
+        key: VirtualItemKey,
+    ) -> Option<VirtualKeyLease> {
+        let entry = self.entries.get(id)?;
+        let mut leases = entry.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        let proof = leases.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let proof = Arc::new(());
+            leases.insert(key.clone(), Arc::downgrade(&proof));
+            proof
+        });
+        Some(VirtualKeyLease {
             generation: entry.revision.generation,
             key,
             proof,
-        }))
+        })
+    }
+
+    pub(crate) fn contains_key_lease(&self, id: &str, lease: &VirtualKeyLease) -> bool {
+        self.entries.get(id).is_some_and(|entry| {
+            entry
+                .leases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(lease.key())
+                .is_some_and(|proof| lease.matches(entry.revision.generation, proof))
+        })
     }
 
     /// Resolves the request against the latest staged provider revision.
@@ -412,11 +450,12 @@ impl VirtualAdapters {
         let Some(entry) = self.entries.get(id) else {
             return Ok(None);
         };
-        match (&entry.snapshot, entry.leases.get(lease.key())) {
-            (Some(snapshot), Some(proof)) if lease.matches(entry.revision.generation, proof) => {
-                snapshot.item_indices(lease.key())
-            }
-            _ => Ok(None),
+        if let Some(snapshot) = &entry.snapshot
+            && self.contains_key_lease(id, lease)
+        {
+            snapshot.item_indices(lease.key())
+        } else {
+            Ok(None)
         }
     }
 }
@@ -810,6 +849,46 @@ mod tests {
     };
     use crate::{BlueprintNode, DataStore, UiBlueprint};
     use fret_core::{NodeKind, UiTree};
+
+    #[test]
+    fn eager_measured_snapshot_indexes_prefixes_through_the_total_extent() {
+        let count = 50_000;
+        let snapshot = VirtualAdapterSnapshot::new(
+            1,
+            1,
+            (0..count)
+                .map(|row| (ValueKey::U64(row as u64), 0_i64.into()))
+                .collect(),
+            count - 2..count,
+            VirtualRowSize::Measured(
+                (0..count)
+                    .map(|row| if row % 2 == 0 { 10.0 } else { 15.0 })
+                    .collect(),
+            ),
+        )
+        .unwrap();
+        let SnapshotData::Eager(eager) = &snapshot.data else {
+            panic!("expected an eager snapshot");
+        };
+        assert_eq!(eager.offsets.len(), count + 1);
+        for (index, start) in [
+            (0, 0.0),
+            (1, 10.0),
+            (2, 25.0),
+            (count - 1, 624_985.0),
+            (count, 625_000.0),
+        ] {
+            assert_eq!(eager.offsets[index], start);
+            assert_eq!(
+                snapshot.axis_offset(VirtualAxis::Row, index, true, None),
+                Some(start)
+            );
+        }
+        assert_eq!(
+            snapshot.axis_offset(VirtualAxis::Row, count + 1, true, None),
+            None
+        );
+    }
 
     #[test]
     fn provider_replacement_generation_is_independent_of_a_slot_epoch() {

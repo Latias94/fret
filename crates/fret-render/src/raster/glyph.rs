@@ -1,10 +1,5 @@
-use swash::scale::{
-    Source,
-    image::{Content, Image},
-};
-
 use crate::glyph::{GlyphMaskKind, GlyphMaskMeta};
-use crate::{Affine2d, Color, GlyphKey, PositionedGlyph, Rect};
+use crate::{Affine2d, GlyphKey, PositionedGlyph, Rect, SnapMode};
 
 /// Largest default raster extent, excluding the transparent atlas filter border.
 pub const MAX_MASK_EXTENT: u32 = 1022;
@@ -92,6 +87,20 @@ impl GlyphRaster {
 
     /// Quantizes a pen position and stroke in physical pixels before rasterization.
     pub fn placement(self, glyph: PositionedGlyph, stroke_width: f32) -> Option<GlyphPlacement> {
+        self.placement_with_snap(glyph, stroke_width, SnapMode::Pixel)
+    }
+
+    /// Places a glyph using the scope's geometry policy. Preserved runs use the pen's
+    /// local phase for the mask and carry the continuous translation in the transform.
+    pub fn placement_with_snap(
+        mut self,
+        glyph: PositionedGlyph,
+        stroke_width: f32,
+        mode: SnapMode,
+    ) -> Option<GlyphPlacement> {
+        if mode == SnapMode::Preserve {
+            self.offset = [0.0; 2];
+        }
         let mut key = glyph.key;
         if key.size_px_q4 == 0 || !glyph.x.is_finite() || !glyph.y.is_finite() {
             return None;
@@ -127,7 +136,7 @@ impl GlyphRaster {
             pen: [x, y],
             offset: [dx, dy],
             scale,
-            snapped: snap,
+            snapped: snap && mode == SnapMode::Pixel,
         })
     }
 }
@@ -176,62 +185,9 @@ fn subpixel(position: f32) -> (f32, u8) {
     (pixel, ((quarter - pixel) * 4.0) as u8)
 }
 
-/// Reduces an oversized Swash image in place. Compute its bounds before resampling.
-pub fn fit_image(image: &mut Image, limit: u32) {
-    let old = image.placement;
-    let longest = old.width.max(old.height);
-    if longest <= limit {
-        return;
-    }
-    let reduce = |size| ((u64::from(size) * u64::from(limit)) / u64::from(longest)).max(1) as usize;
-    let [width, height] = [reduce(old.width), reduce(old.height)];
-    let stride = old.width as usize;
-    let bpp = if image.content == Content::Mask { 1 } else { 4 };
-    for y in 0..height {
-        let source_y = (y as u64 * u64::from(old.height) / height as u64) as usize;
-        for x in 0..width {
-            let source_x = (x as u64 * u64::from(old.width) / width as u64) as usize;
-            let source = (source_y * stride + source_x) * bpp;
-            let target = (y * width + x) * bpp;
-            image.data.copy_within(source..source + bpp, target);
-        }
-    }
-    image.data.truncate(width * height * bpp);
-    image.placement.width = width as u32;
-    image.placement.height = height as u32;
-}
-
-/// Stores premultiplied linear RGB in sRGB bytes so filtering can decode before interpolating.
-/// The input must be a color image from Swash.
-pub fn premultiply_color_image(image: &mut Image) {
-    let premultiplied = matches!(image.source, Source::ColorOutline(_));
-    for rgba in image.data.as_chunks_mut::<4>().0 {
-        let alpha = f32::from(rgba[3]) / 255.0;
-        for channel in &mut rgba[..3] {
-            let srgb = f32::from(*channel) / 255.0;
-            let straight = if premultiplied && alpha > 0.0 {
-                srgb / alpha
-            } else {
-                srgb
-            };
-            let linear = Color::from_srgb(straight, 0.0, 0.0, 1.0).r;
-            *channel = (255.0 * encode_srgb(alpha * linear.min(1.0))).round() as u8;
-        }
-    }
-}
-
-fn encode_srgb(linear: f32) -> f32 {
-    if linear <= 0.003_130_8 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swash::scale::StrikeWith;
 
     #[test]
     fn quarter_pixel_binning_carries_across_the_integer_origin() {
@@ -270,56 +226,5 @@ mod tests {
             hinted.bounds(Rect::new(0.0, 0.0, 10.0, 20.0)),
             Rect::new(glyph.x, glyph.y, 4.0, 8.0),
         );
-    }
-
-    #[test]
-    fn oversized_color_strike_fits_a_page_with_its_channels_and_placement_intact() {
-        let mut image = Image::new();
-        image.content = Content::Color;
-        image.placement.width = 12;
-        image.placement.height = 6;
-        image.placement.top = 9;
-        image.placement.left = -2;
-        for row in 0..6 {
-            for column in 0..12 {
-                image.data.extend([column, row, 43, 128]);
-            }
-        }
-        fit_image(&mut image, 4);
-        assert_eq!((image.placement.width, image.placement.height), (4, 2));
-        assert_eq!((image.placement.left, image.placement.top), (-2, 9));
-        assert_eq!(
-            image.data.as_chunks::<4>().0,
-            [
-                [0, 0, 43, 128],
-                [3, 0, 43, 128],
-                [6, 0, 43, 128],
-                [9, 0, 43, 128],
-                [0, 3, 43, 128],
-                [3, 3, 43, 128],
-                [6, 3, 43, 128],
-                [9, 3, 43, 128],
-            ]
-        );
-    }
-
-    #[test]
-    fn straight_color_bitmaps_and_premultiplied_outlines_encode_to_the_same_texels() {
-        let mut bitmap = Image::new();
-        bitmap.content = Content::Color;
-        bitmap.source = Source::ColorBitmap(StrikeWith::BestFit);
-        bitmap
-            .data
-            .extend_from_slice(&[255, 0, 0, 128, 0, 255, 0, 0]);
-        let mut outline = Image::new();
-        outline.content = Content::Color;
-        outline.source = Source::ColorOutline(0);
-        outline
-            .data
-            .extend_from_slice(&[128, 0, 0, 128, 0, 0, 0, 0]);
-        premultiply_color_image(&mut bitmap);
-        premultiply_color_image(&mut outline);
-        assert_eq!(bitmap.data, [188, 0, 0, 128, 0, 0, 0, 0]);
-        assert_eq!(bitmap.data, outline.data);
     }
 }

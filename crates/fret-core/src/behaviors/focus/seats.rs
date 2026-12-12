@@ -83,6 +83,19 @@ impl FocusSeats {
             .chain(self.additional.iter().map(|(&seat, focus)| (seat, focus)))
     }
 
+    pub fn next_focused(&self, after: Option<SeatId>) -> Option<(SeatId, NodeId)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        if after.is_none()
+            && let Some(target) = self.primary.target
+        {
+            return Some((SeatId::PRIMARY, target));
+        }
+        self.additional
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .find_map(|(&seat, focus)| Some((seat, focus.target?)))
+    }
+
     pub fn retire_occupant(&mut self, id: NodeId) {
         for focus in std::iter::once(&mut self.primary).chain(self.additional.values_mut()) {
             focus.history.retain(|old| old.node != id);
@@ -176,9 +189,7 @@ impl UiTree {
         self.focus
             .continuations
             .retain(|&(_, owner), _| owner != seat);
-        if let Some(surface) = self.focus_surface(seat) {
-            self.focus_in(surface, seat, None, FocusCause::Restored);
-        }
+        self.clear_focus_for_seat(seat);
         self.focus.restores.retain(|request| request.seat != seat);
         for cursors in self.focus.logical_cursors.values_mut() {
             cursors.seats.retain(|(owner, _)| *owner != seat);

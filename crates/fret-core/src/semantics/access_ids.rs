@@ -69,7 +69,7 @@ impl UiTree {
     /// Returns the root's new epoch when the root is live.
     pub fn retire_occupant(&mut self, root: NodeId) -> Option<OccupantEpoch> {
         self.kind(root)?;
-        self.close_layers_in(root, None);
+        self.close_layers_in(root);
         self.invalidate_command_scope(root);
         self.cancel_key_chord_in_route(root);
         self.break_click_sequence_in(root);
@@ -105,6 +105,9 @@ impl UiTree {
     }
 
     fn retire_node_occupant(&mut self, node: NodeId) -> OccupantEpoch {
+        if self.has_explicit_exit_snapshot(node) {
+            self.cancel_exit(node);
+        }
         let old_epoch = self.occupants.epoch(node);
         let old_occupant = OccupantId {
             tree: self.id(),
@@ -112,6 +115,11 @@ impl UiTree {
             epoch: old_epoch,
         };
         let new_epoch = self.occupants.advance(node);
+        self.forget_declarative_portal(node);
+        if self.parked_panels.remove(node).is_some() {
+            self.invalidate_paint_order();
+            self.mark_subtree_paint(node);
+        }
         self.observe_occupant_retired(old_occupant);
         self.wake_registry.retire_owner(node);
         self.cancel_gestures_for_occupant(old_occupant);

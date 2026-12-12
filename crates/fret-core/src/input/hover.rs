@@ -200,6 +200,7 @@ impl UiTree {
                 device, id, point, ..
             } = position;
             let key = position.key();
+            let seat = self.pointer_device_seat(device);
             let capture = self
                 .capture_for(device, id)
                 .filter(|capture| capture.surface == root);
@@ -217,11 +218,12 @@ impl UiTree {
                 let hit = position.hit.filter(|&hit| {
                     self.is_corridor_menu_anchor(key, hit)
                         || self.filtered_hit_still_visible(hit, point)
+                            && self.can_interact_for_seat(root, seat, hit, Interaction::Pointer)
                 });
                 self.hover_at_for(key, point, hit);
                 continue;
             }
-            let hit = self.layer_hit::<false>(root, point, filter).0;
+            let hit = self.layer_hit::<false>(root, seat, point, filter).0;
             if let Some(capture) = capture.map(|capture| capture.spec)
                 && self
                     .input
@@ -463,7 +465,7 @@ impl UiTree {
         &self,
         root: NodeId,
         accepts: impl Fn(NodeId) -> bool,
-    ) -> Option<(PointerId, NodeId, [f32; 2])> {
+    ) -> Option<(InputDeviceId, PointerId, NodeId, [f32; 2])> {
         self.input
             .pointer_positions
             .iter()
@@ -476,7 +478,7 @@ impl UiTree {
                     .iter()
                     .find(|(pointer, _)| *pointer == p.key())?;
                 let id = path.iter().copied().find(|&id| accepts(id))?;
-                Some((p.id, id, p.point))
+                Some((p.device, p.id, id, p.point))
             })
     }
 
@@ -504,7 +506,7 @@ impl UiTree {
             .filter(|capture| capture.spec.pointer_lock)
         {
             let target = capture.spec.target;
-            if !self.can_interact_in(capture.surface, target, Interaction::Pointer) {
+            if !self.capture_available(capture) {
                 return Grabbing;
             }
             return position
@@ -523,7 +525,12 @@ impl UiTree {
         let Some(target) = hit.filter(|&id| self.eligibility(id).is_cursor_visible()) else {
             return Default;
         };
-        if !self.can_interact_in(root, target, Interaction::Pointer) {
+        if !self.can_interact_for_seat(
+            root,
+            self.pointer_device_seat(device),
+            target,
+            Interaction::Pointer,
+        ) {
             let mut path = self.routed_ancestors(root, target);
             return if path.any(|id| self.locally_disabled(id)) {
                 self.routed_ancestors(root, target)

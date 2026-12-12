@@ -1,7 +1,7 @@
 @fret(1)
 import { AppTokens } from "../themes/light.fret"
 
-import { AppControl, Button, ButtonSkin, ButtonSizeSkin, FocusSkin } from "./button.fret"
+import { AppControl, Button, ButtonSkin, ButtonSizeSkin } from "./button.fret"
 
 import {
     OverlaySurfaceSkin,
@@ -17,6 +17,7 @@ export component ConfirmDialog(
     description: String = "",
     impact: String = "",
     trigger_label: String = "Open confirmation",
+    attached: Bool = false,
     cancel_label: String = "Cancel",
     confirm_label: String = "Confirm",
     destructive: Bool = false,
@@ -30,45 +31,65 @@ export component ConfirmDialog(
     event cancel()
     event confirm()
     event open_change()
-    col &host(
+    col(
+        key: "confirm_dialog",
         w: 100%,
         gap: $AppTokens.space.sm,
         ...root,
         open <=>? open,
+        trigger_wrapper: attached,
         delegate_open: request_open,
         delegate_close: request_cancel,
         delegate_dismiss: request_cancel,
         allow_alert_backdrop: dismiss_on_backdrop,
         scrim_color: $AppTokens.scrim.modal,
         scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
-    )
-        as export part root: Skin<Paint>
-        @portal_host(space: .local, clip: .surface, modal: .surface) {
+    ) as export part root: Skin<Paint> {
         on open_change => emit self::open_change()
-        row(skin: AppControl, w: .fit, a11y_label: trigger_label)
-            as export part trigger: Skin<Paint, Typography> {
+        row(
+            skin: AppControl,
+            w: .fit,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
             on click => {
                 if !open {
                     emit self::open()
                 }
             }
             slot trigger {
-                text(trigger_label, selectable: false)
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
             }
         }
         col(
-            w: clamp(0dp, 416dp, 100vw),
+            key: "dialog_panel",
+            w: clamp(0dp, 416dp, max(0px, 100vw - 2 * $AppTokens.space.sm)),
+            h: clamp(0dp, .fit, max(0px, 100vh - 2 * $AppTokens.space.sm)),
             skin: [OverlaySurfaceSkin, ModalMotionSkin],
             pad: $AppTokens.space.xl,
             anchor: .center,
-            a11y_label: title,
-        ) as export part content: Skin<Paint, Typography> @portal(to: &host) {
+            labelled_by: &confirm_title,
+            described_by: &confirm_description,
+        ) as export part content: Skin<Paint, Typography> {
             on dismiss => emit self::cancel()
-            text(title, skin: OverlayTitleSkin, selectable: false)
+            text &confirm_title(
+                title,
+                key: "dialog_title",
+                skin: OverlayTitleSkin,
+                selectable: false,
+            )
             scroll_view(w: 100%, h: clamp(0dp, .fit, 400dp), axis: .y, overscroll: .contain)
                 as export part body: Skin<Paint> {
+                when 100vh < 400dp + 11rem { h: clamp(0dp, .fit, max(0px, 100vh - 11rem)) }
                 if description != "" && description != title {
-                    text(description, skin: OverlayDescriptionSkin, selectable: true)
+                    text &confirm_description(
+                        description,
+                        key: "dialog_description",
+                        skin: OverlayDescriptionSkin,
+                        selectable: true,
+                    )
                 }
                 if impact != "" {
                     frame(
@@ -93,7 +114,8 @@ export component ConfirmDialog(
                 as export part footer: Skin<Paint> {
                 slot footer {
                     row(
-                        skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
+                        key: "confirm_dialog_cancel",
+                        skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin],
                         a11y_label: cancel_label,
                     ) as export part safe_action: Skin<Paint, Typography> {
                         on click => {
@@ -121,6 +143,7 @@ export component AlertDialog(
     title: String = "Confirm action",
     description: String = "",
     trigger_label: String = "Open confirmation",
+    attached: Bool = false,
     cancel_label: String = "Cancel",
     confirm_label: String = "Confirm",
     destructive: Bool = false,
@@ -133,6 +156,7 @@ export component AlertDialog(
         title: title,
         description: description,
         trigger_label: trigger_label,
+        attached: attached,
         cancel_label: cancel_label,
         confirm_label: confirm_label,
         destructive: destructive,
@@ -147,17 +171,17 @@ export component AlertDialog(
         on confirm => emit self::confirm()
         fill trigger(relay: true) {
             slot trigger {
-                text(trigger_label, selectable: false)
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
             }
         }
         fill body {
             slot body
         }
         fill footer {
-            row(
-                skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin, FocusSkin],
-                a11y_label: cancel_label,
-            ) as export part safe_action: Skin<Paint, Typography> {
+            row(skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin], a11y_label: cancel_label)
+                as export part safe_action: Skin<Paint, Typography> {
                 text(cancel_label, selectable: false)
             }
             slot actions {

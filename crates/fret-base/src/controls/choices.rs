@@ -115,6 +115,7 @@ pub(crate) const BUTTON: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(BUTTON_PARTS),
     properties: &[
         LOADING,
+        PropSpec::new("arg", PropType::Any),
         PropSpec::new("cue-asset", PropType::Asset),
         PropSpec::new("cue-haptic", PropType::Text),
     ],
@@ -137,6 +138,7 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(HOLD_PARTS),
     properties: &[
         LOADING,
+        PropSpec::new("arg", PropType::Any),
         PropSpec::new("cue-asset", PropType::Asset),
         PropSpec::new("cue-haptic", PropType::Text),
         PropSpec::new("hold-ms", PropType::Scalar),
@@ -272,11 +274,13 @@ pub(crate) const TOGGLE_GROUP: ControlSpec = ControlSpec {
     ..RADIO_GROUP
 };
 
+const TOOLBAR_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(ITEM.0, Count::ZeroOrMore)];
+
 pub(crate) const TOOLBAR: ControlSpec = ControlSpec {
     tag: "toolbar",
     kind: ControlKind::Toolbar,
-    parts: &ITEM_PARTS,
-    schema_parts: &schema_parts(ITEM_PARTS),
+    parts: &TOOLBAR_PARTS,
+    schema_parts: &schema_parts(TOOLBAR_PARTS),
     ports: &[],
     properties: &[ORIENTATION],
     projections: &[project(None, Role::Toolbar, P::empty(), GROUP_STATUS)],

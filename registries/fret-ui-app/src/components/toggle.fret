@@ -11,9 +11,20 @@ fn button_size(size: ToggleSize) -> ButtonSize {
     match size { .Xs => .Xs, .Sm => .Sm, .Md => .Md, .Lg => .Lg, .Xl => .Xl, .Icon => .Icon }
 }
 
-skin ToggleCheckedDisabledSkin {
-    when .checked && .disabled {
-        outline: { width: 2px, offset: -2px, color: $AppTokens.border.strong }
+skin ToggleSkin {
+    ...AppControl
+    when .checked {
+        box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
+        when .hover && !.disabled {
+            bg: mix_color($AppTokens.accent.selection_subtle, $AppTokens.accent.primary, 0.15)
+        }
+        when .pressed && !.disabled {
+            bg: mix_color($AppTokens.accent.selection_subtle, $AppTokens.accent.primary, 0.27)
+        }
+    }
+    when .disabled {
+        opacity: 1.0
+        color: $AppTokens.text.disabled
     }
 }
 
@@ -28,7 +39,7 @@ export component Toggle(
     event change(Bool)
     row(
         w: .fit,
-        skin: [AppControl, ButtonSizeSkin(size: button_size(size)), ToggleCheckedDisabledSkin],
+        skin: [ToggleSkin, ButtonSizeSkin(size: button_size(size))],
         ...root,
         value <=>? checked,
         disabled: disabled,
@@ -72,7 +83,7 @@ export component ToggleGroup<T>(
         on change => emit self::change(selected)
         for item in items key item.id {
             frame(
-                skin: [AppControl, ButtonSizeSkin(size: button_size(size))],
+                skin: [ToggleSkin, ButtonSizeSkin(size: button_size(size))],
                 item_key: item.id,
                 disabled: item.disabled,
                 a11y_label: item.label,

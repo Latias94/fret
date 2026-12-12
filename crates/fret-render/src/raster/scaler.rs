@@ -1,36 +1,23 @@
 use std::fmt;
 
-use skrifa::{GlyphId, MetadataProvider, color::ColorGlyphFormat};
-use swash::{
-    FontRef,
-    scale::{
-        Render, ScaleContext, Scaler, Source, StrikeWith,
-        image::{Content, Image},
-    },
-    zeno::{Angle, Cap, Fill, Join, Mask, Origin, Stroke, Style, Transform, Vector},
+use skrifa::{
+    FontRef, GlyphId, MetadataProvider,
+    instance::{LocationRef, NormalizedCoord, Size},
+    outline::DrawSettings,
 };
+use smallvec::SmallVec;
+use zeno::{Angle, Cap, Fill, Join, Scratch, Stroke, Style, Transform, Vector};
 
-use crate::{FontScope, FontSource, GlyphKey, Rect};
+use crate::{FontScope, FontSource, GlyphKey, Rect, font::EMBOLDEN_STRENGTH_EM};
 
-use super::{GlyphVariant, hinting::VerticalHinter};
-
-const COLOR_SOURCES: &[Source] = &[
-    Source::ColorOutline(0),
-    Source::ColorBitmap(StrikeWith::BestFit),
-];
-const MONOCHROME_SOURCES: &[Source] = &[Source::Outline, Source::Bitmap(StrikeWith::BestFit)];
-const ALL_SOURCES: &[Source] = &[
-    Source::ColorOutline(0),
-    Source::ColorBitmap(StrikeWith::BestFit),
-    Source::Outline,
-    Source::Bitmap(StrikeWith::BestFit),
-];
+use super::{GlyphVariant, RasterImage, bitmap, colr, hinting::VerticalHinter};
 
 /// Shared monochrome and color rasterizer for the CPU mask cache and GPU atlas.
 #[derive(Default)]
 pub struct GlyphRasterizer {
-    swash: ScaleContext,
     vertical: VerticalHinter,
+    mask: Scratch,
+    bitmap: bitmap::Decoder,
     scope: Option<FontScope>,
     epoch: u64,
 }
@@ -44,23 +31,14 @@ impl fmt::Debug for GlyphRasterizer {
 }
 
 impl GlyphRasterizer {
-    /// Whether Swash has a color outline or bitmap strike for this glyph.
+    /// Whether this glyph has a COLR paint graph or a color bitmap strike.
     pub fn has_color_source(source: FontSource<'_>, glyph: GlyphKey) -> bool {
-        if FontRef::from_index(source.data, source.index as usize).is_some_and(|face| {
-            face.color_strikes()
-                .find_by_nearest_ppem(glyph.size_px_q4 / 16, glyph.glyph_id)
-                .is_some_and(|strike| strike.ppem() != 0)
-        }) {
-            return true;
-        }
-        // Swash paints the COLR v0 layers, including those in a v1 table.
-        skrifa::FontRef::from_index(source.data, source.index)
-            .ok()
-            .and_then(|face| {
-                face.color_glyphs()
-                    .get_with_format(GlyphId::from(glyph.glyph_id), ColorGlyphFormat::ColrV0)
-            })
-            .is_some()
+        let size = Size::new(f32::from(glyph.size_px_q4) / 16.0);
+        let id = GlyphId::from(glyph.glyph_id);
+        FontRef::from_index(source.data, source.index).is_ok_and(|font| {
+            font.color_glyphs().get(id).is_some()
+                || bitmap::color_strikes(&font, size, id).next().is_some()
+        })
     }
 
     /// Starts a raster request. The font scope and local ID identify the face and its variation.
@@ -74,37 +52,39 @@ impl GlyphRasterizer {
         if variant.glyph.size_px_q4 == 0 || limit == 0 {
             return None;
         }
-        let font = FontRef::from_index(source.data, source.index as usize)?;
+        let font = FontRef::from_index(source.data, source.index).ok()?;
         if self.scope != Some(scope) {
             self.epoch = self.epoch.wrapping_add(1);
             if self.epoch == 0 {
-                *self = Self::default();
+                self.vertical = VerticalHinter::default();
             }
             self.scope = Some(scope);
         }
-        let font_id = [self.epoch, u64::from(variant.glyph.font_id)];
         let requested_size = f32::from(variant.glyph.size_px_q4) / 16.0;
         let size = requested_size.min(limit as f32);
         let restore_scale = requested_size / size;
-        let swash = self
-            .swash
-            .builder_with_id(font, font_id)
-            .size(size)
-            .normalized_coords(source.normalized_coords.iter())
-            .build();
         Some(ScaledGlyph {
             font,
-            font_id,
-            source,
-            variant,
+            font_id: [self.epoch, u64::from(variant.glyph.font_id)],
+            glyph: GlyphId::from(variant.glyph.glyph_id),
+            coords: source
+                .normalized_coords
+                .iter()
+                .copied()
+                .map(NormalizedCoord::from_bits)
+                .collect(),
+            hint_mode: variant.hint_mode,
             size,
             restore_scale,
-            swash,
-            vertical: &mut self.vertical,
-            skew: source
-                .skew_degrees
-                .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO)),
-            bold: if source.embolden { size / 32.0 } else { 0.0 },
+            rasterizer: self,
+            skew: source.skew_degrees.map_or(Transform::IDENTITY, |skew| {
+                Transform::skew(Angle::from_degrees(skew), Angle::ZERO)
+            }),
+            bold: if source.embolden {
+                size * EMBOLDEN_STRENGTH_EM
+            } else {
+                0.0
+            },
             stroke: f32::from(variant.stroke_q4) / (16.0 * restore_scale),
             offset: Vector::new(f32::from(variant.subpixel_x) * 0.25 / restore_scale, 0.0),
         })
@@ -118,19 +98,21 @@ pub struct GlyphBitmap {
     pub bounds: Rect,
     /// Whether this raster is reusable across outline hint modes.
     pub hint_independent: bool,
+    /// Whether the image is outline coverage suitable for a distance field.
+    pub outline: bool,
 }
 
 /// A font instance configured for one glyph mask request.
 pub struct ScaledGlyph<'a> {
     font: FontRef<'a>,
     font_id: [u64; 2],
-    source: FontSource<'a>,
-    variant: GlyphVariant,
+    glyph: GlyphId,
+    coords: SmallVec<[NormalizedCoord; 4]>,
+    hint_mode: bool,
     size: f32,
     restore_scale: f32,
-    swash: Scaler<'a>,
-    vertical: &'a mut VerticalHinter,
-    skew: Option<Transform>,
+    rasterizer: &'a mut GlyphRasterizer,
+    skew: Transform,
     bold: f32,
     stroke: f32,
     offset: Vector,
@@ -140,7 +122,7 @@ impl fmt::Debug for ScaledGlyph<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ScaledGlyph")
-            .field("variant", &self.variant)
+            .field("glyph", &self.glyph)
             .finish_non_exhaustive()
     }
 }
@@ -151,74 +133,131 @@ impl ScaledGlyph<'_> {
         if self.restore_scale != 1.0 {
             return true;
         }
-        let glyph = self.variant.glyph.glyph_id;
+        let size = Size::new(self.size);
         if self.stroke == 0.0
-            && [self.font.color_strikes(), self.font.alpha_strikes()]
-                .into_iter()
-                .any(|strikes| {
-                    strikes
-                        .find_by_nearest_ppem(self.size as u16, glyph)
-                        .is_some()
-                })
+            && (self.font.color_glyphs().get(self.glyph).is_some()
+                || bitmap::color_strikes(&self.font, size, self.glyph)
+                    .next()
+                    .is_some()
+                || bitmap::alpha_strikes(&self.font, size, self.glyph)
+                    .next()
+                    .is_some())
         {
             return true;
         }
-        [
-            self.swash.scale_outline(glyph),
-            (self.stroke == 0.0)
-                .then(|| self.swash.scale_color_outline(glyph))
-                .flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|outline| !outline.points().is_empty())
-        .any(|mut outline| {
-            if !outline.is_color() {
-                // TrueType instructions can move ink beyond the unhinted outline.
-                if self.variant.hint_mode {
-                    return true;
-                }
-                if self.bold != 0.0 {
-                    outline.embolden(self.bold, self.bold);
-                }
-            }
-            if let Some(skew) = self.skew {
-                outline.transform(&skew);
-            }
-            let bounds = outline.bounds();
+        let path = &mut self.rasterizer.vertical.path;
+        let outlines = self.font.outline_glyphs();
+        let Some(glyph) = outlines.get(self.glyph) else {
+            return false;
+        };
+        let coords = LocationRef::new(&self.coords);
+        if !path.draw(&glyph, DrawSettings::unhinted(size, coords)) {
+            return self.hint_mode;
+        }
+        if self.bold > 0.0 {
+            path.embolden(self.bold);
+        }
+        path.bounds(self.skew).is_some_and(|bounds| {
+            // TrueType instructions can move ink beyond the unhinted outline.
             let outset = 2.0 + self.stroke * 0.5;
-            visible(Rect::new(
-                bounds.min.x - outset,
-                -bounds.max.y - outset,
-                bounds.width() + 2.0 * outset,
-                bounds.height() + 2.0 * outset,
-            ))
+            self.hint_mode
+                || visible(Rect::new(
+                    bounds.min.x - outset,
+                    -bounds.max.y - outset,
+                    bounds.width() + 2.0 * outset,
+                    bounds.height() + 2.0 * outset,
+                ))
         })
     }
 
-    /// Writes alpha-only outline coverage or an unmodified Swash color glyph.
-    pub fn render_into(&mut self, image: &mut Image) -> Option<GlyphBitmap> {
-        let glyph = self.variant.glyph.glyph_id;
-        let style = stroke_style(self.stroke);
+    /// Writes outline coverage, bitmap coverage, or a color image to reusable storage.
+    pub fn render_into(&mut self, image: &mut RasterImage) -> Option<GlyphBitmap> {
         image.clear();
-        let mut hinted = false;
-        let rendered = if self.variant.hint_mode {
-            let color = self.stroke == 0.0 && self.render_swash(COLOR_SOURCES, style, image);
-            if !color {
-                hinted = self
-                    .vertical
-                    .draw(self.source, self.font_id, self.size, glyph)
-                    && self.render_hinted(style, image);
+        let size = Size::new(self.size);
+        let coords = LocationRef::new(&self.coords);
+        if self.stroke == 0.0 {
+            let color_transform = self.skew.then_translate(self.offset.x, self.offset.y);
+            if colr::render(
+                &self.font,
+                self.glyph,
+                self.size,
+                coords,
+                color_transform,
+                image,
+            )
+            .is_some()
+            {
+                return self.result(image, false, true, false);
             }
-            color || hinted || self.render_swash(MONOCHROME_SOURCES, style, image)
+            for strike in bitmap::color_strikes(&self.font, size, self.glyph) {
+                if self
+                    .rasterizer
+                    .bitmap
+                    .render(&self.font, &strike, self.size, image)
+                    .is_some()
+                {
+                    return self.result(image, false, true, true);
+                }
+            }
+        }
+        let outlines = self.font.outline_glyphs();
+        let vertical = &mut self.rasterizer.vertical;
+        let style = if self.stroke > 0.0 {
+            let mut stroke = Stroke::new(self.stroke);
+            stroke.join(Join::Round).cap(Cap::Round);
+            Style::Stroke(stroke)
         } else {
-            self.render_swash(ALL_SOURCES, style, image)
+            Style::Fill(Fill::NonZero)
         };
+        let render_outline = |path: &mut super::outline::OutlinePath,
+                              mask: &mut Scratch,
+                              image: &mut RasterImage| {
+            if self.bold > 0.0 {
+                path.embolden(self.bold);
+            }
+            path.mask(mask, style, self.skew, self.offset, image)
+        };
+        let mask = &mut self.rasterizer.mask;
+        if self.hint_mode
+            && vertical.draw(&outlines, coords, self.font_id, self.size, self.glyph)
+            && render_outline(&mut vertical.path, mask, image)
+        {
+            return self.result(image, true, false, false);
+        }
+        if let Some(glyph) = outlines.get(self.glyph)
+            && vertical
+                .path
+                .draw(&glyph, DrawSettings::unhinted(size, coords))
+            && render_outline(&mut vertical.path, mask, image)
+        {
+            return self.result(image, true, self.hint_mode, false);
+        }
+        if self.stroke == 0.0 {
+            for strike in bitmap::alpha_strikes(&self.font, size, self.glyph) {
+                if self
+                    .rasterizer
+                    .bitmap
+                    .render(&self.font, &strike, self.size, image)
+                    .is_some()
+                {
+                    return self.result(image, false, true, true);
+                }
+            }
+        }
+        None
+    }
+
+    fn result(
+        &self,
+        image: &RasterImage,
+        outline: bool,
+        hint_independent: bool,
+        bitmap: bool,
+    ) -> Option<GlyphBitmap> {
         let placement = image.placement;
-        if !rendered || placement.width == 0 || placement.height == 0 {
+        if placement.width == 0 || placement.height == 0 {
             return None;
         }
-        let bitmap = matches!(image.source, Source::Bitmap(_) | Source::ColorBitmap(_));
         let left = placement.left as f32 + if bitmap { self.offset.x } else { 0.0 };
         Some(GlyphBitmap {
             bounds: Rect::new(
@@ -227,71 +266,8 @@ impl ScaledGlyph<'_> {
                 placement.width as f32 * self.restore_scale,
                 placement.height as f32 * self.restore_scale,
             ),
-            hint_independent: !matches!(image.source, Source::Outline)
-                || (self.variant.hint_mode && !hinted),
+            hint_independent,
+            outline,
         })
-    }
-
-    fn render_swash(
-        &mut self,
-        sources: &'static [Source],
-        style: Style<'_>,
-        image: &mut Image,
-    ) -> bool {
-        let sources = if self.stroke > 0.0 {
-            &[Source::Outline][..]
-        } else {
-            sources
-        };
-        image.clear();
-        Render::new(sources)
-            .style(style)
-            .transform(self.skew)
-            .offset(self.offset)
-            .embolden(self.bold)
-            .render_into(&mut self.swash, self.variant.glyph.glyph_id, image)
-    }
-
-    fn render_hinted(&mut self, style: Style<'_>, image: &mut Image) -> bool {
-        let path = &self.vertical.path;
-        let outline;
-        let data = if self.bold != 0.0 {
-            let Some(mut bold) = self.swash.scale_outline(self.variant.glyph.glyph_id) else {
-                return false;
-            };
-            if bold.verbs() != path.verbs || bold.points().len() != path.points.len() {
-                return false;
-            }
-            bold.points_mut().copy_from_slice(&path.points);
-            bold.embolden(self.bold, self.bold);
-            outline = bold;
-            (outline.points(), outline.verbs())
-        } else {
-            (path.points.as_slice(), path.verbs.as_slice())
-        };
-        image.clear();
-        image.placement = Mask::with_scratch(data, &mut self.vertical.mask)
-            .style(style)
-            .origin(Origin::BottomLeft)
-            .transform(self.skew)
-            .offset(self.offset)
-            .render_offset(self.offset)
-            .inspect(|format, width, height| {
-                image.data.resize(format.buffer_size(width, height), 0)
-            })
-            .render_into(&mut image.data, None);
-        image.content = Content::Mask;
-        image.source = Source::Outline;
-        true
-    }
-}
-
-fn stroke_style(stroke_width: f32) -> Style<'static> {
-    if stroke_width > 0.0 {
-        let mut stroke = Stroke::new(stroke_width);
-        stroke.join(Join::Round).cap(Cap::Round);
-        Style::Stroke(stroke)
-    } else {
-        Style::Fill(Fill::NonZero)
     }
 }

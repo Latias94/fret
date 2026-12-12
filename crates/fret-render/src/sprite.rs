@@ -2,7 +2,10 @@
 
 use std::f32::consts::TAU;
 
-use crate::{GpuBgImagePayload, Rect, TextureFit, TexturePaint, UvRect, clamp_nine_slice_insets};
+use crate::{
+    GpuBgImagePayload, Rect, TextureFit, TexturePaint, TextureSampling, UvRect,
+    clamp_nine_slice_insets,
+};
 
 const SLICE_EPSILON: f32 = 0.00001;
 const FIT_EDGE_EPSILON: f32 = 0.000001;
@@ -124,10 +127,11 @@ pub fn map_sprite_local_to_uv(
     if fit != TextureFit::Fill && image_size.into_iter().all(|value| value > 0.0) {
         let ratio_x = size[0] / image_size[0];
         let ratio_y = size[1] / image_size[1];
-        let scale = if fit == TextureFit::Contain {
-            ratio_x.min(ratio_y)
-        } else {
-            ratio_x.max(ratio_y)
+        let scale = match fit {
+            TextureFit::Contain => ratio_x.min(ratio_y),
+            TextureFit::Cover => ratio_x.max(ratio_y),
+            TextureFit::ScaleDown => ratio_x.min(ratio_y).min(1.0),
+            TextureFit::Fill => unreachable!("stretching uses the destination size"),
         };
         let fitted = image_size.map(|extent| extent * scale);
         if fitted
@@ -137,7 +141,8 @@ pub fn map_sprite_local_to_uv(
             return None;
         }
         unit = std::array::from_fn(|axis| 0.5 + (unit[axis] - 0.5) * size[axis] / fitted[axis]);
-        if fit == TextureFit::Contain && unit.into_iter().any(|value| !(0.0..1.0).contains(&value))
+        if matches!(fit, TextureFit::Contain | TextureFit::ScaleDown)
+            && unit.into_iter().any(|value| !(0.0..1.0).contains(&value))
         {
             return None;
         }
@@ -181,7 +186,12 @@ pub fn map_sprite_local_to_uv(
     let sample = std::array::from_fn(|axis| {
         let (start, end, unit) = (start[axis], end[axis], unit[axis]);
         let coord = start * (1.0 - unit) + end * unit;
-        atlas_coord(coord, start.min(end), start.max(end), atlas_size[axis])
+        match paint.sampling {
+            TextureSampling::Linear => {
+                atlas_coord(coord, start.min(end), start.max(end), atlas_size[axis])
+            }
+            TextureSampling::Nearest => coord,
+        }
     });
     sample.into_iter().all(f32::is_finite).then_some(sample)
 }
@@ -482,6 +492,43 @@ mod tests {
             ),
             [0.25 + (2.0 + 10.0 / 28.0 * 4.0) / 16.0, 0.375],
         );
+    }
+
+    #[test]
+    fn scale_down_keeps_small_regions_at_natural_size_and_contains_large_ones() {
+        let bounds = Rect::new(10.0, 20.0, 8.0, 8.0);
+        let uv = UvRect {
+            u0: 0.25,
+            v0: 0.25,
+            u1: 0.75,
+            v1: 0.75,
+        };
+        let fit = TextureFit::ScaleDown;
+        for (atlas, expected) in [
+            ([8.0, 4.0], Rect::new(12.0, 23.0, 4.0, 2.0)),
+            ([32.0, 16.0], Rect::new(10.0, 22.0, 8.0, 4.0)),
+        ] {
+            assert_eq!(
+                fit.fit_rect(bounds, atlas.map(|extent| extent / 2.0)),
+                expected
+            );
+            let map = |point| {
+                map_sprite_local_to_uv(
+                    point,
+                    bounds,
+                    uv,
+                    fit,
+                    atlas,
+                    TexturePaint::default(),
+                    false,
+                )
+            };
+            assert_eq!(map([14.0, expected.y - 0.25]), None);
+            assert_eq!(map([14.0, expected.y + expected.height]), None);
+            assert_eq!(map([expected.x + expected.width, 24.0]), None);
+            assert_uv(map([14.0, expected.y]), [0.5, 0.25 + 0.5 / atlas[1]]);
+            assert_uv(map([14.0, 24.0]), [0.5, 0.5]);
+        }
     }
 
     #[test]
