@@ -366,6 +366,7 @@ export component WorkbenchInspector(
         scroll_view(w: 1fr, h: clamp(64dp, 1fr, .unbounded), axis: .y) {
             col(
                 w: 1fr,
+                h: .fit,
                 gap: $StudioTokens.space.sm,
                 pad_x: $StudioTokens.space.sm,
                 split_scope: {

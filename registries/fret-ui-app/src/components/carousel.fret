@@ -29,6 +29,7 @@ export component Carousel(
     col &carousel(
         w: 100%,
         gap: $AppTokens.space.sm,
+        text_style: $AppTokens.font.body,
         ...root,
         page <=> page,
         orientation: vertical ? "vertical" : "horizontal",
@@ -39,7 +40,7 @@ export component Carousel(
         disabled: disabled,
     ) as export part root: Skin<Paint, Typography> {
         if autoplay > 0.0 || show_autoplay_toggle {
-            row(
+            row &autoplay_btn(
                 skin: AppControl,
                 w: .fit,
                 hit: .opaque,
@@ -47,7 +48,21 @@ export component Carousel(
             ) as export part autoplay_toggle: Skin<Paint> {
                 when autoplay > 0.0 && .checked { a11y_label: "Start slide rotation" }
                 icon($Icons.pause, size: 14px, a11y: .decorative)
+                    @visual_from(&autoplay_btn, .checked) {
+                    when autoplay > 0.0 && .checked { display: .none }
+                }
+                icon($Icons.play, size: 14px, display: .none, a11y: .decorative)
+                    @visual_from(&autoplay_btn, .checked) {
+                    when autoplay > 0.0 && .checked { display: .auto }
+                }
                 text(autoplay > 0.0 ? "Pause slide rotation" : "Rotation off", selectable: false)
+                    @visual_from(&autoplay_btn, .checked) {
+                    when autoplay > 0.0 && .checked { display: .none }
+                }
+                text("Start slide rotation", display: .none, selectable: false)
+                    @visual_from(&autoplay_btn, .checked) {
+                    when autoplay > 0.0 && .checked { display: .auto }
+                }
             }
         }
         flow(dir: vertical ? .col : .row, gap: $AppTokens.space.sm, w: 100%, overflow: .clip) {

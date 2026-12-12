@@ -1,7 +1,9 @@
 @fret(1)
 import "./core.fret"
 
-import { AppControl } from "./components/button.fret"
+import { AppControl, ButtonSizeSkin, ButtonSkin } from "./components/button.fret"
+
+import { ChoiceControlSkin } from "./components/checkbox.fret"
 
 import { DataTable, DataTableColumn, DataTableRow } from "./components/data_table.fret"
 
@@ -163,8 +165,12 @@ component RenderQuality(inout selected: String? = "Balanced") wraps headless::Ra
     ) {
         text("Render quality", font_weight: 500, selectable: false)
         for quality in ["Draft", "Balanced", "High"] key quality {
-            row &option(skin: AppControl, align_y: .center, item_key: quality, a11y_label: quality)
-                as part item {
+            row &option(
+                skin: ChoiceControlSkin,
+                align_y: .center,
+                item_key: quality,
+                a11y_label: quality,
+            ) as part item {
                 frame(
                     size: 16px,
                     radius: $AppTokens.radius.pill,
@@ -217,7 +223,7 @@ component RecentExport(name: String, detail: String, label: String, tone: Status
     }
 }
 
-component GalleryWorkspace(inout selected_render_quality: String? = null) {
+component GalleryWorkspace(inout selected_render_quality: String? = "Balanced") {
     state project_name: String = "Atlas"
     state samples: Number? = 8.0
     state show_grid: Bool? = false
@@ -225,7 +231,6 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
     state preview_scale: Number = 50.0
     state quality: RowKey? = 2
     state preview_mode: RowKey? = 1
-    state render_quality: String? = "Balanced"
     state asset_choice: RowKey? = 1
     state file_search: String = ""
     col(key: "workspace_page", w: 100%, pad: $AppTokens.space.xl, gap: $AppTokens.space.lg) {
@@ -255,39 +260,51 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
                             submit_label: "Apply settings",
                         ) {
                             on submit => emit gallery_apply()
-                            Input(
-                                label: "Project name",
-                                description: "Shown on exported previews.",
-                                required: true,
-                                required_message: "Enter a project name.",
-                                value <=> project_name,
-                            )
-                            row(w: 100%, gap: $AppTokens.space.sm) {
-                                NumberField(
-                                    label: "Samples",
-                                    value <=> samples,
-                                    min: 1,
-                                    max: 64,
-                                    w: 1fr,
-                                )
-                                Select(
-                                    label: "Quality",
-                                    value <=> quality,
-                                    options: quality_options ?? default_quality,
-                                    w: 1fr,
-                                )
+                            fill submit {
+                                row(
+                                    w: 100%,
+                                    skin: [ButtonSkin, ButtonSizeSkin],
+                                    align_x: .center,
+                                    a11y_label: "Apply settings",
+                                ) as part trigger {
+                                    text("Apply settings", selectable: false)
+                                }
                             }
-                            Slider::<Number>(
-                                label: "Preview scale",
-                                value <=> preview_scale,
-                                min: 25.0,
-                                max: 100.0,
-                            )
-                            Fieldset() {
-                                Checkbox(label: "Show grid", checked <=> show_grid)
-                                Switch(label: "Auto-save", checked <=> autosave)
+                            fill {
+                                Input(
+                                    label: "Project name",
+                                    description: "Shown on exported previews.",
+                                    required: true,
+                                    required_message: "Enter a project name.",
+                                    value <=> project_name,
+                                )
+                                row(w: 100%, gap: $AppTokens.space.sm) {
+                                    NumberField(
+                                        label: "Samples",
+                                        value <=> samples,
+                                        min: 1,
+                                        max: 64,
+                                        w: 1fr,
+                                    )
+                                    Select(
+                                        label: "Quality",
+                                        value <=> quality,
+                                        options: quality_options ?? default_quality,
+                                        w: 1fr,
+                                    )
+                                }
+                                Slider::<Number>(
+                                    label: "Preview scale",
+                                    value <=> preview_scale,
+                                    min: 25.0,
+                                    max: 100.0,
+                                )
+                                Fieldset() {
+                                    Checkbox(label: "Show grid", checked <=> show_grid)
+                                    Switch(label: "Auto-save", checked <=> autosave)
+                                }
+                                Button(label: "Publish preview", variant: .Outline, disabled: true)
                             }
-                            Button(label: "Publish preview", variant: .Outline, disabled: true)
                         }
                     }
                 }
@@ -366,7 +383,7 @@ component GalleryWorkspace(inout selected_render_quality: String? = null) {
                         selected <=> preview_mode,
                         label: "Preview view",
                     )
-                    RenderQuality(selected <=>? selected_render_quality ?? render_quality)
+                    RenderQuality(selected <=>? selected_render_quality)
                     Combobox(
                         items: quality_options ?? default_quality,
                         value <=> asset_choice,
@@ -660,7 +677,7 @@ component GalleryCommandPalette() {
 
 export component Gallery(
     hosted_collections: Bool = false,
-    inout selected_render_quality: String? = null,
+    inout selected_render_quality: String? = "Balanced",
     show_palette: Bool = true,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {

@@ -7,7 +7,7 @@ import { ChoiceItem } from "./select.fret"
 
 import { FocusSkin } from "./button.fret"
 
-skin SegmentSkin {
+skin SegmentSkin(invalid: Bool = false) {
     h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
     pad_x: $AppTokens.space.sm
     pad_y: $AppTokens.space.xs
@@ -36,7 +36,8 @@ skin SegmentSkin {
         bg: $AppTokens.surface.elevated
         color: $AppTokens.text.secondary
     }
-    ...FocusSkin
+    when invalid || .invalid { border_color: $AppTokens.status.danger }
+    ...FocusSkin(invalid: invalid)
 }
 
 export component SegmentedControl(
@@ -70,7 +71,7 @@ export component SegmentedControl(
         }
         for item in items key item.id {
             frame(
-                skin: SegmentSkin,
+                skin: SegmentSkin(invalid: aria_invalid),
                 item_key: item.id,
                 a11y_label: item.label,
                 disabled: item.disabled,

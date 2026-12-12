@@ -80,7 +80,7 @@ component ScoreboardCells(
         HudLabel(
             label: kda,
             w: clamp(
-                4.5rem * $GameViewportTokens.scale,
+                $GameTokens.label_size * 4.5 * $GameViewportTokens.scale,
                 $GameTokens.kda_width * $GameViewportTokens.scale,
                 35%,
             ),

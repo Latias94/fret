@@ -188,7 +188,7 @@ export component CalendarBody(
             }
         }
         scroll_view(w: 100%, h: clamp(0dp, .fit, 288dp), axis: .y, focusable: false) {
-            col(w: 100%, gap: 2px, skin: FocusSkin, a11y_label: view.month)
+            col(w: 100%, h: .fit, gap: 2px, skin: FocusSkin, a11y_label: view.month)
                 as export part grid: Skin<Paint> {
                 for week in view.rows key week.key {
                     grid(

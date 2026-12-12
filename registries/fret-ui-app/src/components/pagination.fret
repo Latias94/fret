@@ -34,6 +34,7 @@ export component Pagination(
         dir: .row,
         wrap: true,
         gap: $AppTokens.space.sm,
+        text_style: $AppTokens.font.body,
         ...root,
         role: .navigation,
         a11y_label: label,

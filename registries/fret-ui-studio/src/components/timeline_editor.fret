@@ -55,6 +55,7 @@ skin TimelineReadoutSkin(primary: Bool = false) {
     h: clamp($StudioDensityTokens.density.input, .fit, 56dp)
     pad_x: $StudioTokens.space.sm
     font_family: $StudioTokens.font.mono
+    font_size: $StudioTokens.font.size_sm
     font_numeric: .tabular
     color: $StudioTokens.text.secondary
     when primary {
@@ -96,10 +97,14 @@ component TimelineRuler(label: String, track_width: Length, ticks: List<Timeline
                 if tick.major && tick.label != "" {
                     text(
                         tick.label,
-                        w: clamp(76dp, 4.75rem, 152dp),
+                        w: .fit,
                         anchor: .top_start,
                         offset_x: tick.x + 4dp,
-                        skin: TimelineReadoutSkin,
+                        font_family: $StudioTokens.font.mono,
+                        font_size: $StudioTokens.font.size_sm,
+                        font_numeric: .tabular,
+                        direction: .ltr,
+                        color: $StudioTokens.text.muted,
                         truncate: true,
                         selectable: false,
                     )

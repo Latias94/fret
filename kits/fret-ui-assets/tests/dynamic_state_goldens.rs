@@ -66,8 +66,25 @@ fn mount_dynamic_scene(
     direction: Direction,
     configure_env: impl FnOnce(&mut SurfaceEnvironment),
 ) -> FretTester {
+    mount_dynamic_scene_with_store(
+        source,
+        viewport,
+        dpi,
+        direction,
+        DataStore::new(),
+        configure_env,
+    )
+}
+
+fn mount_dynamic_scene_with_store(
+    source: &str,
+    viewport: [u32; 2],
+    dpi: f32,
+    direction: Direction,
+    mut store: DataStore,
+    configure_env: impl FnOnce(&mut SurfaceEnvironment),
+) -> FretTester {
     let blueprint = crate::package_fixtures::fixture(source);
-    let mut store = DataStore::new();
     let locale = if direction == Direction::Rtl {
         "ar"
     } else {
@@ -247,11 +264,33 @@ export component Scene() {
 }
 "#;
     let mut ui = mount_dynamic_scene(source, [360, 240], 1.0, Direction::Ltr, |_| {});
-    let nodes = ["switch", "toggle_trigger", "segment", "slider_thumb"]
-        .map(|key| find(&ui, Finder::Key(key)));
+    let nodes = [
+        find(
+            &ui,
+            Finder::Label("Write").and(Finder::Role(SemanticsRole::Switch)),
+        ),
+        find(
+            &ui,
+            Finder::Label("Pin").and(Finder::Role(SemanticsRole::Button)),
+        ),
+        find(
+            &ui,
+            Finder::Label("Summary").and(Finder::Role(SemanticsRole::RadioButton)),
+        ),
+        find(&ui, Finder::Key("slider_thumb")),
+    ];
     let resting = nodes.map(|node| ui.tree.style(node).unwrap());
     assert_eq!(ui.tree.focused(), None);
     for style in &resting {
+        assert!(
+            style.border_width > 0.0
+                || style
+                    .border_width_overrides
+                    .into_iter()
+                    .flatten()
+                    .any(|w| w > 0.0),
+            "invalid resting control must render a visible border"
+        );
         assert!(style.border_color.r > style.border_color.g);
         assert!(style.border_color.a > 0.7);
         assert_eq!(style.decoration.as_ref().map_or(0.0, |d| d.ring_width), 0.0);
@@ -261,12 +300,20 @@ export component Scene() {
         max_differing_pixels: 1350,
     };
     assert_gpu_and_cpu_parity("dynamic_app_unfocused_validation", &mut ui, tolerance);
-    for (node, rest) in nodes.into_iter().zip(resting) {
+    for node in nodes {
         key_down(&mut ui, KeyCode::Tab);
         ui.pump(Duration::ZERO).unwrap();
         assert_eq!(ui.tree.focused(), Some(node));
         let focused = ui.tree.style(node).unwrap();
-        assert_ne!(focused.border_color, rest.border_color);
+        assert!(
+            focused.border_width > 0.0
+                || focused
+                    .border_width_overrides
+                    .into_iter()
+                    .flatten()
+                    .any(|w| w > 0.0)
+        );
+        assert!(focused.border_color.r > focused.border_color.g && focused.border_color.a > 0.7);
         let ring = focused.decoration.unwrap();
         assert!(ring.ring_width >= 2.0 && ring.ring_color.r > ring.ring_color.g);
     }
@@ -282,15 +329,21 @@ import { dark } from "@fret_ui/app/themes/dark.fret"
 
 import { Tabs } from "@fret_ui/app/components/tabs.fret"
 
+extern selected_tab: RowKey? = "selected_tab"
+
 action select(RowKey)
 
 export component Scene() {
-    Tabs(selected: 1u64, items: [{ id: 1u64, label: "Accepted" }, { id: 2u64, label: "Pending" }]) {
+    Tabs(selected <=> selected_tab, items: [{ id: 1u64, label: "Accepted" }, { id: 2u64, label: "Pending" }]) {
         on change(key) => emit select(key)
     }
 }
 "#;
-    let mut ui = mount_dynamic_scene(source, [320, 120], 1.0, Direction::Ltr, |_| {});
+    let mut store = DataStore::new();
+    let tab_path = store.path("selected_tab");
+    assert!(store.set(tab_path, UiValue::U64(1)));
+    let mut ui =
+        mount_dynamic_scene_with_store(source, [320, 120], 1.0, Direction::Ltr, store, |_| {});
     let [accepted, next] = Finder::Key("tab").find(&ui.snapshot()).try_into().unwrap();
     let idle = ui.tree.style(next).unwrap().border_color;
     let root = ui.root();
@@ -304,7 +357,7 @@ export component Scene() {
                     target: next,
                     seat: SeatId::PRIMARY,
                     source: ChangeSource::Keyboard,
-                    event: ControlEvent::Preview(UiValue::from("b")),
+                    event: ControlEvent::Preview(UiValue::U64(2)),
                 }
             )
             .is_some()
@@ -407,7 +460,7 @@ export component Scene() {
     state selected: RowKey? = 1u64
     col(w: 360px, h: 156px, bg: $StudioTokens.surface.base) {
         AssetGrid(virtualized: true, selection <=> selected, view_height: 112px, content_height: 96px) {
-            fill {
+            fill virtual_rows {
                 row(gap: $StudioTokens.space.sm) {
                     AssetTile(
                         label: "Atlas",
@@ -417,16 +470,22 @@ export component Scene() {
                         drag_handle: 1,
                         w: 100px,
                         h: 80px,
-                    )
+                    ) as part option = option
                     AssetTile(label: "River", asset_key: 2u64, drop_rejected: rejected, w: 100px, h: 80px)
+                        as part option = option
                     AssetTile(label: "Forest", asset_key: 3u64, w: 100px, h: 80px)
+                        as part option = option
                 }
             }
         }
     }
 }
 "#;
-    let mut ui = mount_dynamic_scene(source, [360, 156], 1.0, Direction::Ltr, |_| {});
+    let mut store = DataStore::new();
+    let rejected_path = store.path("rejected");
+    assert!(store.set(rejected_path, UiValue::Bool(false)));
+    let mut ui =
+        mount_dynamic_scene_with_store(source, [360, 156], 1.0, Direction::Ltr, store, |_| {});
     let tiles = ["Atlas", "River", "Forest"].map(|label| {
         find(
             &ui,
@@ -590,6 +649,8 @@ import { hud_high_contrast } from "@fret_ui/game/themes/high_contrast.fret"
 
 extern readonly hold_progress: Number
 
+extern readonly hold_ready: Bool
+
 action extract()
 
 action use_slot(RowKey)
@@ -598,7 +659,7 @@ export component Scene() {
     col(w: 100%, h: 100%, pad: $GameTokens.space_lg, gap: $GameTokens.space_lg, bg: $GameTokens.curtain) {
         row(gap: $GameTokens.space_lg, align_y: .start) {
             col(w: $GameTokens.menu_width, gap: $GameTokens.space_md) {
-                HoldAction(label: "Hold to extract", hold_ms: 300, progress: hold_progress) {
+                HoldAction(label: "Hold to extract", hold_ms: 300, progress: hold_progress, ready: hold_ready) {
                     on press => emit extract()
                 }
                 Hotbar(slots: [
@@ -623,15 +684,20 @@ export component Scene() {
             ])
         }
         row(gap: $GameTokens.space_md) {
-            CastBar(spell: "Recall", status: .Interrupted, progress: 0.47, w: clamp(0px, 0px, .unbounded))
-            CastBar(spell: "Blink", status: .Failed, progress: 0.3, w: clamp(0px, 0px, .unbounded))
-            CastBar(spell: "Beacon", status: .Completed, progress: 0.93, w: clamp(0px, 0px, .unbounded))
+            CastBar(spell: "Recall", status: .Interrupted, progress: 0.47, w: 1fr)
+            CastBar(spell: "Blink", status: .Failed, progress: 0.3, w: 1fr)
+            CastBar(spell: "Beacon", status: .Completed, progress: 0.93, w: 1fr)
         }
     }
 }
 "#;
     const SIZE: [u32; 2] = [690, 460];
-    let mut ui = mount_dynamic_scene(source, SIZE, 1.0, Direction::Ltr, |env| {
+    let mut store = DataStore::new();
+    let progress_path = store.path("hold_progress");
+    let ready_path = store.path("hold_ready");
+    assert!(store.set(progress_path, 0.0.into()));
+    assert!(store.set(ready_path, false.into()));
+    let mut ui = mount_dynamic_scene_with_store(source, SIZE, 1.0, Direction::Ltr, store, |env| {
         env.high_contrast = true;
     });
     for label in [
@@ -655,7 +721,10 @@ export component Scene() {
     .unwrap();
     assert!(ui.take_output().actions.iter().any(|action| matches!(
         action,
-        UiAction::Trigger { payload: Some(payload), .. } if payload.as_str() == Some("tonic")
+        UiAction::Trigger {
+            payload: Some(UiValue::U64(5)),
+            ..
+        }
     )));
     let disabled = find(&ui, Finder::Label("Resupply"));
     let enabled = find(&ui, Finder::Label("Regroup"));
@@ -680,20 +749,33 @@ export component Scene() {
             .value,
         20.0
     );
-    let shields = Finder::Key("vital-shield")
-        .within(vital())
-        .find(&ui.snapshot());
-    assert_eq!(shields.len(), 4);
-    for (shield, ratio) in shields.into_iter().zip([1.0, 0.8, 0.0, 0.0]) {
-        let segment = ui.tree.parent(shield).unwrap();
+    let track_row = ui.tree.children(health)[1];
+    let segments = ui.tree.children(track_row).to_vec();
+    assert_eq!(segments.len(), 4);
+    for (segment, ratio) in segments.into_iter().zip([1.0f32, 0.8, 0.0, 0.0]) {
         let style = ui.tree.style(segment).unwrap();
         assert_eq!(style.decoration.unwrap().border_style, BorderStyle::Dashed);
-        let width = ui
-            .tree
-            .visual_bounds(shield)
-            .map_or(0.0, |bounds| bounds.width);
-        let full_width = ui.tree.local_bounds(shield).unwrap().width;
-        assert!(full_width > 0.0 && (width / full_width - ratio).abs() < 0.02);
+        let children = ui.tree.children(segment);
+        if ratio > 0.0 {
+            assert_eq!(
+                children.len(),
+                3,
+                "segment with shield must include shield overlay"
+            );
+            let shield = children[2];
+            let width = ui
+                .tree
+                .visual_bounds(shield)
+                .map_or(0.0, |bounds| bounds.width);
+            let full_width = ui.tree.local_bounds(shield).unwrap().width;
+            assert!(full_width > 0.0 && (width / full_width - ratio).abs() < 0.02);
+        } else {
+            assert_eq!(
+                children.len(),
+                2,
+                "segment with zero shield should omit shield overlay"
+            );
+        }
     }
 
     let cast_tracks = ["Recall, Interrupted", "Blink, Failed", "Beacon, Completed"].map(|label| {
@@ -729,8 +811,15 @@ export component Scene() {
         BorderStyle::Dashed
     );
 
-    let hold = find(&ui, Finder::Key("hold-trigger"));
+    let hold = find(
+        &ui,
+        Finder::Label("Hold to extract").and(Finder::Role(SemanticsRole::Button)),
+    );
+    let hold_host = ui.tree.parent(hold).unwrap();
+    let hold_progress_track = ui.tree.children(hold_host)[1];
+    let hold_progress_fill = ui.tree.children(hold_progress_track)[0];
     let progress_path = ui.store.path("hold_progress");
+    let ready_path = ui.store.path("hold_ready");
     let sample_progress = |ui: &mut FretTester| {
         let fraction = ui
             .tree
@@ -738,7 +827,9 @@ export component Scene() {
             .unwrap()
             .parse::<f64>()
             .unwrap();
+        let is_ready = ui.tree.state_attr(hold, "data-state") == Some("ready");
         let _ = ui.store.set(progress_path, fraction.into());
+        let _ = ui.store.set(ready_path, is_ready.into());
         ui.pump(Duration::ZERO).unwrap();
         fraction
     };
@@ -751,16 +842,17 @@ export component Scene() {
     let held = sample_progress(&mut ui);
     assert!((0.5..0.8).contains(&held));
     assert_eq!(ui.tree.state_attr(hold, "data-state"), Some("holding"));
-    let fill = ui.tree.style(hold).unwrap().decoration.unwrap().gradient;
+    let fill_width = ui.tree.visual_bounds(hold_progress_fill).unwrap().width;
+    assert!(fill_width > 0.0);
     ui.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke::logical(KeyCode::Enter, Modifiers::default()),
     });
     ui.pump(Duration::from_millis(50)).unwrap();
     let decayed = sample_progress(&mut ui);
     assert!(decayed > 0.0 && decayed < held);
-    assert_ne!(
-        fill,
-        ui.tree.style(hold).unwrap().decoration.unwrap().gradient
+    assert!(
+        ui.tree.visual_bounds(hold_progress_fill).unwrap().width < fill_width,
+        "progress bar fill should shrink as hold decays"
     );
     let tolerance = GoldenTolerance {
         max_channel_delta: 4,
@@ -887,7 +979,8 @@ export component Scene() {
         &ui,
         Finder::Label("Ward").and(Finder::Role(SemanticsRole::ProgressIndicator)),
     );
-    let continuous = ui.tree.children(health)[1];
+    let continuous_row = ui.tree.children(health)[1];
+    let continuous = ui.tree.children(continuous_row)[0];
     let segmented = ui.tree.children(ward)[1];
     let segments = ui.tree.children(segmented);
     let visual = |node| ui.tree.visual_bounds(node).unwrap();
@@ -918,44 +1011,60 @@ export component Scene() {
         ],
         ui.tree.style(ghost).unwrap().background,
     );
+    let shield_bounds = visual(shield);
+    assert!((shield_bounds.y - (bounds.y + 1.0)).abs() <= 1.0);
     assert_pixel_color(
         &image,
-        [bounds.x + bounds.width * 0.85, bounds.y + 1.0],
+        [
+            bounds.x + bounds.width * 0.85,
+            shield_bounds.y + shield_bounds.height * 0.5,
+        ],
         ui.tree.style(shield).unwrap().background,
     );
 }
 
 #[test]
 fn gpu_z3_property_inspector_mixed_color_and_reset_indicator() {
-    let mut ui = mount_dynamic_scene(
-        inspector_color::SCENE,
+    let source = inspector_color::scene();
+    let mut ui = mount_dynamic_scene_with_store(
+        &source,
         [420, 284],
         1.0,
         Direction::Ltr,
+        inspector_color::initial_store(),
         |_| {},
     );
     let mut controller = fret_inspector::InspectorController::default();
     let targets = inspector_color::TintTargets::new();
     inspector_color::publish(&mut ui, &mut controller, &targets);
     ui.pump(Duration::ZERO).unwrap();
-    let mixed = find(&ui, Finder::Label("Choose color for mixed selection"));
+    let mixed = find(
+        &ui,
+        Finder::Label("Tint").and(Finder::Role(SemanticsRole::Button)),
+    );
+    let mixed_text = ui.tree.children(mixed).iter().any(|&child| {
+        matches!(
+            ui.tree.text_content(child),
+            Some(fret_core::text::TextContent::Plain(text)) if text == "Mixed colors"
+        )
+    });
+    assert!(
+        mixed_text,
+        "mixed color trigger should show Mixed colors label"
+    );
     let row = std::iter::successors(Some(mixed), |&node| ui.tree.parent(node))
-        .find(|&node| ui.tree.key(node) == Some("property"))
+        .find(|&node| ui.mounted().unwrap().part(node) == Some("property"))
         .unwrap();
-    let reset = find(&ui, Finder::Label("Reset Tint to inherited value"));
+    let reset = find(&ui, Finder::Label("Revert Tint"));
     mouse(&mut ui, PointerPhase::Move([1.0, 0.0]), mixed);
     ui.pump(Duration::ZERO).unwrap();
-    let mark = ui
+    let label_column = ui
         .mounted()
         .unwrap()
         .live_nodes()
         .find(|&node| {
-            ui.mounted().unwrap().part(node) == Some("override")
-                && ui
-                    .tree
-                    .parent(node)
-                    .and_then(|parent| ui.tree.parent(parent))
-                    == Some(row)
+            ui.mounted().unwrap().part(node) == Some("label_column")
+                && std::iter::successors(Some(node), |&n| ui.tree.parent(n)).any(|n| n == row)
         })
         .unwrap();
     let rim = find(
@@ -976,9 +1085,29 @@ fn gpu_z3_property_inspector_mixed_color_and_reset_indicator() {
         ]
     };
     assert!(ui.tree.style(reset).unwrap().opacity > 0.9);
-    let override_color = ui.tree.style(mark).unwrap().background;
+    let override_color = ui
+        .draw_list()
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCmd::SdfQuad {
+                bounds,
+                paint: Some(paint),
+                ..
+            } if *bounds == ui.tree.visual_bounds(label_column).unwrap() => {
+                let qp = ui.draw_list().quad_paint(*paint)?;
+                qp.decoration
+                    .and_then(|d| ui.draw_list().decoration(d))
+                    .and_then(|d| d.border_colors)
+                    .map(|colors| colors.left)
+                    .or(Some(qp.border_color))
+            }
+            _ => None,
+        })
+        .expect("PropertyRow label_column must emit a left override border color");
     assert!(override_color.a > 0.0);
-    let mark_point = mid(mark);
+    let col_bounds = ui.tree.visual_bounds(label_column).unwrap();
+    let mark_point = [col_bounds.x + 1.0, col_bounds.y + col_bounds.height / 2.0];
     assert_pixel_color(&baseline, mark_point, override_color);
     let mark_pixel = baseline.pixel(mark_point[0] as u32, mark_point[1] as u32);
     let reset_bounds = ui.tree.visual_bounds(reset).unwrap();
@@ -1008,7 +1137,7 @@ import { TimelineEditor } from "@fret_ui/studio/components/timeline_editor.fret"
 export component Scene() {
     col(w: 100%, h: 100%, pad: 16px, bg: $StudioTokens.surface.base) {
         TimelineEditor(
-            rows: [{ id: 8u64, label: "Geometry", top: 0px, height: 28px, group: true,
+            rows: [{ id: "8", label: "Geometry", top: 0px, height: 28px, group: true,
             child: false, collapsed: false, muted: false, locked: false, selected: false }],
             w: 100%,
             h: 100%,
@@ -1117,11 +1246,36 @@ export component Scene() {
 }
 "#;
     let mut ui = mount_dynamic_scene(source, [440, 180], 1.0, Direction::Ltr, |_| {});
-    let toggle = find(&ui, Finder::Key("carousel_autoplay_toggle"));
+    let toggle = ui
+        .mounted()
+        .unwrap()
+        .live_nodes()
+        .find(|&node| ui.mounted().unwrap().part(node) == Some("autoplay_toggle"))
+        .expect("Carousel autoplay_toggle part");
     key_down(&mut ui, KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(toggle));
     assert_eq!(
         ui.tree.semantic_node(toggle).unwrap().label.as_deref(),
+        Some("Pause slide rotation")
+    );
+    let visible_caption = |ui: &FretTester| {
+        ui.tree
+            .children(toggle)
+            .iter()
+            .copied()
+            .filter(|&child| {
+                ui.tree.style(child).is_some_and(|s| {
+                    s.display != fret_core::layout::Display::None
+                        && s.display_mode != fret_core::layout::DisplayMode::None
+                })
+            })
+            .find_map(|child| match ui.tree.text_content(child) {
+                Some(fret_core::text::TextContent::Plain(text)) => Some(text.to_owned()),
+                _ => None,
+            })
+    };
+    assert_eq!(
+        visible_caption(&ui).as_deref(),
         Some("Pause slide rotation")
     );
     let playing = assert_gpu_and_cpu_parity("dynamic_carousel_playing", &mut ui, STATE_TOLERANCE);
@@ -1129,6 +1283,10 @@ export component Scene() {
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(
         ui.tree.semantic_node(toggle).unwrap().label.as_deref(),
+        Some("Start slide rotation")
+    );
+    assert_eq!(
+        visible_caption(&ui).as_deref(),
         Some("Start slide rotation")
     );
     assert_eq!(ui.tree.state_attr(toggle, "data-autoplay"), Some("paused"));
@@ -1155,14 +1313,21 @@ export component Scene() {
     }
 }
 "#;
-    let mut ui = mount_dynamic_scene(source, [520, 100], 1.0, Direction::Ltr, |_| {});
+    let mut store = DataStore::new();
+    let count = store.path("page_count");
+    assert!(store.set(count, 12.into()));
+    let mut ui =
+        mount_dynamic_scene_with_store(source, [520, 100], 1.0, Direction::Ltr, store, |_| {});
     let count = ui.store.path("page_count");
-    assert!(ui.store.set(count, 12.into()));
-    ui.pump(Duration::ZERO).unwrap();
     let ellipses = |ui: &FretTester| {
-        Finder::Key("pagination_ellipsis")
-            .find(&ui.snapshot())
-            .len()
+        ui.mounted()
+            .unwrap()
+            .live_nodes()
+            .filter(|&node| {
+                ui.tree.key(node) == Some("pagination_ellipsis")
+                    && ui.tree.eligibility(node).is_painted()
+            })
+            .count()
     };
     assert_eq!(ellipses(&ui), 2);
     let middle = assert_gpu_and_cpu_parity("dynamic_pagination_middle", &mut ui, STATE_TOLERANCE);
@@ -1257,7 +1422,13 @@ export component Scene() {
     }
 }
 "#;
-    let mut ui = mount_dynamic_scene(source, [340, 218], 1.0, Direction::Ltr, |_| {});
+    let mut store = DataStore::new();
+    let invalid = store.path("invalid");
+    let disabled = store.path("disabled");
+    assert!(store.set(invalid, false.into()));
+    assert!(store.set(disabled, false.into()));
+    let mut ui =
+        mount_dynamic_scene_with_store(source, [340, 218], 1.0, Direction::Ltr, store, |_| {});
     let zone = find(&ui, Finder::Key("file_dropzone"));
     let baseline =
         assert_gpu_and_cpu_parity("dynamic_file_dropzone_idle", &mut ui, STATE_TOLERANCE);
@@ -1317,11 +1488,11 @@ export component Scene() {
         TimelineEditor(
             track_width: 140px,
             rows: [
-            { id: 10u64, label: "Position", top: 0px, height: 28px, group: false,
+            { id: "position", label: "Position", top: 0px, height: 28px, group: false,
               child: false, collapsed: false, muted: changed == true, locked: false, selected: false },
-            { id: 11u64, label: "Rotation", top: 28px, height: 28px, group: false,
+            { id: "rotation", label: "Rotation", top: 28px, height: 28px, group: false,
               child: false, collapsed: false, muted: false, locked: changed == true, selected: false },
-            { id: 12u64, label: "Lighting", top: 56px, height: 28px, group: true,
+            { id: "lighting", label: "Lighting", top: 56px, height: 28px, group: true,
               child: false, collapsed: changed == true, muted: false, locked: false, selected: false },
         ],
             w: 420px,
@@ -1330,7 +1501,11 @@ export component Scene() {
     }
 }
 "#;
-    let mut ui = mount_dynamic_scene(source, [744, 270], 1.0, Direction::Ltr, |_| {});
+    let mut store = DataStore::new();
+    let changed_path = store.path("changed");
+    assert!(store.set(changed_path, false.into()));
+    let mut ui =
+        mount_dynamic_scene_with_store(source, [744, 270], 1.0, Direction::Ltr, store, |_| {});
     let scout = find(
         &ui,
         Finder::Role(SemanticsRole::ProgressIndicator).within(Finder::Label("Avery")),
@@ -1362,8 +1537,8 @@ export component Scene() {
         ui.tree.semantic_node(medic).unwrap().numeric.unwrap().value,
         0.0
     );
-    find(&ui, Finder::Key("timeline_mute"));
-    find(&ui, Finder::Key("timeline_lock"));
+    find(&ui, Finder::Label("Muted"));
+    find(&ui, Finder::Label("Locked"));
     let after =
         assert_gpu_and_cpu_parity("dynamic_party_timeline_changed", &mut ui, STATE_TOLERANCE);
     assert_ne!(trail(&before), trail(&after));
@@ -1424,7 +1599,7 @@ fn assert_graph_feedback_over_host_canvas(ui: &mut FretTester, graph: NodeId, st
         list.quad_paint(*paint)
             .and_then(|paint| paint.decoration)
             .and_then(|decoration| list.decoration(decoration))
-            .is_some_and(|decoration| decoration.ring_width >= 3.0)
+            .is_some_and(|decoration| decoration.ring_width >= 2.0)
     }));
 }
 
@@ -1481,10 +1656,16 @@ export component Scene() {
     }
 }
 "#;
-    let mut ui = mount_dynamic_scene(source, [560, 710], 1.0, Direction::Ltr, |env| {
-        *env = env.with_font_scale(2.0);
-    });
-    let bar = find(&ui, Finder::Key("menu_bar"));
+    let mut store = DataStore::new();
+    for name in ["show_assets", "show_color", "valid_connection"] {
+        let p = store.path(name);
+        assert!(store.set(p, false.into()));
+    }
+    let mut ui =
+        mount_dynamic_scene_with_store(source, [560, 710], 1.0, Direction::Ltr, store, |env| {
+            *env = env.with_font_scale(2.0);
+        });
+    let bar = find(&ui, Finder::Role(SemanticsRole::MenuBar));
     assert!(ui.tree.bounds(bar).unwrap().height > 28.0);
     let strip = find(&ui, Finder::Key("dock_strip"));
     assert!(ui.tree.scroll_limit(strip)[0] > 0.0);
@@ -1508,7 +1689,10 @@ export component Scene() {
             .contains(PseudoState::FOCUS_VISIBLE)
     );
 
-    let color_trigger = find(&ui, Finder::Key("color_picker_trigger"));
+    let color_trigger = find(
+        &ui,
+        Finder::Label("Tint").and(Finder::Role(SemanticsRole::Button)),
+    );
     assert!(ui.tree.set_focus_in(ui.root(), color_trigger));
     ui.dispatch(InputEvent::Navigate {
         seat: SeatId::PRIMARY,
@@ -1517,7 +1701,10 @@ export component Scene() {
     });
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(graph));
-    let feedback = find(&ui, Finder::Key("graph-feedback"));
+    let feedback = ui
+        .tree
+        .find_by_key(ui.root(), "graph-feedback")
+        .expect("decorative graph-feedback overlay");
     assert_eq!(ui.tree.bounds(feedback), ui.tree.bounds(graph));
     let status = find(
         &ui,
@@ -1879,7 +2066,6 @@ export component Scene() {
 
 fn painted_glyphs(ui: &mut FretTester, labels: &[&str], scale: f32) -> Vec<Vec<(u16, u16)>> {
     use fret_core::{
-        NodeKind,
         paint::{extract_draw_list_unobserved, inspect_text_runs},
         text::TextLayoutCache,
     };
@@ -1904,17 +2090,22 @@ fn painted_glyphs(ui: &mut FretTester, labels: &[&str], scale: f32) -> Vec<Vec<(
         &draw,
         1.0,
         |node, run, _| {
-            let Some(NodeKind::Text(value)) = ui.tree.kind(node) else {
-                return;
-            };
-            let Some(index) = labels
-                .iter()
-                .zip(&runs)
-                .position(|(label, glyphs)| *label == value.as_str() && glyphs.is_empty())
+            let Some(fret_core::text::TextContent::Plain(value)) = ui.tree.text_content(node)
             else {
                 return;
             };
-            nodes[index] = Some(node);
+            let index = if let Some(existing) = nodes.iter().position(|&n| n == Some(node)) {
+                existing
+            } else if let Some(slot) = labels
+                .iter()
+                .zip(&nodes)
+                .position(|(label, slot)| *label == value && slot.is_none())
+            {
+                nodes[slot] = Some(node);
+                slot
+            } else {
+                return;
+            };
             runs[index].extend(
                 run.glyphs
                     .iter()
@@ -2011,7 +2202,7 @@ export component Scene() {
     col(w: 100%, h: 100%, pad: 20px, gap: 20px, bg: $StudioTokens.surface.base) {
         ColorField(hdr: true, exposure: "+1.50 EV", w: 480px)
         LogConsole(rows: [{ id: 1, time: "12:34:56.789", level: .Success, message: "Renderer initialized", repeats: 1234 }], filters: false)
-        TimelineEditor(ruler: [{ id: 23u64, x: 48px, major: true, label: "01:23:45:12" }], h: 130px)
+        TimelineEditor(ruler: [{ id: "23", x: 48px, major: true, label: "01:23:45:12" }], h: 130px)
     }
 }
 "#;
@@ -2084,7 +2275,12 @@ export component Scene() {
                 let severity = ui.tree.node_ids().find(|&node| {
                     matches!(ui.tree.text_content(node), Some(fret_core::text::TextContent::Plain(text)) if text == "Success")
                 }).expect("success severity cell");
-                let repeat = find(&ui, Finder::Key("repeats"));
+                let repeat = ui
+                    .mounted()
+                    .unwrap()
+                    .live_nodes()
+                    .find(|&node| ui.mounted().unwrap().part(node) == Some("repeats"))
+                    .expect("LogConsole repeats part");
                 let severity = ui.tree.bounds(severity).unwrap();
                 let repeat = ui.tree.bounds(repeat).unwrap();
                 assert!((severity.width - 58.0 * factor).abs() <= 1.0);

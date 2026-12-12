@@ -280,7 +280,7 @@ export component Gallery(
             }
             fill second {
                 scroll_view(w: 1fr, h: 1fr, axis: .y, bg: $StudioTokens.surface.panel) {
-                    col(w: 1fr, gap: $StudioTokens.space.sm, pad: $StudioTokens.space.sm) {
+                    col(w: 1fr, h: .fit, gap: $StudioTokens.space.sm, pad: $StudioTokens.space.sm) {
                         InspectorSection(label: "Telescope") {
                             fill {
                                 PropertyGroup(label: "Transform") {

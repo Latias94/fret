@@ -47,6 +47,7 @@ export component PropertyGroup(
 ) {
     col(
         w: 1fr,
+        h: .fit,
         gap: $StudioTokens.space.xs,
         skin: InspectorSurfaceSkin,
         ...root,
@@ -127,7 +128,7 @@ export component PropertyRow(
 
     let standalone_label_width: Size = clamp(72dp, 34%, 220dp)
 
-    col &property(w: 1fr, ...root) as export part property: Skin<Paint> {
+    col &property(w: 1fr, h: .fit, ...root) as export part property: Skin<Paint> {
         row(
             w: 1fr,
             h: clamp($StudioDensityTokens.density.row, .fit, .unbounded),

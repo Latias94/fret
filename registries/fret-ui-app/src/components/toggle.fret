@@ -3,7 +3,7 @@ import { AppTokens } from "../themes/light.fret"
 
 import { ChoiceItem } from "./select.fret"
 
-import { AppControl, ButtonSizeSkin, ButtonSize } from "./button.fret"
+import { AppControl, ButtonSizeSkin, ButtonSize, FocusSkin } from "./button.fret"
 
 export enum ToggleSize { Xs, Sm, Md, Lg, Xl, Icon }
 
@@ -11,7 +11,7 @@ fn button_size(size: ToggleSize) -> ButtonSize {
     match size { .Xs => .Xs, .Sm => .Sm, .Md => .Md, .Lg => .Lg, .Xl => .Xl, .Icon => .Icon }
 }
 
-skin ToggleSkin {
+skin ToggleSkin(invalid: Bool = false) {
     ...AppControl
     when .checked {
         box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
@@ -22,10 +22,12 @@ skin ToggleSkin {
             bg: mix_color($AppTokens.accent.selection_subtle, $AppTokens.accent.primary, 0.27)
         }
     }
+    when invalid || .invalid { border_color: $AppTokens.status.danger }
     when .disabled {
         opacity: 1.0
         color: $AppTokens.text.disabled
     }
+    ...FocusSkin(invalid: invalid)
 }
 
 export component Toggle(
@@ -39,7 +41,7 @@ export component Toggle(
     event change(Bool)
     row(
         w: .fit,
-        skin: [ToggleSkin, ButtonSizeSkin(size: button_size(size))],
+        skin: [ToggleSkin(invalid: aria_invalid), ButtonSizeSkin(size: button_size(size))],
         ...root,
         value <=>? checked,
         disabled: disabled,
@@ -83,7 +85,7 @@ export component ToggleGroup<T>(
         on change => emit self::change(selected)
         for item in items key item.id {
             frame(
-                skin: [ToggleSkin, ButtonSizeSkin(size: button_size(size))],
+                skin: [ToggleSkin(invalid: aria_invalid), ButtonSizeSkin(size: button_size(size))],
                 item_key: item.id,
                 disabled: item.disabled,
                 a11y_label: item.label,

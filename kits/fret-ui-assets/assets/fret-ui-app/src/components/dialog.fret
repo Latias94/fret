@@ -251,8 +251,12 @@ component DialogPanel(
                 skin: OverlayTitleSkin,
                 selectable: false,
             ) as export part title: Skin<Paint, Typography>
-            button(key: "dialog_close", skin: AppControl, w: 28px, a11y_label: "Close")
-                as export part close: Skin<Paint> {
+            button(
+                key: "dialog_close",
+                skin: [ButtonSkin(variant: .Ghost), ButtonSizeSkin(size: .Icon)],
+                w: 28px,
+                a11y_label: "Close",
+            ) as export part close: Skin<Paint> {
                 on click => emit self::close()
                 Icon(
                     glyph: $Icons.close,
@@ -281,7 +285,7 @@ component DialogPanel(
             }
             slot body
         }
-        flow(dir: .row, wrap: true, distribute: .end, gap: $AppTokens.space.sm)
+        flow(w: 100%, dir: .row, wrap: true, distribute: .end, gap: $AppTokens.space.sm)
             as export part footer: Skin<Paint> {
             slot footer
         }

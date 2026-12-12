@@ -113,7 +113,7 @@ export component DataTable(
         if let inline_rows = rows {
             scroll_view(w: 1fr, h: viewport_height, axis: .y, a11y_label: label)
                 as export part viewport: Skin<Layout, Paint> {
-                col(w: 1fr) {
+                col(w: 1fr, h: .fit) {
                     slot rows {
                         if empty || len(inline_rows) == 0 {
                             slot empty {

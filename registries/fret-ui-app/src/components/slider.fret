@@ -5,7 +5,7 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 
 import { FocusSkin } from "./button.fret"
 
-skin SliderThumbSkin {
+skin SliderThumbSkin(invalid: Bool = false) {
     bg: $AppTokens.surface.raised
     border: { width: 1px, color: $AppTokens.border.strong }
     radius: $AppTokens.radius.sm
@@ -21,13 +21,13 @@ skin SliderThumbSkin {
         }
         @transition(prop: .bg, duration: 0ms, curve: .linear)
     }
-    when .invalid { border_color: $AppTokens.status.danger }
+    when invalid || .invalid { border_color: $AppTokens.status.danger }
     when .disabled {
         bg: $AppTokens.surface.elevated
         border_color: $AppTokens.border.default
         cursor: .auto
     }
-    ...FocusSkin
+    ...FocusSkin(invalid: invalid)
 }
 
 export component Slider<T>(
@@ -100,7 +100,7 @@ export component Slider<T>(
                     key: "slider_thumb",
                     w: 16px,
                     h: 20px,
-                    skin: SliderThumbSkin,
+                    skin: SliderThumbSkin(invalid: aria_invalid),
                     hit: .opaque,
                     anchor: .center,
                     a11y_label: range ? lower_label : label,
@@ -111,7 +111,7 @@ export component Slider<T>(
                         key: "slider_upper_thumb",
                         w: 16px,
                         h: 20px,
-                        skin: SliderThumbSkin,
+                        skin: SliderThumbSkin(invalid: aria_invalid),
                         hit: .opaque,
                         anchor: .center,
                         a11y_label: upper_label,

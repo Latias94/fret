@@ -1728,7 +1728,7 @@ ContextMenu(open: overlay_open, items: [{ id: 1u64, label: "Rename scene" }]) {
     }
     fill hue_track {
         frame(key: "color_picker_hue_material", w: 1fr, h: 1fr, hit: .none)
-            @material("@fret_ui/studio/color-picker-sv", params: { float_0: 0.0, float_4: 1.0 }) {}
+            @material("@fret_ui/studio/color-picker-sv", params: { float_0: 2.0, float_4: 0.0 }) {}
     }
 }"#,
         ),
@@ -1979,7 +1979,9 @@ state hex: String = ""
                 assert_eq!(&sv_payload[0..4], &0.0_f32.to_le_bytes());
                 assert_eq!(&sv_payload[4..8], &0.0_f32.to_le_bytes());
                 let hue = bounds(&ui, "color_picker_hue_material");
-                assert_eq!(payload(hue)[4..8], 1.0_f32.to_le_bytes());
+                let hue_payload = payload(hue);
+                assert_eq!(&hue_payload[0..4], &2.0_f32.to_le_bytes());
+                assert_eq!(&hue_payload[4..8], &0.0_f32.to_le_bytes());
             }
             _ => {}
         }

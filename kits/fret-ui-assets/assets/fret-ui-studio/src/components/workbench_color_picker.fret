@@ -41,7 +41,6 @@ export component WorkbenchColorPicker(
     event choose(color: Color)
 
     let locked = read_only || disabled
-    let view = confirmed_view ?? picker_view
 
     ColorPickerPopover(
         open <=>? open,

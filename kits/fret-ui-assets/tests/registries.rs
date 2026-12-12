@@ -5564,10 +5564,39 @@ fn app_gallery_keeps_checked_styles_in_rtl() {
         let track = tester.tree.find_by_key(autosave, "switch_track").unwrap();
         let thumb = tester.tree.find_by_key(track, "switch_thumb").unwrap();
         let balanced = radio("Render quality", "Balanced");
+        let draft = radio("Render quality", "Draft");
+        let high = radio("Render quality", "High");
         let dot = tester
             .tree
             .find_by_key(balanced, "radio_dot")
             .expect("Balanced radio indicator");
+        assert!(
+            tester
+                .tree
+                .pseudo_state(balanced)
+                .contains(PseudoState::CHECKED),
+            "Balanced render quality must start checked"
+        );
+        assert_eq!(
+            tester.tree.style(dot).unwrap().opacity,
+            1.0,
+            "Balanced radio dot must be visible"
+        );
+        for (other_label, other) in [("Draft", draft), ("High", high)] {
+            assert!(
+                !tester
+                    .tree
+                    .pseudo_state(other)
+                    .contains(PseudoState::CHECKED),
+                "{other_label} render quality must start unchecked"
+            );
+            let other_dot = tester.tree.find_by_key(other, "radio_dot").unwrap();
+            assert_eq!(
+                tester.tree.style(other_dot).unwrap().opacity,
+                0.0,
+                "{other_label} radio dot must be hidden"
+            );
+        }
         [
             ("Auto-save track", track),
             ("Auto-save thumb", thumb),
@@ -5714,8 +5743,31 @@ export component Fixture() {
     let mut tester = mount_gallery(pack.load("icon-states.fret"), SIZE, false);
     tester.set_scale_factor(2.0).unwrap();
     let checked = mounted_path(&tester, "checked");
-    let dismiss = keyed(&tester, "toast_dismiss");
-    let [close_icon]: [_; 1] = tester.tree.children(dismiss).try_into().unwrap();
+    let [dismiss]: [_; 1] = Finder::Label("Dismiss notification")
+        .find(&tester.snapshot())
+        .try_into()
+        .expect("embedded Toast dismiss button");
+    let mut stack = vec![dismiss];
+    let mut close_icon = None;
+    while let Some(node) = stack.pop() {
+        if matches!(
+            tester.tree.kind(node),
+            Some(fret_core::NodeKind::Icon { .. })
+        ) {
+            close_icon = Some(node);
+            break;
+        }
+        stack.extend_from_slice(tester.tree.children(node));
+    }
+    let close_icon = close_icon.expect("Toast dismiss icon glyph");
+    let checkbox_glyph = tester
+        .tree
+        .find_by_key(tester.root(), "checkbox_glyph")
+        .expect("Checkbox decorative glyph node");
+    let checkbox_indicator = tester
+        .tree
+        .parent(checkbox_glyph)
+        .expect("Checkbox indicator frame");
     let mut renderer = GoldenRenderer::new().unwrap();
 
     for (state, stroke_y, background_y) in
@@ -5723,7 +5775,18 @@ export component Fixture() {
     {
         assert!(tester.store.set(checked, state));
         tester.pump(Duration::ZERO).unwrap();
-        let mark = keyed(&tester, "checkbox_glyph");
+        let mark = tester
+            .tree
+            .children(checkbox_indicator)
+            .iter()
+            .copied()
+            .find(|&child| {
+                matches!(
+                    tester.tree.kind(child),
+                    Some(fret_core::NodeKind::Icon { .. })
+                ) && tester.tree.style(child).is_some_and(|s| s.opacity > 0.5)
+            })
+            .expect("visible Checkbox glyph for current state");
         let capture = renderer
             .capture(&tester, SIZE.map(|side| side * 2))
             .unwrap();

@@ -82,35 +82,6 @@ fn mount_story(
 
 #[test]
 fn gpu_cpu_parity_app_controls_light_dark_hc_and_rtl() {
-    let source = r#"@fret(1)
-
-import "@fret_ui/app/components/button.fret" as app
-
-import "@fret_ui/app/components/switch.fret" as app_sw
-
-import "@fret_ui/app/components/slider.fret" as app_sl
-
-import { AppTokens, light } from "@fret_ui/app/themes/light.fret"
-
-import { dark } from "@fret_ui/app/themes/dark.fret"
-
-import { high_contrast } from "@fret_ui/app/themes/high_contrast.fret"
-
-state enabled: Bool = true
-
-state volume: Number = 65
-
-export component Scene() {
-    col(w: 320px, h: 168px, pad: 14px, gap: 10px, bg: $AppTokens.surface.base) {
-        row(gap: 8px, align_y: .center) {
-            app::Button(label: "Save", variant: .Solid)
-            app::Button(label: "Cancel", variant: .Secondary)
-        }
-        app_sw::Switch(label: "Hardware Acceleration", checked <=> enabled)
-        app_sl::Slider(label: "Volume", value <=> volume, min: 0, max: 100)
-    }
-}
-"#;
     let mut gpu = GoldenRenderer::new().unwrap();
     let mut cpu = CpuGoldenRenderer::default();
     let parity = GoldenTolerance {
@@ -118,19 +89,53 @@ export component Scene() {
         max_differing_pixels: 900,
     };
 
+    let mut seen_backgrounds = Vec::new();
     for (theme, direction, name) in [
         ("light", Direction::Ltr, "w2b_app_light_ltr"),
         ("dark", Direction::Ltr, "w2b_app_dark_ltr"),
         ("high_contrast", Direction::Ltr, "w2b_app_hc_ltr"),
         ("dark", Direction::Rtl, "w2b_app_dark_rtl"),
     ] {
-        let mut ui = mount_story(source, [320, 168], 1.0, direction, DataStore::new());
-        ui.with_mount(|tree, store, _, mount| {
-            mount.set_themes(tree, store, [theme.into()]).unwrap()
-        })
-        .unwrap();
+        let source = format!(
+            r#"@fret(1)
+
+import "@fret_ui/app/components/button.fret" as app
+
+import "@fret_ui/app/components/switch.fret" as app_sw
+
+import "@fret_ui/app/components/slider.fret" as app_sl
+
+import {{ AppTokens, light }} from "@fret_ui/app/themes/light.fret"
+
+import {{ dark }} from "@fret_ui/app/themes/dark.fret"
+
+import {{ high_contrast }} from "@fret_ui/app/themes/high_contrast.fret"
+
+state enabled: Bool = true
+
+state volume: Number = 65
+
+export component Scene() {{
+    col(w: 320px, h: 168px, pad: 14px, gap: 10px, bg: $AppTokens.surface.base) @theme(apply: {theme}) {{
+        row(gap: 8px, align_y: .center) {{
+            app::Button(label: "Save", variant: .Solid)
+            app::Button(label: "Cancel", variant: .Secondary)
+        }}
+        app_sw::Switch(label: "Hardware Acceleration", checked <=> enabled)
+        app_sl::Slider(label: "Volume", value <=> volume, min: 0, max: 100)
+    }}
+}}
+"#
+        );
+        let mut ui = mount_story(&source, [320, 168], 1.0, direction, DataStore::new());
         ui.pump(Duration::ZERO).unwrap();
         ui.pump(Duration::from_millis(250)).unwrap();
+
+        let scene_root = ui.tree.children(ui.root())[0];
+        let backdrop = ui.tree.style(scene_root).unwrap().background;
+        if direction == Direction::Ltr {
+            seen_backgrounds.push((theme, backdrop));
+        }
 
         let resting_draw = ui.draw_list().clone();
         let cpu_img = cpu.capture(&ui).unwrap();
@@ -150,11 +155,6 @@ export component Scene() {
         if theme == "dark" && direction == Direction::Ltr {
             maybe_save_artifact("w2b_app_dark_focused", &focused_gpu.image);
         }
-        let backdrop = if theme == "light" {
-            Color::from_srgb8(250, 250, 250, 255)
-        } else {
-            Color::from_srgb8(18, 18, 18, 255)
-        };
         let finding = inspect_drawlist_focus(
             &ui.tree,
             ui.root(),
@@ -172,11 +172,32 @@ export component Scene() {
         );
         assert_eq!(finding.status, OracleStatus::Enforced);
     }
+    assert_ne!(
+        seen_backgrounds[0].1, seen_backgrounds[1].1,
+        "light and dark themes must resolve distinct root backgrounds"
+    );
+    assert_ne!(
+        seen_backgrounds[1].1, seen_backgrounds[2].1,
+        "dark and high_contrast themes must resolve distinct root backgrounds"
+    );
 }
 
 #[test]
 fn gpu_cpu_parity_studio_workbench_dense_rows() {
-    let source = r#"@fret(1)
+    let mut gpu = GoldenRenderer::new().unwrap();
+    let mut cpu = CpuGoldenRenderer::default();
+    let parity = GoldenTolerance {
+        max_channel_delta: 8,
+        max_differing_pixels: 1200,
+    };
+
+    let mut seen_backgrounds = Vec::new();
+    for (theme, name) in [
+        ("studio_dark", "w2b_studio_dark_125x"),
+        ("studio_high_contrast", "w2b_studio_hc_125x"),
+    ] {
+        let source = format!(
+            r#"@fret(1)
 
 import "@fret_ui/studio/components/property_row.fret" as prop
 
@@ -184,9 +205,9 @@ import "@fret_ui/studio/components/scrub_number.fret" as scrub
 
 import "@fret_ui/studio/components/vec3_row.fret" as vec3
 
-import { StudioTokens, studio_dark } from "@fret_ui/studio/themes/dark.fret"
+import {{ StudioTokens, studio_dark }} from "@fret_ui/studio/themes/dark.fret"
 
-import { studio_high_contrast } from "@fret_ui/studio/themes/high_contrast.fret"
+import {{ studio_high_contrast }} from "@fret_ui/studio/themes/high_contrast.fret"
 
 state exposure: Number? = 1.25
 
@@ -196,41 +217,33 @@ state py: Number? = -4.0
 
 state pz: Number? = 0.75
 
-export component Scene() {
-    col(w: 320px, h: 112px, pad: 10px, gap: 6px, bg: $StudioTokens.surface.panel) {
-        prop::PropertyRow(label: "Exposure") {
-            fill control(field_label: _, field_reason: _, field_disabled: _, field_readonly: _) {
+export component Scene() {{
+    col(w: 320px, h: 112px, pad: 10px, gap: 6px, bg: $StudioTokens.surface.panel) @theme(apply: {theme}) {{
+        prop::PropertyRow(label: "Exposure") {{
+            fill control(field_label: _, field_reason: _, field_disabled: _, field_readonly: _) {{
                 scrub::ScrubNumber(value <=> exposure, label: "EV", min: -4, max: 8)
-            }
-        }
+            }}
+        }}
         vec3::Vec3Row(label: "Position", x <=> px, y <=> py, z <=> pz)
-    }
-}
-"#;
-    let mut gpu = GoldenRenderer::new().unwrap();
-    let mut cpu = CpuGoldenRenderer::default();
-    let parity = GoldenTolerance {
-        max_channel_delta: 8,
-        max_differing_pixels: 1200,
-    };
-
-    for (theme, name) in [
-        ("studio_dark", "w2b_studio_dark_125x"),
-        ("studio_high_contrast", "w2b_studio_hc_125x"),
-    ] {
-        let mut ui = mount_story(source, [320, 112], 1.25, Direction::Ltr, DataStore::new());
-        ui.with_mount(|tree, store, _, mount| {
-            mount.set_themes(tree, store, [theme.into()]).unwrap()
-        })
-        .unwrap();
+    }}
+}}
+"#
+        );
+        let mut ui = mount_story(&source, [320, 112], 1.25, Direction::Ltr, DataStore::new());
         ui.pump(Duration::ZERO).unwrap();
         ui.pump(Duration::from_millis(250)).unwrap();
 
+        let scene_root = ui.tree.children(ui.root())[0];
+        seen_backgrounds.push(ui.tree.style(scene_root).unwrap().background);
         let cpu_img = cpu.capture(&ui).unwrap();
         let gpu_img = gpu.capture(&ui, cpu_img.image.size()).unwrap();
         maybe_save_artifact(name, &gpu_img.image);
         gpu_img.assert_cpu_parity(name, &cpu_img, parity).unwrap();
     }
+    assert_ne!(
+        seen_backgrounds[0], seen_backgrounds[1],
+        "studio_dark and studio_high_contrast must resolve distinct panel backgrounds"
+    );
 }
 
 #[test]
@@ -635,6 +648,162 @@ fn gpu_ui_particles_vertex_pulled_shader_clipped_mixed_alpha_and_additive() {
         center[1] > 240 && center[0] < 15 && center[2] < 15 && center[3] > 240,
         "flipbook frame 1 should sample green quadrant, got {center:?}"
     );
+}
+
+#[test]
+fn gpu_cpu_parity_per_edge_borders_pixel_snap_and_nearest_scale_down() {
+    use fret_core::UiTree;
+    use fret_data::runtime::BundleMountOptions;
+    use fret_render::{BorderColors, TextureFit, TextureId, TextureSampling};
+    use fret_tooling::project::{MemoryPackageFs, compile_project};
+
+    const MANIFEST: &str = r#"[package]
+name = "fixture"
+version = "1.0.0"
+role = "app"
+entry = "src/main.fret"
+"#;
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let source = r#"@fret(1)
+
+export component Scene() {
+    row(w: 160px, h: 80px, pad: 8px, gap: 12px, bg: #10141c, align_y: .center) {
+        frame(
+            w: 56px,
+            h: 56px,
+            bg: #1e2633,
+            radius: 6px,
+            border_width: 4px,
+            border_top_color: #ff2020,
+            border_right_color: #20ff20,
+            border_bottom_color: #2060ff,
+            border_left_color: #ffe020,
+            pixel_snap: .auto,
+        )
+        image(
+            asset("assets/sprite.png"),
+            w: 48px,
+            h: 48px,
+            fit: .scale_down,
+            sampling: .nearest,
+            pixel_snap: .none,
+        )
+    }
+}
+"#;
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text("fixture/fret.toml", MANIFEST);
+    fs.insert_text("fixture/src/main.fret", source);
+    fs.insert_bytes("fixture/assets/sprite.png", PNG_1X1.to_vec());
+    let compiled = compile_project(&fs, Path::new("fixture"), |path| {
+        path.to_string_lossy().into_owned()
+    })
+    .expect("compile fixture package");
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != fret_tooling::Severity::Error),
+        "unexpected compiler errors: {:?}",
+        compiled.diagnostics
+    );
+    let bundle = compiled.bundle.expect("compiled FretBundle");
+    let tex = TextureId(77);
+    let textures = [(bundle.asset(0).expect("sprite image asset").digest, tex)];
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = bundle
+        .mount(
+            "Scene",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                textures: &textures,
+                ..Default::default()
+            },
+        )
+        .expect("mount Scene bundle");
+    let root = mounted.root();
+    let mut ui = FretTester::new(tree, store, root, (160.0, 80.0));
+    ui.set_scale_factor(1.5).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+
+    // Verify DrawList carries the exact 4-edge BorderColors, ScaleDown fit, and Nearest sampling.
+    let scene_root = ui.tree.children(root)[0];
+    let root_children = ui.tree.children(scene_root);
+    assert_eq!(root_children.len(), 2);
+    let expected_borders = BorderColors {
+        top: Color::from_srgb8(0xff, 0x20, 0x20, 0xff),
+        right: Color::from_srgb8(0x20, 0xff, 0x20, 0xff),
+        bottom: Color::from_srgb8(0x20, 0x60, 0xff, 0xff),
+        left: Color::from_srgb8(0xff, 0xe0, 0x20, 0xff),
+    };
+    let emitted_borders = ui
+        .draw_list()
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCmd::SdfQuad {
+                paint: Some(paint), ..
+            } => ui
+                .draw_list()
+                .quad_paint(*paint)?
+                .decoration
+                .and_then(|d| ui.draw_list().decoration(d))
+                .and_then(|d| d.border_colors),
+            _ => None,
+        })
+        .expect("4-edge border quad must emit BorderColors in DrawList");
+    assert_eq!(emitted_borders, expected_borders);
+    let (emitted_fit, emitted_sampling) = ui
+        .draw_list()
+        .commands()
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCmd::Sprite {
+                paint: Some(paint), ..
+            } => Some((
+                ui.draw_list().texture_fit(*paint)?,
+                ui.draw_list().texture_paint(*paint)?.sampling,
+            )),
+            _ => None,
+        })
+        .expect("image must emit Sprite with TexturePaint in DrawList");
+    assert_eq!(emitted_fit, TextureFit::ScaleDown);
+    assert_eq!(emitted_sampling, TextureSampling::Nearest);
+    assert_eq!(
+        ui.tree.texture_sampling(root_children[1]),
+        TextureSampling::Nearest
+    );
+
+    let texels: &[u8] = &[
+        0xe8, 0x38, 0x38, 0xff, // TL red
+        0x38, 0xd8, 0x58, 0xff, // TR green
+        0x38, 0x78, 0xf0, 0xff, // BL blue
+        0xf0, 0xd0, 0x38, 0xff, // BR yellow
+    ];
+    let mut cpu = CpuGoldenRenderer::default();
+    cpu.register_rgba8_texture(tex, 2, 2, texels);
+    let mut gpu = GoldenRenderer::new().unwrap();
+    gpu.register_rgba8_texture(tex, 2, 2, texels);
+    let cpu_img = cpu.capture(&ui).unwrap();
+    let gpu_img = gpu.capture(&ui, cpu_img.image.size()).unwrap();
+    gpu_img
+        .assert_cpu_parity(
+            "w2b_borders_snap_nearest_scale_down",
+            &cpu_img,
+            GoldenTolerance {
+                max_channel_delta: 4,
+                max_differing_pixels: 40,
+            },
+        )
+        .unwrap();
 }
 
 #[path = "fixtures/packages.rs"]
