@@ -564,7 +564,6 @@ impl UiTree {
                                 | KeyCode::Delete
                                 | KeyCode::Space
                         )
-                        || stroke.primary_letter_for(self.shortcut_platform(), b'v')
                 }
                 _ => false,
             })

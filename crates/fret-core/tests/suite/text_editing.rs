@@ -975,3 +975,61 @@ fn inactive_text_sessions_share_unscrolled_paint_and_semantic_geometry() {
     assert!(list.glyphs()[0].x < -100.0);
     assert!(caret(&tree, input, &mut text).x <= 40.0);
 }
+
+#[test]
+fn escaped_text_input_does_not_reopen_or_claim_clipboard_before_keymap() {
+    use fret_core::{ActionId, KeyBinding, KeyChord, UiAction};
+
+    let mut tree = UiTree::new();
+    let input = editor(&mut tree, "hi", false, 180.0, 30.0);
+    tree.set_shortcut_platform(ShortcutPlatform::Control);
+    let _ = key(&mut tree, input, KeyCode::Escape, Modifiers::default());
+    assert_eq!(tree.focused(), Some(input));
+    assert!(!tree.is_text_editing(input));
+
+    for (index, letter) in ["c", "x", "v"].into_iter().enumerate() {
+        let action = ActionId(index as u32 + 10);
+        let stroke = KeyStroke::logical(
+            KeyCode::Character(letter.into()),
+            ShortcutPlatform::Control.primary_modifiers(),
+        );
+        tree.keymap_mut().bind(KeyBinding {
+            when: None,
+            args: None,
+            chord: KeyChord::single(stroke.clone()),
+            context: None,
+            action,
+            layer: 0,
+            allow_in_text_input: false,
+            repeat: false,
+            route: Default::default(),
+        });
+        let response = tree.dispatch(
+            input,
+            InputEvent::KeyDown {
+                stroke,
+                repeat: false,
+            },
+            Default::default(),
+        );
+        assert!(
+            response.clipboard.is_none(),
+            "inactive editor requested clipboard on Primary+{letter}"
+        );
+        assert!(
+            !tree.is_text_editing(input),
+            "Primary+{letter} reopened an escaped editor"
+        );
+        assert!(
+            matches!(
+                tree.drain_actions().next(),
+                Some(UiAction::Trigger { action: actual, .. }) if actual == action
+            ),
+            "Primary+{letter} should reach the keymap"
+        );
+    }
+
+    // Plain typing still resumes editing after Escape.
+    let _ = tree.dispatch(input, InputEvent::TextCommit("!".into()), Default::default());
+    assert!(tree.is_text_editing(input));
+}
