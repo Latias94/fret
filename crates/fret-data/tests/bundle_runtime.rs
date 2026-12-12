@@ -1053,6 +1053,54 @@ export component ModHost() {
     }
 
     #[test]
+    fn mod_allowlist_and_pseudo_guards_project_per_part() -> Result<(), BundleError> {
+        let profile = MountProfile::default();
+        let archive = mod_archive(
+            r##"
+@mod override ModHost {
+    part card {
+        pixel_snap: true
+        border_top_color: #f00
+        when .hover && !.disabled {
+            pixel_snap: false
+            border_top_color: #0f0
+        }
+    }
+    part badge { pixel_snap: false }
+}
+"##,
+            &profile,
+        )?;
+        let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+        let mut mount = mod_mount_host(MOD_HOST, &mut tree, &mut store, profile)?;
+        let card = mount.named_node("card").ok_or(BAD_FIXTURE)?;
+        let badge = mount.named_node("badge").ok_or(BAD_FIXTURE)?;
+        mount.mount_mod(&archive, &mut tree, &mut store)?;
+
+        use fret_core::PseudoState as P;
+        for (hover, disabled, snap, color) in [
+            (false, false, true, "#f00"),
+            (true, false, false, "#0f0"),
+            (true, true, true, "#f00"),
+        ] {
+            tree.set_pseudo_state(card, P::HOVERED, hover);
+            tree.set_pseudo_state(card, P::DISABLED, disabled);
+            mount.flush(&mut tree, &mut store)?;
+            let style = tree.style(card).ok_or(BAD_FIXTURE)?;
+            assert_eq!(style.pixel_snap, Some(snap));
+            assert_eq!(
+                style.border_color_overrides[2],
+                fret_render::Color::from_hex(color)
+            );
+            assert_eq!(
+                tree.style(badge).ok_or(BAD_FIXTURE)?.pixel_snap,
+                Some(false)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mod_styles_forwarded_exports_on_each_retained_key() -> Result<(), BundleError> {
         let host = r#"@fret(1)
 component Items() {

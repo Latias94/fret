@@ -75,11 +75,13 @@ pub struct SurfaceEnvironment {
     pub font_scale: f32,
     /// Display peak luminance relative to SDR white.
     pub hdr_headroom: f32,
+    /// Linear surface units corresponding to SDR white.
+    pub sdr_white_scale: f32,
     /// Logical width thresholds for responsive queries.
     pub breakpoints: Breakpoints,
 }
 
-pub(crate) const NAMES: [&str; 17] = [
+pub(crate) const NAMES: [&str; 18] = [
     "$env.vw",
     "$env.vh",
     "$env.bp",
@@ -97,6 +99,7 @@ pub(crate) const NAMES: [&str; 17] = [
     "$env.reduced-transparency",
     "$env.font-scale",
     "$env.hdr-headroom",
+    "$env.sdr-white-scale",
 ];
 pub(crate) const METRIC_COUNT: usize = 12;
 
@@ -124,6 +127,7 @@ impl SurfaceEnvironment {
             reduced_motion: None,
             font_scale: 1.0,
             hdr_headroom: 1.0,
+            sdr_white_scale: 1.0,
             breakpoints: Breakpoints::default(),
         }
     }
@@ -183,7 +187,7 @@ impl SurfaceEnvironment {
         }
     }
 
-    pub(crate) fn preferences(self) -> [UiValue; 5] {
+    pub(crate) fn preferences(self) -> [UiValue; 6] {
         let scheme = match self.color_scheme {
             Some(ColorScheme::Light) => UiValue::Str(Arc::clone(&COLOR_SCHEMES[0])),
             Some(ColorScheme::Dark) => UiValue::Str(Arc::clone(&COLOR_SCHEMES[1])),
@@ -201,6 +205,41 @@ impl SurfaceEnvironment {
                     1.0
                 },
             ),
+            UiValue::F64(f64::from(self.sdr_white_scale)),
         ]
     }
+}
+
+/// Resolves the reserved `$view` and `$env` token schemas for both VM entry points.
+pub(crate) fn builtin_token(
+    env: Option<SurfaceEnvironment>,
+    schema: u16,
+    slot: u16,
+    rtl: bool,
+    reduced_motion: bool,
+) -> Option<u64> {
+    let safe = env.map(|env| env.viewport.safe_area).unwrap_or_default();
+    let number = |n: f32| f64::from(n).to_bits();
+    let length = |n: f32| u64::from(fret_loader::LEN_TAG_PX) << 32 | u64::from(n.to_bits());
+    Some(match (schema, slot) {
+        (0, 0) => length(env.map_or(0.0, |env| env.viewport.size[0])),
+        (0, 1) => length(env.map_or(0.0, |env| env.viewport.size[1])),
+        (0, 2) => length(safe.top),
+        (0, 3) => length(safe.bottom),
+        (0, 4) => length(if rtl { safe.right } else { safe.left }),
+        (0, 5) => length(if rtl { safe.left } else { safe.right }),
+        (0, 6) => number(env.map_or(1.0, |env| env.scale)),
+        (0, 7) => number(env.map_or(1.0, |env| env.font_scale)),
+        (0, 8) => u64::from(rtl),
+        (1, 0) => number(env.map_or(1.0, |env| env.hdr_headroom)),
+        (1, 1) => number(env.map_or(1.0, |env| env.sdr_white_scale)),
+        (1, 2) => u64::from(
+            env.and_then(|env| env.reduced_motion)
+                .unwrap_or(reduced_motion),
+        ),
+        (1, 3) => u64::from(env.is_some_and(|env| env.high_contrast)),
+        (1, 4) => u64::from(env.is_some_and(|env| env.pointer_coarse)),
+        (1, 5) => length(env.map_or(0.0, |env| env.keyboard_inset())),
+        _ => return None,
+    })
 }

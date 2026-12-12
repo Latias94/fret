@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiTree,
-    text::{FontWeight, RichText, RichToken, TextSpan},
+    text::{FontStyle, FontWeight, RichText, RichToken, TextSpan},
 };
+use fret_loader::schema::{FontNumericKeyword, FontStyleKeyword, rich_span_fields};
 use fret_render::{
     BoxShadow, Gradient, GradientColorSpace, Icon, IconPath, IconStyle, Rect, StrokeLineCap,
     StrokeLineJoin,
 };
 
-use super::{BundleError, FretBundle, tree_error, vm};
+use super::{BundleError, FretBundle, style::PixelUnits, tree_error, vm};
 
 #[derive(Default)]
 pub(super) struct InlineIcon {
@@ -180,8 +181,8 @@ pub(super) fn set_text(
     bundle: &FretBundle,
     value: vm::ValueRef<'_>,
     is_editor: bool,
-    previous_hash: Option<u64>,
-    projected_hash: &mut Option<u64>,
+    (previous_hash, projected_hash): (Option<u64>, &mut Option<u64>),
+    units: PixelUnits,
 ) -> Result<(), BundleError> {
     if let Some(text) = value.as_text() {
         if is_editor || tree.text_edit(node).is_some() {
@@ -230,7 +231,7 @@ pub(super) fn set_text(
     if let Some(NodeKind::RichText(current)) = tree.kind(node)
         && current.inline_boxes.is_empty()
         && current.spans.len() == count
-        && matches_rich(tree, bundle, current, spans())
+        && matches_rich(tree, bundle, current, spans(), units)
     {
         return Ok(());
     }
@@ -278,7 +279,7 @@ pub(super) fn set_text(
             last_prompt_end = None;
         }
         if styled || !has_inline {
-            styles.push(span_style(span, start..text.len()));
+            styles.push(span_style(span, start..text.len(), tree, bundle, units));
         }
     }
     let alternate = alternate.map(smol_str::SmolStr::new);
@@ -339,6 +340,7 @@ fn matches_rich<'a>(
     bundle: &FretBundle,
     current: &RichText,
     spans: impl Iterator<Item = Option<vm::RichSpan<'a>>>,
+    units: PixelUnits,
 ) -> bool {
     let mut end = 0;
     for (old, span) in current.spans.iter().zip(spans) {
@@ -351,7 +353,7 @@ fn matches_rich<'a>(
         let range = end..end + text.len();
         if span.inline_size.is_some()
             || current.text.get(range.clone()) != Some(text)
-            || *old != span_style(span, range.clone())
+            || *old != span_style(span, range.clone(), tree, bundle, units)
         {
             return false;
         }
@@ -360,29 +362,87 @@ fn matches_rich<'a>(
     end == current.text.len()
 }
 
-fn span_style(span: vm::RichSpan<'_>, range: std::ops::Range<usize>) -> TextSpan {
+fn span_style(
+    span: vm::RichSpan<'_>,
+    range: std::ops::Range<usize>,
+    tree: &UiTree,
+    bundle: &FretBundle,
+    units: PixelUnits,
+) -> TextSpan {
     let mut style = TextSpan {
         range,
         ..TextSpan::default()
     };
     for value in span.style.into_iter().flatten() {
-        if let Some(count) = value.len() {
+        use rich_span_fields as fields;
+        if value.len() == Some(fields::CANONICAL_LEN) {
+            if let Some(color) = value.field(fields::COLOR).and_then(vm::ValueRef::as_color) {
+                style.color = Some(color);
+            }
+            if let Some(family) = value
+                .field(fields::FONT_FAMILY)
+                .and_then(vm::ValueRef::as_text)
+                .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+            {
+                style.font_family = Some(family.into());
+            }
+            if let Some(numeric) = value
+                .field(fields::FONT_NUMERIC)
+                .and_then(vm::ValueRef::as_u64)
+                .and_then(FontNumericKeyword::from_hash)
+            {
+                let tabular = u16::from(numeric == FontNumericKeyword::Tabular);
+                style.font_features = Some(
+                    [(*b"tnum", tabular), (*b"pnum", 1 - tabular)]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            if let Some(size) = value
+                .field(fields::FONT_SIZE)
+                .and_then(vm::ValueRef::as_length)
+                .and_then(|length| units.for_font().pixels(length))
+            {
+                style.size = Some(size.max(1.0));
+            }
+            if let Some(slant) = value
+                .field(fields::FONT_STYLE)
+                .and_then(vm::ValueRef::as_u64)
+                .and_then(FontStyleKeyword::from_hash)
+            {
+                style.font_style = Some(match slant {
+                    FontStyleKeyword::Normal => FontStyle::Normal,
+                    FontStyleKeyword::Italic => FontStyle::Italic,
+                });
+            }
+            if let Some(weight) = value.field(fields::FONT_WEIGHT).and_then(span_weight) {
+                style.weight = Some(weight);
+            }
+            // TextSpan has no per-run locale or tracking. Keep the leaf's inherited metrics.
+        } else if let Some(count) = value.len() {
             for field in (0..count).filter_map(|index| value.field(index)) {
-                set_span_style(&mut style, field);
+                legacy_span_style(&mut style, field);
             }
         } else {
-            set_span_style(&mut style, value);
+            legacy_span_style(&mut style, value);
         }
     }
     style
 }
 
-fn set_span_style(style: &mut TextSpan, value: vm::ValueRef<'_>) {
+fn legacy_span_style(style: &mut TextSpan, value: vm::ValueRef<'_>) {
     if let Some(color) = value.as_color() {
         style.color = Some(color);
-    } else if let Some(weight) = value.as_i64().filter(|weight| (1..=1000).contains(weight)) {
-        style.weight = Some(FontWeight::new(weight as f32));
+    } else if let Some(weight) = span_weight(value) {
+        style.weight = Some(weight);
     }
+}
+
+fn span_weight(value: vm::ValueRef<'_>) -> Option<FontWeight> {
+    let weight = value
+        .as_i64()
+        .filter(|weight| (1..=1000).contains(weight))?;
+    Some(FontWeight::new(weight as f32))
 }
 
 pub(super) fn background(style: &mut NodeStyle, value: vm::ValueRef<'_>) {

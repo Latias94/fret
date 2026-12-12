@@ -35,6 +35,7 @@ type Effects = SmallVec<[UiAction; 4]>;
 type Cell = (usize, u8, u16);
 type Values = BTreeMap<Cell, UiValue>;
 type Lenses = BTreeMap<WriteTarget, BTreeMap<SmallVec<[ValueField; 2]>, PathId>>;
+type ThemeScopes = BTreeMap<usize, SmallVec<[u64; 4]>>;
 
 const MAX_OPERATIONS: usize = 1024;
 const MAX_DEPTH: usize = 96;
@@ -102,6 +103,8 @@ struct Image {
     backing: BTreeMap<(usize, u16), PathId>,
     lenses: Lenses,
     frames: RwLock<Vec<Frame>>,
+    theme_scopes: RwLock<ThemeScopes>,
+    inherited_themes: SmallVec<[u64; 4]>,
     environment: RwLock<Option<SurfaceEnvironment>>,
     input_roles: RwLock<Vec<(SmolStr, SeatId)>>,
     presentation_seat: RwLock<SeatId>,
@@ -510,7 +513,7 @@ fn refresh_slots(slots: &mut BTreeMap<u16, UiValue>, source: &BTreeMap<u16, UiVa
 pub(crate) struct BundleEventRoute {
     kind: EventKind,
     node: NodeId,
-    themes: Arc<[u64]>,
+    theme_path: Arc<[usize]>,
     image: Arc<Image>,
     frame: usize,
     handler: usize,
@@ -937,6 +940,8 @@ impl MountedBundle {
             } else {
                 Vec::new()
             }),
+            theme_scopes: RwLock::new(ThemeScopes::new()),
+            inherited_themes: self.inherited_row_themes.iter().rev().copied().collect(),
             environment: RwLock::new(self.environment),
             input_roles: RwLock::new(self.input_roles.clone()),
             presentation_seat: RwLock::new(self.presentation_seat),
@@ -984,6 +989,28 @@ impl MountedBundle {
                 paths.insert(channel.fields.clone(), path);
             }
         }
+        let theme_paths: BTreeMap<_, Arc<[usize]>> = sites
+            .keys()
+            .map(|&index| {
+                let mut path = Vec::new();
+                let scopes = image
+                    .theme_scopes
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let mut cursor = Some(index);
+                while let Some(scope) = cursor {
+                    let current = &self.nodes[scope];
+                    if current.theme_scope.is_some() {
+                        scopes
+                            .entry(scope)
+                            .or_insert_with(|| current.themes.clone());
+                        path.push(scope);
+                    }
+                    cursor = current.theme_parent;
+                }
+                (index, path.into())
+            })
+            .collect();
         let image = Arc::new(image);
         let lifetime = Arc::new(());
         for (retained_index, handlers) in sites {
@@ -1002,18 +1029,11 @@ impl MountedBundle {
                     })
                     .collect::<BTreeMap<_, _>>(),
             );
-            let mut themes = Vec::new();
-            let mut cursor = Some(retained_index);
-            while let Some(current) = cursor.and_then(|idx| self.nodes.get(idx)) {
-                themes.extend(current.themes.iter().rev().copied());
-                cursor = current.theme_parent;
-            }
-            themes.extend(self.inherited_row_themes.iter().rev().copied());
-            let themes: Arc<[u64]> = themes.into();
+            let theme_path = &theme_paths[&retained_index];
             let routes = handlers.into_iter().map(|handler| BundleEventRoute {
                 kind: handler.kind,
                 node: node.node,
-                themes: themes.clone(),
+                theme_path: theme_path.clone(),
                 image: image.clone(),
                 frame: handler.frame,
                 handler: handler.body,
@@ -1183,11 +1203,7 @@ impl MountedBundle {
                     .unwrap_or_else(PoisonError::into_inner),
                 &self.globals,
             );
-            *scope
-                .image
-                .environment
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = self.environment;
+            self.refresh_event_environment();
             *scope
                 .image
                 .input_roles
@@ -1198,6 +1214,29 @@ impl MountedBundle {
                 .presentation_seat
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = self.presentation_seat;
+        }
+    }
+
+    pub(super) fn refresh_event_environment(&self) {
+        if let Some(scope) = self.event_scope.as_ref().filter(|scope| scope.has_handlers) {
+            *scope
+                .image
+                .environment
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = self.environment;
+        }
+    }
+
+    pub(super) fn refresh_event_theme(&self, index: usize) {
+        if let Some(scope) = self.event_scope.as_ref().filter(|scope| scope.has_handlers)
+            && let Some(themes) = scope
+                .image
+                .theme_scopes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&index)
+        {
+            themes.clone_from(&self.nodes[index].themes);
         }
     }
 
@@ -1318,19 +1357,25 @@ impl BundleEventRoute {
             .presentation_seat
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        let themes = self
+            .image
+            .theme_scopes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut script = Script {
             image: &self.image,
             frames: &frames,
             globals: &globals,
             store,
-            tree: Some(tree),
+            tree,
             node: Some(self.node),
-            themes: &self.themes,
+            themes: &themes,
+            theme_path: &self.theme_path,
             environment,
             input_roles: &input_roles,
             presentation_seat,
             event,
-            scratch: UiTree::new(),
+            scratch: Default::default(),
             remaining: MAX_OPERATIONS,
             captures: Values::new(),
             locals: StagedWrites::default(),
@@ -1393,19 +1438,26 @@ impl BundleEventRoute {
             .presentation_seat
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        let themes = self
+            .image
+            .theme_scopes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let tree = UiTree::new();
         let mut before_script = Script {
             image: &self.image,
             frames: &frames,
             globals: &globals,
             store,
-            tree: None,
+            tree: &tree,
             node: None,
-            themes: &self.themes,
+            themes: &themes,
+            theme_path: &self.theme_path,
             environment,
             input_roles: &input_roles,
             presentation_seat,
             event,
-            scratch: UiTree::new(),
+            scratch: Default::default(),
             remaining: MAX_OPERATIONS,
             captures: Values::new(),
             locals: StagedWrites::default(),
@@ -1436,14 +1488,15 @@ struct Script<'a> {
     frames: &'a [Frame],
     globals: &'a BTreeMap<u16, UiValue>,
     store: &'a DataStore,
-    tree: Option<&'a UiTree>,
+    tree: &'a UiTree,
     node: Option<NodeId>,
-    themes: &'a [u64],
+    themes: &'a ThemeScopes,
+    theme_path: &'a [usize],
     environment: Option<SurfaceEnvironment>,
     input_roles: &'a [(SmolStr, SeatId)],
     presentation_seat: SeatId,
     event: &'a AuthoredEvent,
-    scratch: UiTree,
+    scratch: fret_core::runtime::FrameScratchBytes,
     remaining: usize,
     captures: Values,
     locals: StagedWrites,
@@ -1864,18 +1917,17 @@ impl<'a> Script<'a> {
             }
         }
         let rtl = self
-            .tree
-            .zip(self.node)
-            .is_some_and(|(tree, node)| tree.resolved_layout_direction(node) == Direction::Rtl);
+            .node
+            .is_some_and(|node| super::style::layout_direction(self.tree, node) == Direction::Rtl);
         let pseudo = self
-            .tree
-            .zip(self.node)
-            .map_or(0, |(tree, node)| event_pseudo_bits(tree, node));
+            .node
+            .map_or(0, |node| event_pseudo_bits(self.tree, node));
         let input = Inputs {
             image: self.image,
             store: self.store,
             tree: self.tree,
             themes: self.themes,
+            theme_path: self.theme_path,
             frame: slot,
             globals: self.globals,
             environment: self.environment,
@@ -1889,11 +1941,12 @@ impl<'a> Script<'a> {
             cache,
             allow_secret,
         };
-        vm::evaluate_with(
+        self.scratch.reset_frame();
+        vm::evaluate_in_with(
             &self.image.bundle,
             id,
             &input,
-            &mut self.scratch,
+            &mut vm::Scratch::Detached(self.tree, &mut self.scratch),
             |result, scratch| match projection {
                 Projection::Local => result.value().to_owned_value(scratch, allow_secret).ok(),
                 Projection::Host => host_value_with_privacy(
@@ -1953,14 +2006,26 @@ fn host_value_with_privacy(
     host_value_inner(value, fields, tree, depth, None, allow_secret)
 }
 
-pub(super) fn host_value_reusing(
+pub(super) fn controller_value(
     value: vm::ValueRef<'_>,
     fields: &BTreeMap<u16, Vec<SmolStr>>,
     tree: &impl vm::ResolveText,
-    depth: usize,
+    bundle: &FretBundle,
     previous: Option<&UiValue>,
 ) -> Option<UiValue> {
-    host_value_inner(value, fields, tree, depth, previous, false)
+    if value.len() == Some(2)
+        && matches!(
+            bundle.nominal_kind(value.ty()),
+            Some(fret_loader::NominalTypeKind::Tuple | fret_loader::NominalTypeKind::Struct)
+        )
+        && let (Some(x), Some(y)) = (
+            value.field(0).and_then(super::style::number),
+            value.field(1).and_then(super::style::number),
+        )
+    {
+        return Some(UiValue::Vec2([x, y]));
+    }
+    host_value_inner(value, fields, tree, 0, previous, false)
 }
 
 fn host_value_inner(
@@ -2074,8 +2139,9 @@ struct Place {
 struct Inputs<'a> {
     image: &'a Image,
     store: &'a DataStore,
-    tree: Option<&'a UiTree>,
-    themes: &'a [u64],
+    tree: &'a UiTree,
+    themes: &'a ThemeScopes,
+    theme_path: &'a [usize],
     frame: &'a Frame,
     globals: &'a BTreeMap<u16, UiValue>,
     environment: Option<SurfaceEnvironment>,
@@ -2092,7 +2158,13 @@ struct Inputs<'a> {
 
 impl<'a> Inputs<'a> {
     fn token(&self, schema: u16, slot: u16) -> Option<pools::Token> {
-        for &name in self.themes {
+        let names = self
+            .theme_path
+            .iter()
+            .filter_map(|scope| self.themes.get(scope))
+            .flat_map(|themes| themes.iter().rev())
+            .chain(&self.image.inherited_themes);
+        for &name in names {
             if let Some(value) = self
                 .image
                 .pools
@@ -2105,38 +2177,6 @@ impl<'a> Inputs<'a> {
             }
         }
         self.image.pools.value(schema, slot, None)
-    }
-
-    fn builtin(&self, schema: u16, slot: u16) -> Option<vm::Input<'a>> {
-        let env = self.environment;
-        let safe = env.map(|env| env.viewport.safe_area).unwrap_or_default();
-        let number = |n: f32| vm::Input::Bits(f64::from(n).to_bits());
-        let boolean = |value| vm::Input::Bits(u64::from(value));
-        let length = |n: f32| {
-            vm::Input::Bits(u64::from(fret_loader::LEN_TAG_PX) << 32 | u64::from(n.to_bits()))
-        };
-        let reduced_motion = self.tree.is_some_and(UiTree::reduced_motion);
-        Some(match (schema, slot) {
-            (0, 0) => length(env.map_or(0.0, |env| env.viewport.size[0])),
-            (0, 1) => length(env.map_or(0.0, |env| env.viewport.size[1])),
-            (0, 2) => length(safe.top),
-            (0, 3) => length(safe.bottom),
-            (0, 4) => length(if self.rtl { safe.right } else { safe.left }),
-            (0, 5) => length(if self.rtl { safe.left } else { safe.right }),
-            (0, 6) => number(env.map_or(1.0, |env| env.scale)),
-            (0, 7) => number(env.map_or(1.0, |env| env.font_scale)),
-            (0, 8) => boolean(self.rtl),
-            (1, 0) => number(env.map_or(1.0, |env| env.hdr_headroom)),
-            (1, 1) => number(1.0),
-            (1, 2) => boolean(
-                env.and_then(|env| env.reduced_motion)
-                    .unwrap_or(reduced_motion),
-            ),
-            (1, 3) => boolean(env.is_some_and(|env| env.high_contrast)),
-            (1, 4) => boolean(env.is_some_and(|env| env.pointer_coarse)),
-            (1, 5) => length(env.map_or(0.0, |env| env.keyboard_inset())),
-            _ => return None,
-        })
     }
 }
 
@@ -2209,7 +2249,13 @@ impl vm::VmInputs for Inputs<'_> {
                     },
                 ),
                 OP_IS_PROVIDED => vm::Input::Bits(u64::from(frame.provided.contains(&a))),
-                OP_LOAD_TOKEN if a < 2 => self.builtin(a, b)?,
+                OP_LOAD_TOKEN if a < 2 => vm::Input::Bits(crate::environment::builtin_token(
+                    self.environment,
+                    a,
+                    b,
+                    self.rtl,
+                    self.tree.reduced_motion(),
+                )?),
                 OP_LOAD_TOKEN => {
                     let token = self.token(a, b)?;
                     match token.tag {

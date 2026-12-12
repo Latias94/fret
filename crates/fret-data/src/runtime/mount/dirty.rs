@@ -119,6 +119,7 @@ type Edges = SmallVec<[Target; 2]>;
 struct Readers {
     paths: FxHashMap<PathId, Edges>,
     env: Edges,
+    motion_preference: Edges,
     theme: FxHashMap<usize, Edges>,
     tokens: Edges,
     frame: Edges,
@@ -295,7 +296,12 @@ impl Link<'_> {
                         push(&mut self.readers.env, target);
                     }
                 }
-                OP_LOAD_TOKEN if source.a < 2 => push(&mut self.readers.env, target),
+                OP_LOAD_TOKEN if source.a < 2 => {
+                    push(&mut self.readers.env, target);
+                    if (source.a, source.b) == (1, 2) {
+                        push(&mut self.readers.motion_preference, target);
+                    }
+                }
                 OP_LOAD_TOKEN => self.theme(node, target),
                 OP_LOAD_CONTAINER => {
                     if let Some(node) = node {
@@ -639,8 +645,11 @@ impl BranchInputs {
             }
         }
         self.layout = layout;
-        if (self.view.0, self.view.2) != (view.0, view.2) {
+        if self.view.0 != view.0 {
             mark(&self.readers.env);
+        }
+        if self.view.2 != view.2 {
+            mark(&self.readers.motion_preference);
         }
         self.view = view;
         if let Some(locale) = &mut self.locale {
@@ -1292,8 +1301,11 @@ impl Invalidation {
                     self.work.extend(readers);
                 }
             });
-        if (self.view.0, self.view.2) != (view.0, view.2) {
+        if self.view.0 != view.0 {
             self.work.extend(&self.readers.env);
+        }
+        if self.view.2 != view.2 {
+            self.work.extend(&self.readers.motion_preference);
         }
         self.view = view;
         if let Some(current) = &mut self.locale {

@@ -2,14 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(feature = "source")]
-use fret_core::NodeId;
 use fret_core::{
-    UiTree,
+    NodeId, UiTree,
     behaviors::{FocusScope, NavNeighbors, NavTarget},
+    value::NodeKey,
 };
 use fret_loader::{OP_LOAD_TOKEN, blake3_64};
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use super::{BundleError, DataStore, MountedBundle, Retained, mount_error, style, vm};
 use crate::{
@@ -19,7 +19,118 @@ use crate::{
 
 pub(super) type Dependencies = BTreeMap<usize, SmallVec<[usize; 2]>>;
 
+pub(super) struct ScrollReveal {
+    key: SmolStr,
+    occupant: fret_core::OccupantId,
+    pending: bool,
+    searched: Option<(u64, u64)>,
+}
+
 impl MountedBundle {
+    pub(super) fn update_scroll_reveal(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        key: Option<SmolStr>,
+    ) {
+        let Some((key, occupant)) = key.zip(tree.occupant_id(node)) else {
+            self.scroll_reveals.remove(&node);
+            return;
+        };
+        if self
+            .scroll_reveals
+            .get(&node)
+            .is_some_and(|old| old.key == key && old.occupant == occupant)
+        {
+            return;
+        }
+        self.scroll_reveals.insert(
+            node,
+            ScrollReveal {
+                key,
+                occupant,
+                pending: true,
+                searched: None,
+            },
+        );
+    }
+
+    pub(super) fn refresh_scroll_reveals(&mut self, tree: &mut UiTree, store: &DataStore) {
+        let mut requests = std::mem::take(&mut self.scroll_reveals);
+        let revision = (tree.settled_layout_revision(), store.value_revision());
+        requests.retain(|&node, request| {
+            if !request.occupant.is_live_in(tree) {
+                return false;
+            }
+            if !request.pending || request.searched == Some(revision) {
+                return true;
+            }
+            let surface = tree.interaction_root(node);
+            if !tree.has_settled_surface_layout(surface) || !tree.is_available(node) {
+                return true;
+            }
+            request.searched = Some(revision);
+            if let Some(target) = self.scroll_reveal_target(node, &request.key, tree, store) {
+                let _ = tree.scroll_into_view(surface, target);
+                request.pending = false;
+            }
+            true
+        });
+        self.scroll_reveals = requests;
+    }
+
+    fn scroll_reveal_target(
+        &self,
+        scroll: NodeId,
+        key: &str,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Option<NodeId> {
+        let key = NodeKey::decode(key)?;
+        let mut children: SmallVec<[NodeId; 16]> =
+            tree.children(scroll).iter().rev().copied().collect();
+        while let Some(node) = children.pop() {
+            if tree.portal_host(node).is_some() || !tree.is_available(node) {
+                continue;
+            }
+            if tree.bounds(node).is_some()
+                && (tree.key(node).and_then(NodeKey::decode) == Some(key)
+                    || self.item_key_matches(node, key, tree, store))
+            {
+                return Some(node);
+            }
+            children.extend(tree.children(node).iter().rev().copied());
+        }
+        None
+    }
+
+    fn item_key_matches(
+        &self,
+        node: NodeId,
+        key: NodeKey<'_>,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> bool {
+        let Some(index) = self.node_index(node) else {
+            return false;
+        };
+        let Some(prop) = self.nodes[index].props.iter().rev().find(|prop| {
+            self.bundle.string(prop.binding.name) == Some("item_key")
+                && style::gates_pass(self, &prop.guards, store, tree, index)
+        }) else {
+            return false;
+        };
+        let inputs = style::Inputs::app(self, store, Some(prop.instance), Some(index), Some(tree));
+        vm::evaluate_with(
+            &self.bundle,
+            prop.binding.dag,
+            &inputs,
+            tree,
+            |output, tree| style::node_key(output.value(), &self.bundle, tree) == Some(key),
+        )
+        .unwrap_or(false)
+    }
+
     #[cfg(feature = "source")]
     pub(crate) fn collect_closing_layers(
         &self,
@@ -324,6 +435,20 @@ impl MountedBundle {
             .iter()
             .rev()
             .find(|prop| self.bundle.string(prop.binding.name) == Some(name))
+    }
+
+    pub(super) fn portal_bool(
+        &self,
+        index: usize,
+        name: &str,
+        tree: &mut UiTree,
+        store: &DataStore,
+    ) -> Option<bool> {
+        let property = self.nodes[index].props.iter().rev().find(|prop| {
+            self.bundle.string(prop.binding.name) == Some(name)
+                && style::gates_pass(self, &prop.guards, store, tree, index)
+        })?;
+        self.evaluate_directive(property, index, tree, store, |value| value.as_bool())
     }
 
     pub(super) fn evaluate_directive<T>(

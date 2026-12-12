@@ -1927,6 +1927,7 @@ impl MountedBundle {
         self.release_preview_paint(tree);
         // Staging registrations belong to the staging tree, even when its IDs match live IDs.
         candidate.queries.clear_staging_scopes();
+        candidate.scroll_reveals = std::mem::take(&mut self.scroll_reveals);
         candidate.closing_layers = plan.closing_layers;
         let reset_sessions = plan.reset_sessions;
         let window_nodes = plan.window_nodes;

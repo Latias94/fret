@@ -35,7 +35,10 @@ pub(super) fn wrapped_controller(
 
 fn wrapper_name<'a>(bundle: &'a FretBundle, owner: &rom::Owner) -> Option<&'a str> {
     let (_, wraps) = owner.children(0).find(|(_, node)| node.tag == rom::WRAPS)?;
-    bundle.string(wraps.symbol)?.strip_prefix("headless::")
+    bundle
+        .string(wraps.symbol)?
+        .rsplit_once("::")
+        .map(|(_, name)| name)
 }
 
 fn protocol_name_matches(tag: &str, controller: &str) -> bool {

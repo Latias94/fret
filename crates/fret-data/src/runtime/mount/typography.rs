@@ -1,26 +1,34 @@
 //! Projection of the ABI's inheritable text metrics and leaf-only glyph paints.
 
 use fret_core::{
-    layout::{Length, ViewportMetrics},
+    layout::Length,
     runtime::{LayoutNodeFlags as Flags, MetricField::Literal, TextMetrics},
     text::{Alignment, FontStyle, OverflowWrap, TextShadow, TextStroke},
 };
-use fret_loader::{LEN_TAG_STATIC_CALC, SafeBytes, SectionKind, TextStyleTokenSlots, blake3_64};
+use fret_loader::{
+    LEN_TAG_STATIC_CALC, SafeBytes, SectionKind, TextStyleTokenSlots, blake3_64,
+    schema::BuiltinProp,
+};
 use smol_str::SmolStr;
 
-use super::{FretBundle, pools, rom::Binding, style::Inputs, vm};
+use super::{
+    FretBundle, pools,
+    rom::Binding,
+    style::{Inputs, PixelUnits},
+    vm,
+};
 
-const NAMES: [&str; 10] = [
-    "font_family",
-    "font_size",
-    "font_weight",
-    "line_height",
-    "text_align",
-    "font_style",
-    "font_numeric",
-    "letter_spacing",
-    "lang",
-    "overflow_wrap",
+const METRICS: [BuiltinProp; 10] = [
+    BuiltinProp::FontFamily,
+    BuiltinProp::FontSize,
+    BuiltinProp::FontWeight,
+    BuiltinProp::LineHeight,
+    BuiltinProp::TextAlign,
+    BuiltinProp::FontStyle,
+    BuiltinProp::FontNumeric,
+    BuiltinProp::LetterSpacing,
+    BuiltinProp::Lang,
+    BuiltinProp::OverflowWrap,
 ];
 const ALIGNMENTS: [Alignment; 6] = [
     Alignment::Start,
@@ -47,6 +55,7 @@ impl Typography {
         binding: Binding,
         input: &Inputs<'_>,
         tree: &mut vm::Scratch<'_>,
+        units: PixelUnits,
     ) -> bool {
         if binding.pool != 5 {
             return false;
@@ -58,7 +67,7 @@ impl Typography {
             let [provenance, detail, _, _, a, b, c, d] = *raw;
             let bits = u32::from_le_bytes([a, b, c, d]);
             match provenance {
-                1 => self.literal(index, u32::from(detail), bits, bundle, input, tree),
+                1 => self.literal(index, u32::from(detail), bits, bundle, units, tree),
                 2 | 3 => {
                     let Some((token, image, pools)) = input.token((bits >> 16) as u16, bits as u16)
                     else {
@@ -69,7 +78,7 @@ impl Typography {
                             && let Some(style) = pools.text_styles.get(token.words[0] as usize)
                             && let Some((unit, bits)) = style_member(*style, detail)
                         {
-                            self.literal(index, unit, bits, image, input, tree);
+                            self.literal(index, unit, bits, image, units, tree);
                         }
                     } else {
                         match (index, token.tag) {
@@ -79,22 +88,22 @@ impl Typography {
                                 token.words[1],
                                 token.words[0],
                                 image,
-                                input,
+                                units,
                                 tree,
                             ),
                             (2, 3) if token.bits() <= 1000 => {
-                                self.literal(index, 0, token.words[0], image, input, tree)
+                                self.literal(index, 0, token.words[0], image, units, tree)
                             }
                             (3, 5) => self.literal(
                                 index,
                                 0,
                                 (f64::from_bits(token.bits()) as f32).to_bits(),
                                 image,
-                                input,
+                                units,
                                 tree,
                             ),
                             (4 | 5 | 6 | 9, 11) => {
-                                self.literal(index, 0, token.words[0], image, input, tree)
+                                self.literal(index, 0, token.words[0], image, units, tree)
                             }
                             _ => {}
                         }
@@ -142,13 +151,13 @@ impl Typography {
         unit: u32,
         bits: u32,
         bundle: &FretBundle,
-        input: &Inputs<'_>,
+        units: PixelUnits,
         tree: &mut vm::Scratch<'_>,
     ) {
         let flag = match index {
             0 => return self.name(index, bundle.font_family(bits), tree),
             1 | 7 => {
-                let Some(length) = metric_length(bundle, unit, bits, input) else {
+                let Some(length) = metric_length(bundle, unit, bits, units) else {
                     return;
                 };
                 if index == 1 {
@@ -212,21 +221,21 @@ impl Typography {
 
     pub(super) fn evaluated(
         &mut self,
-        name: &str,
+        prop: BuiltinProp,
         value: vm::ValueRef<'_>,
         bundle: &FretBundle,
-        input: &Inputs<'_>,
+        units: PixelUnits,
         tree: &mut vm::Scratch<'_>,
     ) {
-        if name == "text_style" {
-            for (index, name) in NAMES.iter().enumerate().filter(|(index, _)| *index != 4) {
+        if prop == BuiltinProp::TextStyle {
+            for (index, &prop) in METRICS.iter().enumerate().filter(|(index, _)| *index != 4) {
                 if let Some(value) = value.field(index - usize::from(index > 4)) {
-                    self.evaluated(name, value, bundle, input, tree);
+                    self.evaluated(prop, value, bundle, units, tree);
                 }
             }
             return;
         }
-        let Some(index) = NAMES.iter().position(|n| *n == name) else {
+        let Some(index) = METRICS.iter().position(|&metric| metric == prop) else {
             return;
         };
         let variant = |names: &[&str]| {
@@ -252,7 +261,13 @@ impl Typography {
                 let Some(length) = value.as_length() else {
                     return;
                 };
-                if let Some(length) = length.to_core(vm::VmInputs::density(input)) {
+                let projected = match length.to_core(units.density) {
+                    Some(Length::Percent(_)) | None => {
+                        units.for_font().pixels(length).map(Length::Px)
+                    }
+                    length => length,
+                };
+                if let Some(length) = projected {
                     if index == 1 {
                         self.metrics.font_size = Literal(length);
                         self.overrides.insert(Flags::OVERRIDE_FONT_SIZE);
@@ -272,7 +287,7 @@ impl Typography {
             _ => None,
         };
         if let Some(bits) = pair {
-            self.literal(index, 0, bits, bundle, input, tree);
+            self.literal(index, 0, bits, bundle, units, tree);
         }
     }
 }
@@ -315,35 +330,31 @@ fn style_member(style: TextStyleTokenSlots, member: u8) -> Option<(u32, u32)> {
     })
 }
 
-fn metric_length(bundle: &FretBundle, unit: u32, bits: u32, input: &Inputs<'_>) -> Option<Length> {
-    let density = vm::VmInputs::density(input);
+fn metric_length(bundle: &FretBundle, unit: u32, bits: u32, units: PixelUnits) -> Option<Length> {
+    let units = units.for_font();
+    let density = units.density;
     if unit != LEN_TAG_STATIC_CALC {
-        return pools::length(u64::from(unit) << 32 | u64::from(bits), density);
+        let length = pools::length(u64::from(unit) << 32 | u64::from(bits), density)?;
+        return if matches!(length, Length::Percent(_)) {
+            units.core_pixels(length).map(Length::Px)
+        } else {
+            Some(length)
+        };
     }
     let mut reader = super::rom::Reader::new(bundle.section(SectionKind::SizingAndCalcPool)?);
     let clamps = reader.record(16).ok()?.u32_le(0)?;
     reader.take(clamps as usize, 24).ok()?;
-    let viewport = vm::VmInputs::viewport(input).unwrap_or_else(|| ViewportMetrics::new([0.0; 2]));
     for index in 0..=bits {
         let count = reader.record(4).ok()?.u8_at(0)?;
         let terms = reader.take(usize::from(count), 8).ok()?;
         if index == bits {
-            let [w, h] = viewport.size;
             let mut total = 0.0;
             for term in terms.0.as_chunks::<8>().0 {
                 let raw = SafeBytes(term);
-                total += match pools::length(
+                total += units.core_pixels(pools::length(
                     u64::from(raw.u32_le(0)?) << 32 | u64::from(raw.u32_le(4)?),
                     density,
-                )? {
-                    Length::Px(n) => n,
-                    Length::Rem(n) => n * viewport.root_font_size,
-                    Length::Vw(n) => n * w / 100.0,
-                    Length::Vh(n) => n * h / 100.0,
-                    Length::Vmin(n) => n * w.min(h) / 100.0,
-                    Length::Vmax(n) => n * w.max(h) / 100.0,
-                    _ => return None,
-                };
+                )?)?;
             }
             return total.is_finite().then_some(Length::Px(total));
         }

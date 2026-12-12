@@ -433,17 +433,6 @@ impl MountedBundle {
         }))
     }
 
-    fn portal_bool(
-        &self,
-        index: usize,
-        name: &str,
-        tree: &mut UiTree,
-        store: &DataStore,
-    ) -> Option<bool> {
-        let property = self.directive_property(&self.nodes[index], name)?;
-        self.evaluate_directive(property, index, tree, store, |value| value.as_bool())
-    }
-
     fn portal_anatomy(
         &self,
         index: usize,
@@ -561,7 +550,7 @@ fn layer_kind(hash: u64) -> LayerKind {
 }
 
 fn anchor_placement(hash: Option<u64>) -> AnchorPlacement {
-    const PLACEMENTS: [(&[u8], AnchorPlacement); 12] = [
+    const PLACEMENTS: [(&[u8], AnchorPlacement); 16] = [
         (b"top_start", AnchorPlacement::TopStart),
         (b"top", AnchorPlacement::Top),
         (b"top_end", AnchorPlacement::TopEnd),
@@ -569,11 +558,15 @@ fn anchor_placement(hash: Option<u64>) -> AnchorPlacement {
         (b"bottom", AnchorPlacement::Bottom),
         (b"bottom_end", AnchorPlacement::BottomEnd),
         (b"start_start", AnchorPlacement::StartStart),
+        (b"start_top", AnchorPlacement::StartStart),
         (b"start", AnchorPlacement::Start),
         (b"start_end", AnchorPlacement::StartEnd),
+        (b"start_bottom", AnchorPlacement::StartEnd),
         (b"end_start", AnchorPlacement::EndStart),
+        (b"end_top", AnchorPlacement::EndStart),
         (b"end", AnchorPlacement::End),
         (b"end_end", AnchorPlacement::EndEnd),
+        (b"end_bottom", AnchorPlacement::EndEnd),
     ];
     PLACEMENTS
         .into_iter()

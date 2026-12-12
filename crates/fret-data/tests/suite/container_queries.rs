@@ -457,3 +457,44 @@ export component Main() {
         assert_eq!([bounds.width, bounds.height], [size, size]);
     }
 }
+
+#[test]
+fn query_layout_aligns_both_axes_and_non_layout_properties_read_container_width() {
+    let bundle = app(r##"@fret(1)
+export component Main() {
+    col(w: 200px, h: 150px) @container(axis: .inline) {
+        row &row(w: 120px, h: 50px) {
+            when container.w >= 100px { align_x: .end; align_y: .center }
+            frame &row_child(size: 10px)
+        }
+        col &col(w: 120px, h: 50px) {
+            when container.w >= 100px { align_x: .end; align_y: .center; pad: 1rem + 2px }
+            frame &col_child(size: 10px)
+        }
+        frame &paint(size: 50px) {
+            when container.w >= 100px { bg: #fff; radius: container.w / 20; opacity: 0.75 }
+        }
+    }
+}
+"##);
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let view = ViewportMetrics::new([200.0, 150.0]);
+    tree.layout(LayoutPass::new(view));
+    mount.flush(&mut tree, &mut store).unwrap();
+    tree.layout(LayoutPass::new(view));
+
+    let bounds = |name| tree.bounds(mount.named_node(name).unwrap()).unwrap();
+    let row = bounds("row");
+    let row_child = bounds("row_child");
+    assert_eq!([row_child.x - row.x, row_child.y - row.y], [110.0, 20.0]);
+    let col = bounds("col");
+    let col_child = bounds("col_child");
+    assert_eq!([col_child.x - col.x, col_child.y - col.y], [92.0, 20.0]);
+    let style = tree.style(mount.named_node("paint").unwrap()).unwrap();
+    assert_eq!(style.background, Color::WHITE);
+    assert_eq!(style.opacity, 0.75);
+    assert_eq!(style.corners, Corners::all(10.0));
+}

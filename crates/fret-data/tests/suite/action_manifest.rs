@@ -300,6 +300,45 @@ export component Main() { Wrapper &wrapper(label: "caller") }
 }
 
 #[test]
+fn unnamed_slot_bindings_reach_a_bare_component_emit() {
+    let source = r#"@fret(1)
+context heading: String = "fallback"
+action report(String) = "ui.report"
+component Shell() { col { slot } }
+component Choice(label: String) {
+    event chosen(String)
+    button(key: "choose") { on click => emit chosen(label) }
+}
+export component Main() {
+    Shell() {
+        let label: String = "projected"
+        provide heading: label
+        consume heading as caption
+        Choice(label: caption) { on chosen(value) => emit report(value) }
+    }
+}
+"#;
+    let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = module
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    let choose = tree.find_by_key(mount.root(), "choose").unwrap();
+    assert!(tree.trigger(choose, &EventKind::Click, ChangeSource::Programmatic));
+    let actions: Vec<_> = store
+        .publish_frame(&mut tree, [&mut mount])
+        .unwrap()
+        .into_actions()
+        .collect();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { action, payload: Some(payload), .. }]
+        if store.action_interner().resolve(*action) == Some("ui.report")
+            && payload == &UiValue::from("projected")),
+        "{actions:?}"
+    );
+}
+
+#[test]
 fn nested_slots_and_component_events_preserve_typed_payload_arguments() {
     let source = r#"@fret(1)
 action publish(value: String) = "ui.projected"

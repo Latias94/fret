@@ -937,7 +937,20 @@ pub(super) struct Override {
     pub(super) part: (u64, u64),
     pub(super) caps: u8,
     pub(super) peak: u8,
+    pub(super) guards: BTreeMap<u32, OverrideGuard>,
     pub(super) owner: Owner,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OverrideGuard {
+    required: u16,
+    forbidden: u16,
+}
+
+impl OverrideGuard {
+    pub(super) fn matches(self, pseudo: u16) -> bool {
+        pseudo & self.required == self.required && pseudo & self.forbidden == 0
+    }
 }
 
 pub(super) fn overrides(bundle: &FretBundle) -> Result<Vec<Override>, LoadError> {
@@ -956,15 +969,26 @@ pub(super) fn overrides(bundle: &FretBundle) -> Result<Vec<Override>, LoadError>
         if peak > 4 || usize::from(peak) > tracks || (tracks != 0 && peak == 0) {
             return Err(LoadError::ModPolicyOrBoundsViolation);
         }
+        let mut guards = BTreeMap::new();
         for b in reader.take(r.count(20)?, 8)?.0.as_chunks::<8>().0 {
             let b = SafeBytes(b);
-            if (b.short(0)? | b.short(2)?) >= (1 << 15)
-                || bundle.dag(b.word(4)?).is_none_or(|dag| {
+            let required = b.short(0)?;
+            let forbidden = b.short(2)?;
+            let dag = b.word(4)?;
+            if (required | forbidden) >= (1 << 15)
+                || bundle.dag(dag).is_none_or(|dag| {
                     dag.owner != owner_id || dag.result_ty != fret_loader::TY_BOOL_ID
                 })
             {
                 return Err(INVALID);
             }
+            guards.insert(
+                dag,
+                OverrideGuard {
+                    required,
+                    forbidden,
+                },
+            );
         }
         let tracks = read_tracks(&mut reader, tracks, BundleRole::Mod)?;
         let mut owner = Owner::read(
@@ -993,6 +1017,7 @@ pub(super) fn overrides(bundle: &FretBundle) -> Result<Vec<Override>, LoadError>
             part: (r.quad(0)?, r.quad(8)?),
             caps,
             peak,
+            guards,
             owner,
         });
     }

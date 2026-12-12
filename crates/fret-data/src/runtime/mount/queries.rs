@@ -222,7 +222,8 @@ impl Queries {
         for declaration in &subscriber.declarations {
             let prop = &node.props[declaration.property];
             let name = mount.bundle.string(prop.binding.name).unwrap_or_default();
-            let native = declaration.conjunction_host.is_some() && style::is_query_layout(name);
+            let native =
+                declaration.conjunction_host.is_some() && style::is_query_layout(name, &node.tag);
             alignment |= native && matches!(name, "align_x" | "align_y");
             if native {
                 link(prop.instance, prop.binding.dag);
@@ -282,7 +283,7 @@ impl Queries {
             let subscriber = self.subscribers.get(&index).ok_or(rom::INVALID)?;
             let present = tree.kind(node.node).is_some() && !tree.is_exiting_snapshot(node.node);
             let layouts = if present {
-                subscriber.layouts(mount, tree, store, index, view, density)
+                subscriber.layouts(mount, tree, store, index, density)
             } else {
                 SmallVec::new()
             };
@@ -352,7 +353,6 @@ impl Subscriber {
         tree: &mut UiTree,
         store: &DataStore,
         index: usize,
-        view: ViewportMetrics,
         density: f32,
     ) -> SmallVec<[ContainerQueryLayout; 4]> {
         let node = &mount.nodes[index];
@@ -363,13 +363,16 @@ impl Subscriber {
                 .unwrap_or_default()
         };
         // The ordinary projection owns partial padding, whose edges cascade independently.
-        let partial_padding = self
-            .declarations
-            .iter()
-            .any(|declaration| name(declaration).starts_with("pad_"));
+        let partial_padding = node.props.iter().any(|prop| {
+            mount
+                .bundle
+                .string(prop.binding.name)
+                .is_some_and(|name| name.starts_with("pad_"))
+        });
         let mut base = None;
         let mut normal_axes = 0;
         let mut size_declared = false;
+        let mut normal_padding = partial_padding;
         let mut layouts: SmallVec<[ContainerQueryLayout; 4]> = self
             .declarations
             .iter()
@@ -377,7 +380,7 @@ impl Subscriber {
                 let prop = &node.props[declaration.property];
                 let name = name(declaration);
                 let layout = if declaration.conjunction_host.is_some()
-                    && style::is_query_layout(name)
+                    && style::is_query_layout(name, &node.tag)
                     && !(partial_padding && matches!(name, "pad" | "padding"))
                     && !mount.caller_styles.contains_key(&index)
                     && prop.binding.taint == TAINT_PUBLIC
@@ -396,15 +399,7 @@ impl Subscriber {
                         prop.binding.dag,
                         &inputs,
                         tree,
-                        |output, _| {
-                            style::container_layout(
-                                base,
-                                name,
-                                output.value(),
-                                density,
-                                view.root_font_size,
-                            )
-                        },
+                        |output, _| style::container_layout(base, name, output.value(), density),
                     )
                     .unwrap_or_default()
                 } else {
@@ -413,6 +408,7 @@ impl Subscriber {
                 size_declared |= name == "size";
                 if layout == ContainerQueryLayout::default() {
                     normal_axes |= size_axes(name);
+                    normal_padding |= matches!(name, "pad" | "padding");
                 }
                 layout
             })
@@ -424,6 +420,11 @@ impl Subscriber {
                 if size_axes(name(declaration)) & normal_axes != 0 {
                     *layout = ContainerQueryLayout::default();
                 }
+            }
+        }
+        if normal_padding {
+            for layout in &mut layouts {
+                layout.padding = None;
             }
         }
         layouts

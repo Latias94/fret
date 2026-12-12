@@ -58,7 +58,7 @@ action modifier() = "hud.modifier"
 action cast() = "hud.cast"
 export component Main() {
     rich_text &combo(t("hud-combo", inline: { cast: input_prompt(cast, seat: .pilot), modifier: input_prompt(modifier, seat: .pilot) }))
-    rich_text &glossary(rich([span("施放", weight: 700)]))
+    rich_text &glossary(rich([span("施放", font_weight: 700)]))
 }
 "#);
     let bundle = FretBundle::compile_package(&fs, "", None, &CompileOptions::default()).unwrap();

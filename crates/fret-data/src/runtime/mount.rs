@@ -636,7 +636,7 @@ impl BundleEffects {
         let name = bundle.string(binding.name).ok_or(INVALID)?;
         match name {
             "isolation" => self.isolation |= may_enable("auto"),
-            "blend_mode" => self.isolation |= may_enable("src_over"),
+            "blend_mode" => self.isolation |= may_enable("normal"),
             "opacity" => {
                 self.fade |= constant()
                     .is_none_or(|(ty, bits)| ty != TY_NUMBER_ID || f64::from_bits(bits) < 1.0)
@@ -854,6 +854,7 @@ pub struct MountedBundle {
     properties: FxHashMap<NodeId, Vec<inspection::PropertySample>>,
     property_scratch: Vec<inspection::PropertySample>,
     computed_styles: style::ComputedStyles,
+    scroll_reveals: BTreeMap<NodeId, overlay::ScrollReveal>,
     control_properties: FxHashMap<NodeId, Vec<inspection::ControlProperty>>,
     preview_properties: BTreeMap<NodeId, Vec<inspection::PropertySample>>,
     preview_paint: Vec<fret_core::MotionSampleLease>,
@@ -1180,6 +1181,7 @@ impl FretBundle {
             properties: FxHashMap::default(),
             property_scratch: Vec::new(),
             computed_styles: Default::default(),
+            scroll_reveals: BTreeMap::new(),
             control_properties: FxHashMap::default(),
             preview_properties: BTreeMap::new(),
             preview_paint: Vec::new(),
@@ -1863,6 +1865,12 @@ impl MountedBundle {
         self.environment = Some(environment);
     }
 
+    fn sync_surface_environment(&mut self, tree: &UiTree, store: &DataStore, surface: NodeId) {
+        if let Some(environment) = store.surface_environment(tree.id(), surface) {
+            self.environment = Some(environment);
+        }
+    }
+
     fn site_seat(&self, index: usize) -> fret_core::SeatId {
         self.nodes[index]
             .input_role
@@ -1920,6 +1928,7 @@ impl MountedBundle {
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
         let surface = self.sandbox_presentation_surface(tree);
+        self.sync_surface_environment(tree, store, surface);
         let prepared = self.prepare_structure(
             tree,
             store,
@@ -1952,6 +1961,7 @@ impl MountedBundle {
     ) -> Result<(), BundleError> {
         self.check_owner(tree, store)?;
         let surface = self.sandbox_presentation_surface(tree);
+        self.sync_surface_environment(tree, store, surface);
         let mut dormant = None;
         for _ in 0..96 {
             let prepared = self.prepare_structure(
@@ -2049,6 +2059,7 @@ impl MountedBundle {
         self.refresh_virtual_geometry(tree, store)?;
         self.refresh_dirty(tree, store)?;
         self.refresh_dirty_effects(tree, store)?;
+        self.refresh_event_environment();
         self.publish_motion_faults(store);
         Ok(())
     }

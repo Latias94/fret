@@ -31,6 +31,43 @@ fn layout(tree: &mut UiTree, root: fret_core::NodeId) {
 }
 
 #[test]
+fn native_portal_uses_authored_blur_and_wheel_dismissal() {
+    let source = r#"@fret(1)
+extern readonly dismiss: Bool = "dismiss"
+export component Main() {
+    stack &panel(size: 100px) @portal_host(space: .local, clip: .panel, modal: .local) {
+        frame &overlay(size: 16px, layer: .popover, dismiss_on_wheel: true) @portal(to: &panel) {
+            when (dismiss) { dismiss_on_blur: true }
+        }
+    }
+}
+"#;
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let dismiss = store.path("dismiss");
+    assert!(store.set(dismiss, false.into()));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let overlay = mount.named_node("overlay").unwrap();
+    layout(&mut tree, mount.root());
+    for blur in [true, false, true] {
+        assert!(store.set(dismiss, blur.into()));
+        mount.flush(&mut tree, &mut store).unwrap();
+        let layer = tree
+            .surface_layers(mount.root())
+            .find(|layer| layer.root == overlay)
+            .unwrap();
+        assert_eq!(layer.dismiss_on_blur, blur);
+        assert!(layer.dismiss_on_wheel);
+    }
+}
+
+#[test]
 fn resident_portal_parks_with_its_conditional_anchor_and_reopens() {
     let program = parse_blueprint(
         r#"@fret(1)
@@ -122,12 +159,12 @@ fn logical_portal_placements_project_all_sides_and_alignments() {
         ("bottom_start", Side::Below, Align::Start, [80.0, 90.0]),
         ("bottom", Side::Below, Align::Center, [95.0, 90.0]),
         ("bottom_end", Side::Below, Align::End, [110.0, 90.0]),
-        ("start_start", Side::Left, Align::Start, [70.0, 60.0]),
+        ("start_top", Side::Left, Align::Start, [70.0, 60.0]),
         ("start", Side::Left, Align::Center, [70.0, 70.0]),
-        ("start_end", Side::Left, Align::End, [70.0, 80.0]),
-        ("end_start", Side::Right, Align::Start, [120.0, 60.0]),
+        ("start_bottom", Side::Left, Align::End, [70.0, 80.0]),
+        ("end_top", Side::Right, Align::Start, [120.0, 60.0]),
         ("end", Side::Right, Align::Center, [120.0, 70.0]),
-        ("end_end", Side::Right, Align::End, [120.0, 80.0]),
+        ("end_bottom", Side::Right, Align::End, [120.0, 80.0]),
     ];
     let portals = cases.map(|(name, ..)| {
         format!(
@@ -304,7 +341,7 @@ export component Main() {
     let expected = Rect::new(24.0, 30.0, 10.0, 10.0);
     assert_eq!(tree.layer_placement(overlay).unwrap().bounds, expected);
 
-    let revised = source.replace("placement: .bottom_start", "placement: .end_end");
+    let revised = source.replace("placement: .bottom_start", "placement: .end_bottom");
     patch_blueprint(
         &mut tree,
         &mut store,

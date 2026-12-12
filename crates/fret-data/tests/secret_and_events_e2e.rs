@@ -100,15 +100,17 @@ tokens Metrics {
 theme boost for Metrics {
     step = 17
 }
-action snapshot(step: Int, width: Number, reduced: Bool, text: String) = "snapshot"
+action snapshot(step: Int, width: Number, reduced: Bool, white: Number, text: String) = "snapshot"
 export component Main() {
-    col(w: 200px, h: 100px) @theme(apply: boost) {
+    out white: Number = $env.sdr_white_scale
+    col(w: 200px, h: 100px) @theme(apply: $env.prefers_high_contrast ? Metrics : boost) {
         row(key: "go", w: 100px, h: 32px) {
             on click => {
                 emit snapshot(
                     step: $Metrics.step,
                     width: $view.w / 1px,
                     reduced: $env.prefers_reduced_motion,
+                    white: $env.sdr_white_scale,
                     text: t("hello", args: { who: "Fret" })
                 )
             }
@@ -137,24 +139,35 @@ export component Main() {
         )
         .expect("mount event VM bundle");
     let go = tree.find_by_key(mounted.root(), "go").unwrap();
-    assert!(tree.trigger(go, &EventKind::Click, ChangeSource::Programmatic));
-    let actions: Vec<_> = store
-        .publish_frame(&mut tree, [])
-        .unwrap()
-        .into_actions()
-        .collect();
-    mounted.flush(&mut tree, &mut store).unwrap();
-    let Some(UiAction::Trigger {
-        payload: Some(UiValue::Object(map)),
-        ..
-    }) = actions.first()
-    else {
-        panic!("expected snapshot object action, got {actions:?}");
-    };
-    assert_eq!(map.get("step"), Some(&UiValue::I64(17)));
-    assert_eq!(map.get("width"), Some(&UiValue::F64(640.0)));
-    assert_eq!(map.get("reduced"), Some(&UiValue::Bool(true)));
-    assert_eq!(map.get("text"), Some(&UiValue::from("Hello Fret!")));
+    for (width, white, high_contrast, step) in [(640.0, 1.0, false, 17), (800.0, 1.75, true, 5)] {
+        let mut env = env;
+        env.viewport.size[0] = width;
+        env.sdr_white_scale = white;
+        env.high_contrast = high_contrast;
+        store.set_surface_environment(&tree, mounted.root(), env);
+        mounted.flush(&mut tree, &mut store).unwrap();
+        assert_eq!(mounted.output(0), Some(&UiValue::F64(f64::from(white))));
+        assert!(tree.trigger(go, &EventKind::Click, ChangeSource::Programmatic));
+        let actions: Vec<_> = store
+            .publish_frame(&mut tree, [])
+            .unwrap()
+            .into_actions()
+            .collect();
+        let [
+            UiAction::Trigger {
+                payload: Some(UiValue::Object(map)),
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected snapshot object action, got {actions:?}");
+        };
+        assert_eq!(map.get("step"), Some(&UiValue::I64(step)));
+        assert_eq!(map.get("width"), Some(&UiValue::F64(f64::from(width))));
+        assert_eq!(map.get("reduced"), Some(&UiValue::Bool(true)));
+        assert_eq!(map.get("white"), Some(&UiValue::F64(f64::from(white))));
+        assert_eq!(map.get("text"), Some(&UiValue::from("Hello Fret!")));
+    }
 }
 
 #[test]

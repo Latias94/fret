@@ -1030,3 +1030,42 @@ export component Main() {
         assert!(!tree.animation_running(panel));
     }
 }
+
+#[test]
+fn fractional_iterations_stop_at_the_fraction_in_playback_direction() {
+    let bundle = FretBundle::compile_single_module(
+        r#"@fret(1)
+keyframes fade { from { opacity: 0.25 } to { opacity: 0.75 } }
+export component Main() {
+    col {
+        row &zero @animation(frames: fade, track: "zero", duration: 1s, iterations: 0.0, fill: .forwards, curve: .linear)
+        row &half @animation(frames: fade, track: "half", duration: 1s, iterations: 0.5, fill: .forwards, curve: .linear)
+        row &repeat @animation(frames: fade, track: "repeat", duration: 1s, iterations: 1.5, fill: .forwards, curve: .linear)
+        row &alternate @animation(frames: fade, track: "alternate", duration: 1s, iterations: 1.5, direction: .alternate, fill: .forwards, curve: .linear)
+    }
+}
+"#,
+    ).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let mut mount = bundle
+        .mount("Main", &mut tree, &mut store, BundleMountOptions::default())
+        .unwrap();
+    let [zero, half, repeat, alternate] =
+        ["zero", "half", "repeat", "alternate"].map(|name| mount.named_node(name).unwrap());
+
+    assert!(!tree.animation_running(zero));
+    assert_eq!(opacity(&tree, zero), 0.25);
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(opacity(&tree, half), 0.5);
+    assert!(!tree.animation_running(half));
+    assert!(tree.tick_animations(0.75));
+    assert!((opacity(&tree, repeat) - 0.375).abs() < 1e-6);
+    assert!((opacity(&tree, alternate) - 0.625).abs() < 1e-6);
+
+    tree.set_reduced_motion(true);
+    mount.flush(&mut tree, &mut store).unwrap();
+    for node in [half, repeat, alternate] {
+        assert_eq!(opacity(&tree, node), 0.5);
+        assert!(!tree.animation_running(node));
+    }
+}

@@ -8,7 +8,7 @@ use fret_core::{
 };
 use fret_loader::{
     BG_IMAGE_TEMPLATE_LEN, GRADIENT_TEMPLATE_LEN, OP_LOAD_TOKEN, SafeBytes, SectionKind,
-    TAINT_PUBLIC,
+    TAINT_PUBLIC, schema::BuiltinProp,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -655,60 +655,11 @@ impl MountedBundle {
 
 // These values project appearance without rebinding a node's routes or identity.
 fn presentation_property(name: &str) -> bool {
-    matches!(
-        name,
-        "bg" | "color"
-            | "border_color"
-            | "tint"
-            | "opacity"
-            | "w"
-            | "h"
-            | "size"
-            | "pad"
-            | "pad_x"
-            | "pad_y"
-            | "padding"
-            | "gap"
-            | "gap_x"
-            | "gap_y"
-            | "row_gap"
-            | "column_gap"
-            | "margin"
-            | "radius"
-            | "border"
-            | "border_width"
-            | "text"
-            | "content"
-            | "font_size"
-            | "font_family"
-            | "font_weight"
-            | "letter_spacing"
-            | "line_height"
-            | "text_style"
-            | "font_style"
-            | "font_numeric"
-            | "text_align"
-            | "lang"
-            | "overflow_wrap"
-            | "text_stroke"
-            | "text_shadow"
-            | "max_lines"
-            | "truncate"
-            | "visible_chars"
-            | "visible_ratio"
-            | "visible_chars_mode"
-            | "text_effect"
-            | "x"
-            | "y"
-            | "rotate"
-            | "scale"
-            | "scale_x"
-            | "scale_y"
-            | "pivot"
-            | "skin"
-            | "@transition:duration"
-            | "@transition:curve"
-    )
+    let prop = BuiltinProp::from_name(name);
+    prop.is_some_and(BuiltinProp::is_presentation_only)
+        // The staged projector also expands skin calls and renders plain text.
+        || matches!(prop, Some(BuiltinProp::Skin | BuiltinProp::Text | BuiltinProp::Content))
+        || matches!(name, "@transition:duration" | "@transition:curve")
 }
 
 fn changed_dags(old: &FretBundle, next: &FretBundle, relink: bool) -> Option<SmallVec<[u32; 8]>> {
