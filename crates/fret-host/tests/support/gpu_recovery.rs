@@ -658,10 +658,17 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
 
 #[test]
 fn injected_device_keeps_its_callbacks_and_destruction_is_quiet() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let Some(config) = shared_device() else {
         return;
     };
     let errors = Arc::clone(&config.errors);
+    let woke = Arc::new(AtomicBool::new(false));
+    let woke_flag = Arc::clone(&woke);
+    errors.attach(Arc::new(move |_, _, _| {
+        woke_flag.store(true, Ordering::Release);
+    }));
     let observer = Arc::clone(&errors);
     let device = config.device.clone();
     let (tx, rx) = mpsc::channel();
@@ -677,8 +684,9 @@ fn injected_device_keeps_its_callbacks_and_destruction_is_quiet() {
         rx.recv_timeout(TIMEOUT).unwrap(),
         wgpu::DeviceLostReason::Destroyed
     );
-    assert!(!errors.is_lost());
+    assert!(errors.is_lost());
     assert!(errors.latest().is_none());
+    assert!(!woke.load(Ordering::Acquire));
 }
 
 #[test]
