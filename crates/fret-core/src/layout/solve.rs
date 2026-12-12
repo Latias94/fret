@@ -970,7 +970,7 @@ type GutterChanges = FxHashMap<NodeId, [bool; 2]>;
 type Measure<'a> =
     dyn FnMut(LayoutInput, NodeId, &Style, &dyn Fn(CalcHandle, f32) -> f32) -> LayoutOutput + 'a;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct RevealBox {
     pub(super) size: Size<f32>,
     padding: Edges<f32>,
@@ -1573,14 +1573,15 @@ impl Solve<'_> {
             let calc = |handle, basis| self.resolve_calc_value(handle, basis);
             let padding = style.padding.resolve_or_zero(input.parent_size.width, calc);
             let border = style.border.resolve_or_zero(input.parent_size.width, calc);
-            self.natural_boxes.insert(
-                node,
-                RevealBox {
-                    size: result.size,
-                    padding,
-                    border,
-                },
-            );
+            let natural = RevealBox {
+                size: result.size,
+                padding,
+                border,
+            };
+            if self.natural_boxes.get(node) != Some(&natural) {
+                self.natural_boxes.insert(node, natural);
+                self.nodes[node].queue_post(node, self.changed);
+            }
         }
         let extent = |natural: f32, factor, start: Option<f32>| {
             start.map_or(natural * factor, |start| start + (natural - start) * factor)
@@ -1945,8 +1946,11 @@ impl Solve<'_> {
             let output = if tree.styles.reveals.contains_key(node) && visible {
                 tree.layout_reveal(id, node, input)
             } else {
-                if !tree.natural_boxes.is_empty() && input.run_mode != RunMode::ComputeSize {
-                    tree.natural_boxes.remove(node);
+                if !tree.natural_boxes.is_empty()
+                    && input.run_mode != RunMode::ComputeSize
+                    && tree.natural_boxes.remove(node).is_some()
+                {
+                    tree.nodes[node].queue_post(node, tree.changed);
                 }
                 tree.layout_node(id, node, input)
             };

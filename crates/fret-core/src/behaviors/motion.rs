@@ -3998,6 +3998,9 @@ impl UiTree {
         if prop.spatial() {
             return self.write_transform(id, transform);
         }
+        if prop == MotionProperty::TextColor {
+            self.invalidate_projected_foreground(id);
+        }
         self.mark_dirty(id, DirtyFlags::PAINT);
         true
     }

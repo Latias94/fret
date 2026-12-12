@@ -981,6 +981,7 @@ impl UiTree {
         if !self.spatial.write(id, local) {
             return false;
         }
+        self.mark_subtree_paint(id);
         self.layout_transition_changed(id, old, local);
         if (old.width, old.height) == (local.width, local.height) {
             self.mark_semantic_geometry(id);

@@ -155,6 +155,13 @@ impl UiTree {
             .unwrap_or_default()
     }
 
+    // Caller-managed bounds also affect descendants whose rounded paint anchors are unchanged.
+    pub(crate) fn publish_manual_geometry(&mut self, node: NodeId) {
+        let surface = self.layout_surface_root(node);
+        let revision = self.layout.next_geometry_revision();
+        self.layout.surface_geometry.insert(surface, revision);
+    }
+
     /// Advances when settled floating placements publish different available space.
     pub fn placement_metrics_revision(&self) -> u64 {
         self.layout.placement_metrics_revision

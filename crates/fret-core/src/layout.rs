@@ -1317,6 +1317,7 @@ struct LeafMeasureInput<'a> {
     available: SolverSize<SolverSpace>,
     presentation: TextPresentation,
     placeholder: Option<&'a str>,
+    has_editor: bool,
 }
 
 struct LeafSources<'a> {
@@ -1390,6 +1391,7 @@ impl LeafSources<'_> {
                     available: space,
                     presentation,
                     placeholder: presentation.layout_placeholder(edit, semantic),
+                    has_editor: edit.is_some(),
                 })
             });
             first_line = line;
@@ -1422,6 +1424,7 @@ impl LeafSources<'_> {
 }
 
 const WARM_SCRATCH_CAPACITY: usize = 64;
+const RESIZE_SCRATCH_CAPACITY: usize = 8_192;
 
 #[derive(Debug, Default)]
 pub(crate) struct LayoutState {
@@ -1606,6 +1609,11 @@ fn layout_root_of(nodes: &LayoutNodes, mut id: NodeId) -> NodeId {
 }
 
 impl LayoutState {
+    fn next_geometry_revision(&mut self) -> u64 {
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.geometry_revision
+    }
+
     pub(crate) fn release_heap_columns(
         self,
         record: &mut dyn FnMut(&'static str, &mut dyn FnMut()),
@@ -2072,6 +2080,7 @@ impl LayoutState {
                 .resolve(inherited.unwrap_or(root_direction));
             if previous != Some(direction) {
                 nodes[node].direction = Some(direction);
+                nodes[node].queue_post(node, &mut self.changed);
                 pending.entry(node).or_default().style = true;
                 stack.extend(
                     children_of(lexical.1, node)
@@ -3222,6 +3231,7 @@ fn text_leaf_measure<'a>(
               available,
               presentation,
               placeholder,
+              has_editor,
           }| {
         if let (Some(width), Some(height)) = (known.width, known.height) {
             return (SolverSize { width, height }, None);
@@ -3233,8 +3243,7 @@ fn text_leaf_measure<'a>(
                 content,
                 style,
                 (AvailableSpace::from_solver(available.width), scale),
-                presentation,
-                placeholder,
+                (presentation, placeholder, has_editor),
             );
             (SolverSize { width, height }, first_line)
         } else {
@@ -3378,6 +3387,13 @@ fn layout_surface(
         return;
     }
     let viewport_changed = previous.viewport != Some(metrics);
+    // Consecutive viewport changes consume the same scratch space. Keep it bounded so a
+    // one-time large layout does not determine the retained size of a smaller tree.
+    let scratch_capacity = if viewport_changed && previous.viewport.is_some() {
+        RESIZE_SCRATCH_CAPACITY
+    } else {
+        WARM_SCRATCH_CAPACITY
+    };
     let external = viewport_changed
         || direction_changed
         || layout
@@ -3385,6 +3401,9 @@ fn layout_surface(
             .iter()
             .any(|(&id, work)| work.external && scope.includes(&layout.nodes, &tree.layers, id));
     let anchors = tree.capture_scroll_anchors(scope);
+    if direction_changed || tree.layout.root_direction != direction {
+        tree.invalidate_global_paint();
+    }
     let layout = &mut tree.layout;
     if direction_changed {
         layout.surface_mut(scope).dirty_visuals = true;
@@ -3477,10 +3496,10 @@ fn layout_surface(
     layout.stack.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.pending.shrink_to(WARM_SCRATCH_CAPACITY);
     layout.measures.clear();
-    layout.measures.shrink_to(WARM_SCRATCH_CAPACITY);
+    layout.measures.shrink_to(scratch_capacity);
     layout.defer_overlay_posts(&tree.layers);
     let mut bounds_changed = tree.with_layout_geometry_feedback(|tree| {
-        let changed = publish_layout(tree, scope, &mut on_layout, true);
+        let changed = publish_layout(tree, scope, &mut on_layout, Some(scratch_capacity));
         tree.restore_scroll_anchors(anchors);
         tree.refresh_layout_sticky_offsets(None);
         changed
@@ -3565,7 +3584,7 @@ fn layout_placements(
         // The post queue spans both solves so each node publishes its final geometry once.
         if (queued || remeasured)
             && tree
-                .with_layout_geometry_feedback(|tree| publish_layout(tree, scope, on_layout, false))
+                .with_layout_geometry_feedback(|tree| publish_layout(tree, scope, on_layout, None))
         {
             changed = true;
             tree.invalidate_affines();
@@ -3584,8 +3603,8 @@ fn layout_placements(
         Some(metrics_changed)
     });
     if tree.layout.resume_overlay_posts(None) {
-        changed |= tree
-            .with_layout_geometry_feedback(|tree| publish_layout(tree, scope, on_layout, false));
+        changed |=
+            tree.with_layout_geometry_feedback(|tree| publish_layout(tree, scope, on_layout, None));
     }
     (solved, changed)
 }
@@ -3947,12 +3966,11 @@ fn publish_layout(
     tree: &mut UiTree,
     scope: &LayoutScope,
     on_layout: &mut impl FnMut(&UiTree, NodeId),
-    trim: bool,
+    scratch_capacity: Option<usize>,
 ) -> bool {
     let mut changed = std::mem::take(&mut tree.layout.changed);
     let mut bounds_changed = false;
-    tree.layout.geometry_revision = tree.layout.geometry_revision.wrapping_add(1);
-    let revision = tree.layout.geometry_revision;
+    let revision = tree.layout.next_geometry_revision();
     let mut last_surface = None;
     for id in changed.drain(..) {
         let previous_scroll = if tree.layout.overlay_scroll_geometry.is_empty() {
@@ -3971,6 +3989,10 @@ fn publish_layout(
         let scroll_changed =
             previous_scroll.is_some_and(|old| old != ScrollGeometry::from(entry.measured));
         let geometry_changed = tree.write_local_bounds(id, bounds);
+        if !geometry_changed {
+            // Paint also uses the published padding, border, gutter, direction and reveal box.
+            tree.mark_subtree_paint(id);
+        }
         if geometry_changed || scroll_changed || post == PostState::ScrollChanged {
             let surface = scope
                 .surface
@@ -3994,8 +4016,8 @@ fn publish_layout(
         tree.publish_query_display(id, tree.layout.queries.value(id).display);
     }
     tree.layout.queries.return_presentation(presentation);
-    if trim {
-        changed.shrink_to(WARM_SCRATCH_CAPACITY);
+    if let Some(capacity) = scratch_capacity {
+        changed.shrink_to(capacity);
     }
     tree.layout.changed = changed;
     bounds_changed

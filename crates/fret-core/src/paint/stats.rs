@@ -154,6 +154,8 @@ pub struct PaintExtractionStats {
     /// Damage tracking outcome.
     pub damage: PaintDamagePath,
     misses: [u32; SubtreeMissReason::ALL.len()],
+    #[cfg(any(test, feature = "test-support"))]
+    probed_nodes: u32,
 }
 
 impl PaintExtractionStats {
@@ -165,5 +167,19 @@ impl PaintExtractionStats {
     pub(super) fn miss(&mut self, reason: SubtreeMissReason) {
         let count = &mut self.misses[reason as usize];
         *count = count.saturating_add(1);
+    }
+
+    /// Returns the number of nodes examined for subtree cache admission.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subtree_probed_nodes(self) -> u32 {
+        self.probed_nodes
+    }
+
+    #[inline]
+    pub(super) fn probe_node(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.probed_nodes += 1;
+        }
     }
 }
