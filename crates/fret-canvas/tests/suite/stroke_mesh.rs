@@ -25,6 +25,29 @@ fn mesh(points: &[[f32; 2]], options: StrokeOptions<'_>) -> StrokeMesh {
     mesh
 }
 
+#[test]
+fn cubic_and_explicit_chords_have_identical_indexed_stroke_geometry() {
+    let [start, first, second, end] = [[4.0, 12.0], [22.0, 2.0], [42.0, 34.0], [76.0, 19.0]];
+    let mut builder = PathBuilder::new();
+    builder.move_to(start).cubic_to(first, second, end);
+    let chords = fret_canvas::flatten_cubic([start, first, second, end], 0.25);
+    let explicit = path(&chords, false).build();
+    let options = StrokeOptions {
+        width: 2.0,
+        ..StrokeOptions::default()
+    };
+    let mut expected = StrokeMesh::new();
+    assert!(expected.append_path(&explicit, options, 1.0, 0.25, None));
+    let mut actual = StrokeMesh::new();
+    for _ in 0..4 {
+        actual.clear();
+        assert!(actual.append_path(builder.as_path(), options, 1.0, 0.25, None));
+        assert_eq!(actual.vertices, expected.vertices);
+        assert_eq!(actual.indices, expected.indices);
+        assert_eq!(actual.bounds, expected.bounds);
+    }
+}
+
 fn assert_valid_mesh(mesh: &StrokeMesh) {
     let bounds = mesh.bounds.unwrap();
     assert!(bounds.width > 0.0 && bounds.height > 0.0);
@@ -577,7 +600,6 @@ fn cusps_degenerate_inputs_and_culling_keep_the_batch_finite() {
 fn a_thousand_animated_wires_reuse_one_mesh_and_emit_one_atlas_free_draw() {
     let viewport = Rect::new(0.0, 0.0, 1920.0, 1080.0);
     let mut mesh = StrokeMesh::new();
-    let mut builder = PathBuilder::new();
     let mut list = DrawList::new();
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
@@ -591,14 +613,18 @@ fn a_thousand_animated_wires_reuse_one_mesh_and_emit_one_atlas_free_draw() {
             let x = (wire % 20) as f32 * 90.0 + if wire % 10 == 0 { 2200.0 } else { 0.0 };
             let y = (wire / 20) as f32 * 21.0;
             let wave = (frame as f32 * 0.3 + wire as f32).sin() * 7.0;
-            builder.clear().move_to([x, y]).cubic_to(
+            let mut builder = PathBuilder::new();
+            builder.move_to([x, y]).cubic_to(
                 [x + 70.0, y + wave],
                 [x + 9.0, y + 9.0 - wave],
                 [x + 80.0, y + 11.0],
             );
             let emitted = mesh.append_path(
-                builder.as_path(),
-                StrokeOptions::default(),
+                &builder.build(),
+                StrokeOptions {
+                    width: 2.0,
+                    ..StrokeOptions::default()
+                },
                 1.0,
                 0.25,
                 Some(viewport),

@@ -1,6 +1,10 @@
 //! Vector recording in surface-local logical pixels, with positive Y down.
 
-use std::{fmt::Write as _, ops::ControlFlow};
+use std::{
+    fmt::Write as _,
+    ops::ControlFlow,
+    sync::{Mutex, PoisonError},
+};
 
 use fret_render::{
     BorderWidths, ClipPolygon, Color, Corners, DrawCmd, DrawList, Icon, IconPath, IconStyle,
@@ -10,7 +14,7 @@ use fret_render::{
 use super::{
     VectorPath,
     geometry::{Bounds, Point, lerp, narrow, tolerance_or_default},
-    path::{arc_steps, flatten_arc, flatten_cubic, visit_cubic},
+    path::{arc_steps, flatten_arc_into, flatten_cubic_into, visit_cubic},
 };
 
 mod geometry;
@@ -19,7 +23,7 @@ use geometry::{
     Segment, bounds, circle_point, dashed, grid_axis, point_bounds, polygon_outline,
     polygon_triangles, turn, valid_rect,
 };
-use stroke::joined_triangles;
+use stroke::StrokeUnion;
 
 /// Stroke width and tint for vector paint commands.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,12 +179,25 @@ impl CanvasTriangle {
 #[derive(Debug, Default)]
 pub struct Painter2D {
     commands: Vec<CanvasCmd>,
+    stroke: Mutex<StrokeScratch>,
+}
+
+#[derive(Debug, Default)]
+struct StrokeScratch {
+    points: Vec<Point>,
+    polyline: PolylineScratch,
+}
+
+#[derive(Debug, Default)]
+struct PolylineScratch {
+    run: Vec<Point>,
+    union: StrokeUnion,
 }
 
 enum Shape<'points> {
     Line(Segment),
     Polygon(&'points [Point], Color),
-    JoinedStroke(Vec<[Point; 3]>, Color),
+    JoinedStroke(&'points [[Point; 3]], Color),
     Circle(Point, f32, Color, Option<Stroke>),
 }
 
@@ -306,7 +323,7 @@ impl Painter2D {
                     }
                 }
                 Shape::JoinedStroke(triangles, color) => {
-                    for triangle in triangles {
+                    for &triangle in triangles {
                         emit(triangle, color);
                     }
                 }
@@ -343,6 +360,11 @@ impl Painter2D {
     }
 
     fn walk(&self, tolerance: f32, mut visit: impl FnMut(Shape<'_>)) {
+        let mut scratch = self.stroke.lock().unwrap_or_else(PoisonError::into_inner);
+        let StrokeScratch {
+            points: flattened,
+            polyline: scratch,
+        } = &mut *scratch;
         for command in self.commands() {
             let mut line = |start, end, stroke| {
                 if let Some(segment) = Segment::new(start, end, stroke) {
@@ -363,6 +385,7 @@ impl Painter2D {
                             color: *color,
                         },
                         *closed,
+                        scratch,
                         &mut visit,
                     );
                 }
@@ -379,12 +402,8 @@ impl Painter2D {
                         color: *color,
                     };
                     if stroke.visible() {
-                        polyline(
-                            &flatten_cubic([*p0, *p1, *p2, *p3], tolerance),
-                            stroke,
-                            false,
-                            &mut visit,
-                        );
+                        flatten_cubic_into([*p0, *p1, *p2, *p3], tolerance, flattened);
+                        polyline(flattened, stroke, false, scratch, &mut visit);
                     }
                 }
                 CanvasCmd::Path {
@@ -397,7 +416,7 @@ impl Painter2D {
                         color: *color,
                     };
                     if stroke.visible() {
-                        stroke_path(path, tolerance, stroke, &mut visit);
+                        stroke_path(path, tolerance, stroke, flattened, scratch, &mut visit);
                     }
                 }
                 CanvasCmd::Polygon {
@@ -409,7 +428,7 @@ impl Painter2D {
                         visit(Shape::Polygon(points, *fill_color));
                     }
                     if let Some(stroke) = stroke {
-                        polyline(points, *stroke, true, &mut visit);
+                        polyline(points, *stroke, true, scratch, &mut visit);
                     }
                 }
                 CanvasCmd::Grid {
@@ -488,10 +507,16 @@ impl Painter2D {
                         color: *color,
                     };
                     if stroke.visible() {
-                        let path =
-                            flatten_arc(*center, *radius, *start_angle, *sweep_angle, tolerance);
-                        let closed = path.len() > 2 && path.first() == path.last();
-                        polyline(&path, stroke, closed, &mut visit);
+                        flatten_arc_into(
+                            *center,
+                            *radius,
+                            *start_angle,
+                            *sweep_angle,
+                            tolerance,
+                            flattened,
+                        );
+                        let closed = flattened.len() > 2 && flattened.first() == flattened.last();
+                        polyline(flattened, stroke, closed, scratch, &mut visit);
                     }
                 }
                 CanvasCmd::Circle {
@@ -539,16 +564,19 @@ fn stroke_path(
     path: &VectorPath,
     tolerance: f32,
     stroke: Stroke,
+    points: &mut Vec<Point>,
+    scratch: &mut PolylineScratch,
     visit: &mut impl FnMut(Shape<'_>),
 ) {
-    let mut points = Vec::new();
+    points.clear();
     let mut previous = 0;
     path.flatten(tolerance, |edge| {
         if edge.subpath_index != previous {
             polyline(
-                &points,
+                points,
                 stroke,
                 path.subpath_is_closed(previous).unwrap_or(false),
+                scratch,
                 visit,
             );
             points.clear();
@@ -560,9 +588,10 @@ fn stroke_path(
         points.push(edge.points[1]);
     });
     polyline(
-        &points,
+        points,
         stroke,
         path.subpath_is_closed(previous).unwrap_or(false),
+        scratch,
         visit,
     );
 }
@@ -571,12 +600,20 @@ fn visible(color: Color) -> bool {
     color.a > 0.0 && color.to_array().into_iter().all(f32::is_finite)
 }
 
-fn polyline(points: &[Point], stroke: Stroke, closed: bool, visit: &mut impl FnMut(Shape<'_>)) {
+fn polyline(
+    points: &[Point],
+    stroke: Stroke,
+    closed: bool,
+    scratch: &mut PolylineScratch,
+    visit: &mut impl FnMut(Shape<'_>),
+) {
     if !stroke.visible() {
         return;
     }
     for run in points.split(|point| !point.iter().all(|coord| coord.is_finite())) {
-        let mut path = run.to_vec();
+        let path = &mut scratch.run;
+        path.clear();
+        path.extend_from_slice(run);
         path.dedup();
         let closed = closed && run.len() == points.len();
         if closed && path.len() > 2 && path.first() == path.last() {
@@ -590,7 +627,7 @@ fn polyline(points: &[Point], stroke: Stroke, closed: bool, visit: &mut impl FnM
             }
             [_, _, _, ..] => {
                 visit(Shape::JoinedStroke(
-                    joined_triangles(&path, stroke, closed),
+                    scratch.union.joined_triangles(path, stroke, closed),
                     stroke.color,
                 ));
             }

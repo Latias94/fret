@@ -1,0 +1,541 @@
+use allocation_counter::measure;
+use fret_core::{
+    ClipPath, DragPreview, InputDeviceId, NodeId, NodeKind, NodeStyle, PhysicalSequenceId,
+    PointerButton, PointerId, PointerSequenceKey, SeatId, ThemedBackground, Transform2d, UiTree,
+    input::{DragKindId, DragPayload},
+    layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
+    paint::{
+        FullDamageReason, PaintCache, PaintDamagePath, PaintOverlay, PaintOverlayContext,
+        ScrollDrawList, ScrollPaintFallback, ScrollPaintPath, ScrollPaintUpdate, SubtreeMissReason,
+        extract_draw_list_unobserved, extract_draw_list_with_damage,
+        extract_draw_list_with_overlay, extract_scroll_draw_list,
+    },
+    runtime::{ThemeContextId, ThemeScopeDiff},
+    text::TextLayoutCache,
+};
+use fret_render::{
+    BlendMode, BoxShadow, ClipShape, Color, ColorMatrix, Corners, DamageRegion, DrawCmd, DrawList,
+    Gradient, GradientRomTemplate, GradientStop, Icon, IconPath, IconStyle, Isolation, MaterialId,
+    PaintInkRef, PaintTemplateId, QuadDecoration, Rect, TextureId, UiSurface, UvRect,
+};
+
+const VIEW: [f32; 2] = [960.0, 768.0];
+
+fn place(tree: &mut UiTree, node: NodeId, bounds: Rect) {
+    tree.node_mut(node).unwrap().set_bounds(bounds).unwrap();
+}
+
+fn color(tree: &mut UiTree, node: NodeId, color: Color) {
+    tree.node_mut(node).unwrap().set_background(color).unwrap();
+}
+
+fn grid() -> (UiTree, NodeId, NodeId) {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.flex_direction = FlexDirection::Column;
+        }),
+    );
+    let cell = NodeStyle::default().with(|style| {
+        style.width = Length::Px(9.0);
+        style.height = Length::Px(7.0);
+        style.flex_shrink = 0.0;
+        style.background = Color::WHITE;
+    });
+    let mut last = root;
+    for _ in 0..99 {
+        let row = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        for _ in 0..100 {
+            last = tree.spawn_child(row, NodeKind::Box, cell.clone()).unwrap();
+        }
+    }
+    tree.layout(LayoutPass::new(ViewportMetrics::new(VIEW)));
+    tree.clear_dirty();
+    (tree, root, last)
+}
+
+#[test]
+fn ten_thousand_nodes_reuse_clean_rows_and_rebuild_after_dirty_flags_are_cleared() {
+    let (mut tree, root, last) = grid();
+    assert_eq!(tree.len(), 10_000);
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    cache.set_verify_cache(true);
+
+    for fill in [Color::WHITE, Color::BLACK, Color::TRANSPARENT, Color::WHITE] {
+        color(&mut tree, last, fill);
+        tree.clear_dirty();
+        let damage =
+            extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+        let stats = cache.last_stats();
+        if stats.subtree_misses(SubtreeMissReason::FirstExtraction) == 99 {
+            assert_eq!(
+                stats.damage,
+                PaintDamagePath::Full(FullDamageReason::FirstFrame)
+            );
+        } else {
+            assert_eq!(stats.subtree_hits, 98);
+            assert_eq!(stats.subtree_misses(SubtreeMissReason::DirtyPaint), 1);
+            assert_eq!(damage, DamageRegion::from(tree.bounds(last).unwrap()));
+        }
+        assert_eq!(
+            list.commands().len(),
+            if fill == Color::TRANSPARENT {
+                9_899
+            } else {
+                9_900
+            }
+        );
+    }
+
+    let parent = tree.parent(last).unwrap();
+    place(&mut tree, parent, Rect::new(1.0, 1.0, 900.0, 7.0));
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::DirtyLayout)
+            > 0
+    );
+
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 2.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::ScaleOrSurfaceChanged),
+        99
+    );
+    assert_eq!(
+        cache.last_stats().damage,
+        PaintDamagePath::Full(FullDamageReason::ScaleChanged)
+    );
+
+    assert!(text.register_font_bytes(font_test_data::AHEM) > 0);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 2.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::FontScopeChanged),
+        99
+    );
+
+    assert!(tree.remove_subtree(last));
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 2.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::DirtyOrder),
+        99
+    );
+    let replacement = tree
+        .spawn_child(parent, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    color(&mut tree, replacement, Color::BLACK);
+    place(&mut tree, replacement, Rect::new(10.0, 10.0, 8.0, 7.0));
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 2.0, &mut list);
+    assert_eq!(list.commands().len(), 9_900);
+}
+
+#[test]
+fn warmed_grid_reuses_paint_and_damage_storage_without_allocating() {
+    let (mut tree, root, last) = grid();
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    for tracking in [false, true] {
+        if tracking {
+            cache.enable_damage_tracking();
+        }
+        for _ in 0..3 {
+            extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+        }
+        let allocation = measure(|| {
+            for frame in 0..16 {
+                color(
+                    &mut tree,
+                    last,
+                    if frame % 2 == 0 {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    },
+                );
+                extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+                assert_eq!(cache.last_stats().subtree_hits, 98);
+                assert_eq!(list.commands().len(), 9_900);
+                tree.clear_dirty();
+            }
+        });
+        assert_eq!(
+            (allocation.count_total, allocation.bytes_total),
+            (0, 0),
+            "{tracking}: {allocation:?}"
+        );
+    }
+}
+
+#[test]
+fn oracle_covers_clips_transforms_text_icons_themes_layers_and_side_payloads() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 300.0, 180.0));
+    let clip = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.clip_children = true;
+                style.corners = Corners::all(7.0);
+                style.border_color = Color::WHITE;
+                style.border_width = 1.0;
+                style.opacity = 0.75;
+                style.isolation = Isolation::Isolate;
+                style.blend_mode = BlendMode::Screen;
+                style.clip_path =
+                    ClipPath::parse("polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%)").unwrap();
+                style.decoration = Some(QuadDecoration {
+                    shadows: smallvec::smallvec![BoxShadow {
+                        blur: 3.0,
+                        color: Color::BLACK,
+                        ..Default::default()
+                    }],
+                    gradient: Some(Gradient::Linear {
+                        angle: 0.5,
+                        stops: smallvec::smallvec![
+                            GradientStop {
+                                color: Color::WHITE,
+                                offset: 0.0
+                            },
+                            GradientStop {
+                                color: Color::BLACK,
+                                offset: 1.0
+                            }
+                        ],
+                        color_space: Default::default(),
+                    }),
+                    ..Default::default()
+                });
+            }),
+        )
+        .unwrap();
+    place(&mut tree, clip, Rect::new(8.0, 12.0, 200.0, 130.0));
+    tree.node_mut(clip)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [10.0, 4.0],
+            ..Default::default()
+        })
+        .unwrap();
+    tree.set_color_matrix(clip, Some(ColorMatrix::grayscale(0.25)))
+        .unwrap();
+
+    let text_node = tree
+        .spawn_child(
+            clip,
+            NodeKind::Text("cache oracle".into()),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    place(&mut tree, text_node, Rect::new(24.0, 40.0, 160.0, 24.0));
+    let icon = tree
+        .spawn_child(
+            clip,
+            NodeKind::Icon(Icon::new([IconPath::new("M0 0H24V24Z", IconStyle::Fill)])),
+            NodeStyle::default(),
+        )
+        .unwrap();
+    place(&mut tree, icon, Rect::new(24.0, 72.0, 24.0, 24.0));
+    let material = tree
+        .spawn_child(clip, NodeKind::custom(MaterialId(12)), NodeStyle::default())
+        .unwrap();
+    place(&mut tree, material, Rect::new(60.0, 72.0, 24.0, 24.0));
+    tree.node_mut(material)
+        .unwrap()
+        .set_material_parameters(Some(&[1, 2, 3, 4]))
+        .unwrap();
+    let sprite = tree
+        .spawn_child(
+            clip,
+            NodeKind::Sprite {
+                texture: TextureId(3),
+                uv: UvRect::FULL,
+                nine_slice: None,
+            },
+            NodeStyle::default().with(|style| {
+                style.corners = Corners::all(4.0);
+                style.backdrop_blur = 3.0;
+            }),
+        )
+        .unwrap();
+    place(&mut tree, sprite, Rect::new(96.0, 72.0, 24.0, 24.0));
+
+    let day = ThemeContextId(1);
+    let night = ThemeContextId(2);
+    let tag = PaintTemplateId(4);
+    let ink = PaintInkRef(7);
+    tree.set_themed_paint_ink(Some(day), ink, Color::WHITE);
+    tree.set_themed_paint_ink(Some(night), ink, Color::BLACK);
+    tree.set_gradient_template(
+        tag,
+        GradientRomTemplate {
+            kind: 0,
+            stop_count: 2,
+            flags: 0,
+            angle_or_from_rad: 0.0,
+            center: [0.5; 2],
+            stops_ink: [ink; 8],
+            stops_pos: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+    );
+    let scope = tree.mount_theme_scope(root, day, [0; 4]).unwrap();
+    for _ in 0..4 {
+        tree.spawn_child(clip, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+    }
+
+    let mut text = TextLayoutCache::new();
+    text.register_font_bytes(font_test_data::AHEM);
+    let (mut cache, mut list) = (PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    assert!(
+        extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list).is_full()
+    );
+    assert!(!list.glyphs().is_empty());
+    assert_eq!(list.icons().len(), 1);
+    assert!(list.is_balanced());
+    assert!(
+        list.commands()
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCmd::PushClip(ClipShape::Polygon(_))))
+    );
+    assert!(list.commands().iter().any(|cmd| matches!(
+        cmd,
+        DrawCmd::PushLayer {
+            color_matrix: Some(_),
+            ..
+        }
+    )));
+    assert!(
+        list.commands()
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCmd::BackdropBlur { .. }))
+    );
+    assert!(list.commands().iter().any(|cmd| matches!(cmd, DrawCmd::CustomMaterial { payload, .. } if list.material_payload(*payload) == Some(&[1, 2, 3, 4]))));
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 1);
+    assert!(cache.damage_region().is_empty());
+    assert!(tree.set_node_themed_background(
+        sprite,
+        ThemedBackground {
+            gradient: Some(tag),
+            image: None
+        }
+    ));
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::DirtyPaint),
+        1
+    );
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 1);
+    assert!(cache.damage_region().is_empty());
+    let before = list.fingerprint();
+    assert!(tree.switch_theme_scope(scope, night, ThemeScopeDiff::PAINT));
+    tree.clear_dirty();
+    let damage = extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::DirtyPaint),
+        1
+    );
+    assert!(!damage.is_empty());
+    assert_ne!(before, list.fingerprint());
+}
+
+#[test]
+fn previews_and_overlays_bypass_the_cache_and_scope_removal_preserves_damage() {
+    struct Overlay {
+        root: NodeId,
+        calls: usize,
+    }
+    impl PaintOverlay for Overlay {
+        fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
+            (node == self.root).then_some(bounds)
+        }
+        fn paint(&mut self, _: &UiTree, _: PaintOverlayContext, _: &mut DrawList) {
+            self.calls += 1;
+        }
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let other = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 300.0, 180.0));
+    let source = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    place(&mut tree, source, Rect::new(10.0, 10.0, 60.0, 40.0));
+    for index in 0..8 {
+        let leaf = tree
+            .spawn_child(source, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        place(
+            &mut tree,
+            leaf,
+            Rect::new(12.0 + 5.0 * index as f32, 12.0, 5.0, 5.0),
+        );
+        color(&mut tree, leaf, Color::WHITE);
+    }
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    let mut overlay = Overlay { root, calls: 0 };
+    extract_draw_list_with_overlay(
+        &tree,
+        root,
+        &mut text,
+        &mut cache,
+        1.0,
+        &mut list,
+        &mut overlay,
+    );
+    assert_eq!(overlay.calls, 1);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::OverlayOrPreviewActive),
+        1
+    );
+
+    tree.set_drag_source(source, Some(DragPayload::new(DragKindId(1), 42)));
+    assert!(tree.set_drag_preview(source, Some(DragPreview::subtree(source))));
+    let key = PointerSequenceKey {
+        device: InputDeviceId(1),
+        pointer: PointerId::Touch(5),
+        button: PointerButton::Primary,
+        sequence: PhysicalSequenceId(7),
+    };
+    let gesture = tree
+        .begin_pointer_sequence(root, SeatId::PRIMARY, key, [12.0; 2], 1)
+        .unwrap();
+    tree.register_transfer_drag_candidate(gesture, source, 1, 6.0, false)
+        .unwrap();
+    assert!(tree.seal_pointer_sequence(gesture).is_empty());
+    assert!(
+        !tree
+            .advance_pointer_sequence(key, [160.0, 90.0], 2)
+            .is_empty()
+    );
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::OverlayOrPreviewActive),
+        1
+    );
+    assert!(
+        list.commands()
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCmd::PushTransform(_)))
+    );
+
+    assert!(tree.remove_subtree(root));
+    extract_draw_list_with_damage(&tree, other, &mut text, &mut cache, 1.0, &mut list);
+    assert!(
+        extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list).is_full()
+    );
+    assert_eq!(
+        cache.last_stats().damage,
+        PaintDamagePath::Full(FullDamageReason::SurfaceForgotten)
+    );
+}
+
+#[test]
+fn scroll_offsets_within_and_outside_overscan_have_distinct_attribution() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let scroll = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.flex_direction = FlexDirection::Column;
+                style.overflow_y = Overflow::Scroll;
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(100.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    for _ in 0..16 {
+        tree.spawn_child(
+            scroll,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(100.0);
+                style.height = Length::Px(64.0);
+                style.flex_shrink = 0.0;
+                style.background = Color::BLACK;
+            }),
+        )
+        .unwrap();
+    }
+    tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+    let surface = UiSurface::ScreenOverlay {
+        width: 100.0,
+        height: 100.0,
+        scale_factor: 1.0,
+    };
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    for (offset, expected) in [
+        (
+            0.0,
+            ScrollPaintPath::Rebuilt(ScrollPaintFallback::FirstExtraction),
+        ),
+        (40.0, ScrollPaintPath::Hit),
+        (
+            410.0,
+            ScrollPaintPath::Rebuilt(ScrollPaintFallback::OffsetOutsideOverscan),
+        ),
+    ] {
+        assert_eq!(tree.set_scroll_offset(scroll, [0.0, offset]), offset != 0.0);
+        let draw = extract_scroll_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut cache,
+            surface,
+            &mut list,
+            ScrollPaintUpdate::OffsetsOnly,
+        );
+        assert!(
+            matches!(draw, ScrollDrawList::Scroll { offsets, .. } if offsets[0].1[1] == -offset),
+            "offset {offset}: {draw:?}"
+        );
+        assert_eq!(cache.last_stats().scroll, expected);
+    }
+    cache.enable_damage_tracking();
+    let draw = extract_scroll_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut cache,
+        surface,
+        &mut list,
+        ScrollPaintUpdate::OffsetsOnly,
+    );
+    assert!(matches!(draw, ScrollDrawList::Visible(_)));
+    assert_eq!(
+        cache.last_stats().scroll,
+        ScrollPaintPath::Visible(ScrollPaintFallback::DamageTracking)
+    );
+}

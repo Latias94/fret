@@ -3,47 +3,67 @@ use super::{
     geometry::{Segment, turn},
 };
 
-pub(super) fn joined_triangles(points: &[Point], stroke: Stroke, closed: bool) -> Vec<[Point; 3]> {
-    let mut segments = points
-        .windows(2)
-        .map(|pair| Segment::new(pair[0], pair[1], stroke))
-        .collect::<Vec<_>>();
-    if closed {
-        segments.push(Segment::new(points[points.len() - 1], points[0], stroke));
-    }
-
-    let mut edges = Vec::new();
-    for segment in segments.iter().flatten() {
-        add_contour(&mut edges, segment.corners);
-    }
-    for index in 0..segments.len() {
-        let next = (index + 1) % segments.len();
-        if next == 0 && !closed {
-            break;
-        }
-        let (Some(incoming), Some(outgoing)) = (segments[index], segments[next]) else {
-            continue;
-        };
-        let joint = points[next];
-        let previous = points[index];
-        let following = points[(next + 1) % points.len()];
-        let direction = turn(previous, joint, following);
-        if direction > 0.0 {
-            add_contour(
-                &mut edges,
-                [joint, incoming.corners[1], outgoing.corners[0]],
-            );
-        } else if direction < 0.0 {
-            add_contour(
-                &mut edges,
-                [joint, outgoing.corners[3], incoming.corners[2]],
-            );
-        }
-    }
-    tessellate_union(edges)
+#[derive(Debug, Default)]
+pub(super) struct StrokeUnion {
+    segments: Vec<Option<Segment>>,
+    edges: Vec<Edge>,
+    events: Vec<f64>,
+    active: Vec<Edge>,
+    triangles: Vec<[Point; 3]>,
 }
 
-#[derive(Clone, Copy)]
+impl StrokeUnion {
+    pub(super) fn joined_triangles(
+        &mut self,
+        points: &[Point],
+        stroke: Stroke,
+        closed: bool,
+    ) -> &[[Point; 3]] {
+        let Self {
+            segments,
+            edges,
+            events,
+            active,
+            triangles,
+        } = self;
+        segments.clear();
+        edges.clear();
+        segments.extend(
+            points
+                .windows(2)
+                .map(|pair| Segment::new(pair[0], pair[1], stroke)),
+        );
+        if closed {
+            segments.push(Segment::new(points[points.len() - 1], points[0], stroke));
+        }
+
+        for segment in segments.iter().flatten() {
+            add_contour(edges, segment.corners);
+        }
+        for index in 0..segments.len() {
+            let next = (index + 1) % segments.len();
+            if next == 0 && !closed {
+                break;
+            }
+            let (Some(incoming), Some(outgoing)) = (segments[index], segments[next]) else {
+                continue;
+            };
+            let joint = points[next];
+            let previous = points[index];
+            let following = points[(next + 1) % points.len()];
+            let direction = turn(previous, joint, following);
+            if direction > 0.0 {
+                add_contour(edges, [joint, incoming.corners[1], outgoing.corners[0]]);
+            } else if direction < 0.0 {
+                add_contour(edges, [joint, outgoing.corners[3], incoming.corners[2]]);
+            }
+        }
+        tessellate_union(edges, events, active, triangles);
+        triangles
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Edge {
     left: [f64; 2],
     right: [f64; 2],
@@ -92,9 +112,16 @@ fn add_contour<const SIZE: usize>(edges: &mut Vec<Edge>, points: [Point; SIZE]) 
 
 /// Partitions the nonzero-winding union into disjoint trapezoids. Edge order is fixed
 /// inside each slab bounded by vertices or intersections.
-fn tessellate_union(mut edges: Vec<Edge>) -> Vec<[Point; 3]> {
+fn tessellate_union(
+    edges: &mut [Edge],
+    events: &mut Vec<f64>,
+    active: &mut Vec<Edge>,
+    triangles: &mut Vec<[Point; 3]>,
+) {
     edges.sort_unstable_by(|first, second| first.left[0].total_cmp(&second.left[0]));
-    let mut events = Vec::with_capacity(edges.len() * 2);
+    events.clear();
+    active.clear();
+    triangles.clear();
     for (index, &edge) in edges.iter().enumerate() {
         events.extend([edge.left[0], edge.right[0]]);
         events.extend(
@@ -107,9 +134,7 @@ fn tessellate_union(mut edges: Vec<Edge>) -> Vec<[Point; 3]> {
     events.sort_unstable_by(f64::total_cmp);
     events.dedup();
 
-    let mut triangles = Vec::new();
-    let mut active: Vec<Edge> = Vec::new();
-    let mut remaining = edges.into_iter().peekable();
+    let mut remaining = edges.iter().copied().peekable();
     for pair in events.windows(2) {
         let (left, right) = (pair[0], pair[1]);
         active.retain(|edge| edge.right[0] > left);
@@ -125,7 +150,7 @@ fn tessellate_union(mut edges: Vec<Edge>) -> Vec<[Point; 3]> {
         });
         let mut winding = 0;
         let mut top = None;
-        for &edge in &active {
+        for &edge in active.iter() {
             let previous = winding;
             winding += edge.winding;
             if previous == 0 && winding != 0 {
@@ -133,11 +158,10 @@ fn tessellate_union(mut edges: Vec<Edge>) -> Vec<[Point; 3]> {
             } else if winding == 0
                 && let Some(top) = top.take()
             {
-                append_trapezoid(&mut triangles, left, right, top, edge);
+                append_trapezoid(triangles, left, right, top, edge);
             }
         }
     }
-    triangles
 }
 
 fn append_trapezoid(
