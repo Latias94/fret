@@ -19,8 +19,7 @@ use super::super::{
     material, motion, paint, rom, tree_error, typography, vm,
 };
 use super::{
-    Image, Inputs, PixelUnits, ProjectedBinding, Projection, SkinCall, cascade_local_pseudo,
-    collect_skins,
+    Image, Inputs, PixelUnits, ProjectedBinding, Projection, SkinCall, collect_skins,
     computed::{ComputedLengths, ComputedStyles},
     gates_pass, layout_direction,
     media::MediaProjection,
@@ -29,7 +28,7 @@ use super::{
         authored_state, control_keyword_value, project_editor_config, property_key,
         property_matches, spacer_horizontal,
     },
-    query_gates_pass,
+    query_gates_pass, resolve_authored_pseudo,
     text_reveal::TextReveal,
     visual_state_bits,
 };
@@ -548,6 +547,7 @@ impl MountedBundle {
             return Ok(());
         }
         if tree.kind(node).is_none() {
+            self.node_cursors.remove(&node);
             self.record_control_node(node, index, false);
             return Ok(());
         }
@@ -556,6 +556,7 @@ impl MountedBundle {
             || (self.tree == tree.id()
                 && crate::store::in_closing_layer(tree, node, store.closing_layers()))
         {
+            self.node_cursors.remove(&node);
             self.frozen_bindings.insert(node);
             if std::iter::successors(self.nodes[index].parent, |&parent| {
                 self.nodes[parent].parent
@@ -571,6 +572,7 @@ impl MountedBundle {
             .is_some_and(|parent| !self.nodes[parent].visible)
         {
             self.nodes[index].visible = false;
+            self.node_cursors.remove(&node);
             self.record_control_node(node, index, true);
             return Ok(());
         }
@@ -600,6 +602,7 @@ impl MountedBundle {
             retained.visible = false;
             if tree.start_branch_exit(node) {
                 retained.exiting = true;
+                self.node_cursors.remove(&node);
                 self.record_control_node(node, index, false);
                 return Ok(());
             }
@@ -905,20 +908,25 @@ impl MountedBundle {
     ) -> Result<bool, BundleError> {
         let node = &self.nodes[index];
         let mut scope = Inputs::app(self, store, None, Some(index), Some(tree.tree()));
-        let mut local_pseudo = cascade_local_pseudo(tree.tree(), node);
-        scope.pseudo = projected_pseudo_from(self, tree.tree(), node, preview, local_pseudo);
+        let mut seeded_mask = PseudoState::empty();
+        let mut seeded_bits = PseudoState::empty();
+        let initial_local = resolve_authored_pseudo(tree.tree(), node, seeded_mask, seeded_bits);
+        scope.pseudo = projected_pseudo_from(
+            self,
+            tree.tree(),
+            node,
+            preview,
+            initial_local,
+            LayoutDirection::Inherit,
+        );
         scope.image = image;
         scope.probe = projection.probe;
         let bundle = image.bundle;
         if node.features.has(Features::DISABLED | Features::INVALID) {
             // Unguarded state is available to skin selectors regardless of where
             // the corresponding inline declarations appear in the node body, while
-            // preserving controller semantics and external `@visual_from` sources.
-            let mut seeded = PseudoState::empty();
-            let control_state = tree
-                .tree()
-                .control_semantics(node.node)
-                .map_or(PseudoState::empty(), |control| control.state);
+            // delegating inheritance, controller ownership, and `@visual_from`
+            // resolution to `UiTree::resolve_pseudo_with_authored` + `projected_pseudo_from`.
             for property in node
                 .props
                 .iter()
@@ -929,11 +937,11 @@ impl MountedBundle {
                     .string(property.binding.name)
                     .and_then(BuiltinProp::from_name)
                     .and_then(authored_state)
-                    .filter(|&flag| !seeded.contains(flag))
+                    .filter(|&flag| !seeded_mask.contains(flag))
                 else {
                     continue;
                 };
-                seeded.insert(flag);
+                seeded_mask.insert(flag);
                 let mut input = scope;
                 input.instance = Some(property.instance);
                 let enabled = vm::evaluate_in_with(
@@ -946,15 +954,25 @@ impl MountedBundle {
                 .ok()
                 .flatten();
                 if let Some(enabled) = enabled {
-                    local_pseudo.set(flag, enabled || control_state.contains(flag));
+                    seeded_bits.set(flag, enabled);
+                } else {
+                    seeded_mask.remove(flag);
                 }
             }
-            if !seeded.is_empty() {
-                scope.pseudo =
-                    projected_pseudo_from(self, tree.tree(), node, preview, local_pseudo);
+            if !seeded_mask.is_empty() {
+                let resolved = resolve_authored_pseudo(tree.tree(), node, seeded_mask, seeded_bits);
+                scope.pseudo = projected_pseudo_from(
+                    self,
+                    tree.tree(),
+                    node,
+                    preview,
+                    resolved,
+                    LayoutDirection::Inherit,
+                );
             }
         }
-        projection.base_local_pseudo = local_pseudo;
+        projection.seeded_pseudo_mask = seeded_mask;
+        projection.seeded_pseudo_bits = seeded_bits;
         projection.preview_pseudo = preview;
         projection.property_origin = StyleOrigin::Skin;
         if node.features.has(Features::SKIN) {
@@ -1453,7 +1471,8 @@ impl<'a> Projection<'a> {
             parent_rtl: tree
                 .parent(node.node)
                 .is_some_and(|parent| layout_direction(tree, parent).is_rtl()),
-            border_order: [0; 4],
+            border_width_order: [0; 4],
+            border_color_order: [0; 4],
             ensure_visible: None,
             cursor_asset: None,
             reduced_transparency: mount
@@ -1475,7 +1494,8 @@ impl<'a> Projection<'a> {
             semantic_description: None,
             semantic_test_id: None,
             semantic_value: None,
-            base_local_pseudo: PseudoState::empty(),
+            seeded_pseudo_mask: PseudoState::empty(),
+            seeded_pseudo_bits: PseudoState::empty(),
             preview_pseudo: false,
             local_pseudo_mask: PseudoState::empty(),
             local_pseudo_bits: PseudoState::empty(),
@@ -1714,6 +1734,20 @@ impl<'a> Projection<'a> {
                     if self.reduced_transparency && name == "scrim_blur" {
                         Some(UiValue::F64(0.0))
                     } else {
+                        let expect_vec2 =
+                            crate::schema::registered_tag(&input.mount.tags, &node.tag)
+                                .and_then(|spec| {
+                                    let key = property_key(&node.tag, name);
+                                    spec.properties()
+                                        .find(|prop| property_key(&node.tag, prop.name) == key)
+                                })
+                                .is_some_and(|prop| {
+                                    prop.kind
+                                        == crate::schema::PropType::Value(crate::ValueKind::Vec2)
+                                })
+                                || matches!(name, "placement_point" | "placement-point");
+                        let degree_scalar = node.tag == "radial_menu"
+                            && matches!(name, "start_angle" | "start-angle");
                         control_keyword_value(name, value).or_else(|| {
                             super::super::events::controller_value(
                                 value,
@@ -1721,6 +1755,8 @@ impl<'a> Projection<'a> {
                                 tree,
                                 input.image().0,
                                 previous,
+                                expect_vec2,
+                                degree_scalar,
                             )
                         })
                     }
@@ -2022,19 +2058,21 @@ impl<'a> Projection<'a> {
         tree: &UiTree,
     ) -> Inputs<'b> {
         let mut input = *input;
-        if !self.local_pseudo_mask.is_empty() {
-            let mut local =
-                (self.base_local_pseudo - self.local_pseudo_mask) | self.local_pseudo_bits;
-            if let Some(control) = tree.control_semantics(node.node) {
-                local |= control.state & self.local_pseudo_mask;
-            }
-            input.pseudo =
-                projected_pseudo_from(input.mount, tree, node, self.preview_pseudo, local);
-        }
-        match self.style.direction {
-            LayoutDirection::Rtl => input.pseudo |= 1 << 6,
-            LayoutDirection::Ltr => input.pseudo &= !(1 << 6),
-            LayoutDirection::Inherit => {}
+        if !self.local_pseudo_mask.is_empty()
+            || !self.seeded_pseudo_mask.is_empty()
+            || self.style.direction != LayoutDirection::Inherit
+        {
+            let mask = self.seeded_pseudo_mask | self.local_pseudo_mask;
+            let bits = (self.seeded_pseudo_bits - self.local_pseudo_mask) | self.local_pseudo_bits;
+            let local = resolve_authored_pseudo(tree, node, mask, bits);
+            input.pseudo = projected_pseudo_from(
+                input.mount,
+                tree,
+                node,
+                self.preview_pseudo,
+                local,
+                self.style.direction,
+            );
         }
         input
     }

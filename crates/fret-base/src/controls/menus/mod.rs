@@ -31,7 +31,7 @@ use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlSpec, ControlState, EditKey, EditOrigin, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PortDelta, PortKind, PortMode, Typeahead,
-    controls::{Behavior, drag_number::scalar},
+    controls::{Behavior, drag_number::length_px_or_scalar},
     hover::HoverTracker,
     logical_axis::is_rtl,
     pending_intent::{PendingIntent, PendingIntentSlot},
@@ -367,12 +367,12 @@ impl Menus {
             .unwrap_or_default();
         self.host_owned_group = self.kind == ControlKind::MenuItemRadio
             && prop("host-owned-group").as_bool().unwrap_or_default();
-        self.deadzone = scalar(&prop("deadzone"))
+        self.deadzone = length_px_or_scalar(&prop("deadzone"))
             .unwrap_or(12.0)
             .clamp(0.0, f64::from(f32::MAX)) as f32;
         if self.kind == ControlKind::RadialMenu {
             self.confirm_radius = prop("drag-through").as_bool().unwrap_or_default().then(|| {
-                scalar(&prop("confirm-radius"))
+                length_px_or_scalar(&prop("confirm-radius"))
                     .unwrap_or(48.0)
                     .clamp(f64::from(self.deadzone), f64::from(f32::MAX)) as f32
             });

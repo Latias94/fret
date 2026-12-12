@@ -487,7 +487,14 @@ fn visual_state_bits(mask: u16) -> PseudoState {
 }
 
 fn projected_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, preview: bool) -> u16 {
-    projected_pseudo_from(mount, tree, node, preview, tree.pseudo_state(node.node))
+    projected_pseudo_from(
+        mount,
+        tree,
+        node,
+        preview,
+        tree.pseudo_state(node.node),
+        LayoutDirection::Inherit,
+    )
 }
 
 fn projected_pseudo_from(
@@ -496,6 +503,7 @@ fn projected_pseudo_from(
     node: &Retained,
     preview: bool,
     local: PseudoState,
+    direction_override: LayoutDirection,
 ) -> u16 {
     let force = |id| {
         if preview {
@@ -509,6 +517,11 @@ fn projected_pseudo_from(
     } else {
         0
     };
+    match direction_override {
+        LayoutDirection::Rtl => pseudo |= 1 << 6,
+        LayoutDirection::Ltr => pseudo &= !(1 << 6),
+        LayoutDirection::Inherit => {}
+    }
     for source in &node.visual_sources {
         if let Some(target) = mount
             .scoped_handle(source.instance, source.target)
@@ -519,8 +532,15 @@ fn projected_pseudo_from(
             } else {
                 tree.pseudo_state(target)
             };
-            pseudo = (pseudo & !source.mask)
-                | (visual_source_bits(tree, target, state | force(target)) & source.mask);
+            let mut bits = visual_source_bits(tree, target, state | force(target));
+            if target == node.node {
+                match direction_override {
+                    LayoutDirection::Rtl => bits |= 1 << 6,
+                    LayoutDirection::Ltr => bits &= !(1 << 6),
+                    LayoutDirection::Inherit => {}
+                }
+            }
+            pseudo = (pseudo & !source.mask) | (bits & source.mask);
         }
     }
     if preview {
@@ -529,29 +549,14 @@ fn projected_pseudo_from(
     pseudo
 }
 
-fn cascade_local_pseudo(tree: &UiTree, node: &Retained) -> PseudoState {
-    let id = node.node;
-    let authored = node.authored_pseudo_mask;
-    let mut state = tree.pseudo_state(id) - authored;
-    if authored.intersects(PseudoState::DISABLED | PseudoState::READ_ONLY) {
-        let parent = tree
-            .portal_host(id)
-            .map(|host| host.panel())
-            .or_else(|| tree.layer_surface(id))
-            .or_else(|| tree.parent(id));
-        if let Some(parent) = parent {
-            state |= tree.pseudo_state(parent) & (PseudoState::DISABLED | PseudoState::READ_ONLY);
-        }
-        if tree.is_text_selectable(id)
-            && tree.text_edit(id).and_then(|edit| edit.config()).is_none()
-        {
-            state.insert(PseudoState::READ_ONLY);
-        }
-    }
-    if let Some(control) = tree.control_semantics(id) {
-        state |= control.state & authored;
-    }
-    state
+fn resolve_authored_pseudo(
+    tree: &UiTree,
+    node: &Retained,
+    authored_mask: PseudoState,
+    authored_bits: PseudoState,
+) -> PseudoState {
+    let mask = node.authored_pseudo_mask | authored_mask;
+    tree.resolve_pseudo_with_authored(node.node, mask, authored_bits & authored_mask)
 }
 
 fn pseudo_mask(state: PseudoState) -> u16 {
@@ -827,7 +832,8 @@ struct Projection<'a> {
     units: PixelUnits,
     hidden: bool,
     parent_rtl: bool,
-    border_order: [usize; 4],
+    border_width_order: [usize; 4],
+    border_color_order: [usize; 4],
     ensure_visible: Option<smol_str::SmolStr>,
     cursor_asset: Option<[u8; 16]>,
     reduced_transparency: bool,
@@ -847,7 +853,8 @@ struct Projection<'a> {
     semantic_description: Option<Option<smol_str::SmolStr>>,
     semantic_test_id: Option<Option<smol_str::SmolStr>>,
     semantic_value: Option<Option<smol_str::SmolStr>>,
-    base_local_pseudo: PseudoState,
+    seeded_pseudo_mask: PseudoState,
+    seeded_pseudo_bits: PseudoState,
     preview_pseudo: bool,
     local_pseudo_mask: PseudoState,
     local_pseudo_bits: PseudoState,

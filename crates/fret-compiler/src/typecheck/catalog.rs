@@ -64,9 +64,13 @@ impl Checker<'_> {
             );
             return None;
         }
+        let scalar_coercion = control.property_coercions.iter().find(|coercion| {
+            coercion.property == property.key && coercion.runtime == coercion.property
+        });
         let kind = property.ty.kind.as_str();
         let expected = match kind {
             "Any" | "Value" | "Scalar" | "RowKey" | "Asset" => None,
+            _ if scalar_coercion.is_some() => None,
             _ => Some(self.catalog_type(site, &node, control, kind, property.ty.nullable)?),
         };
         let variant = control.variants.iter().find(|variant| variant.id == kind);
@@ -77,16 +81,21 @@ impl Checker<'_> {
             && choice.arguments().next().is_none()
         {
             let case = choice.member()?;
-            if !variant.cases.iter().any(|item| item.name == case.text()) {
+            let authored = case.text();
+            let Some(matched) = variant
+                .cases
+                .iter()
+                .find(|item| source_key(&item.name) == source_key(authored))
+            else {
                 self.error(
                     site,
                     &node,
                     "E205",
-                    format!("unknown `{kind}` case `{}`", case.text()),
+                    format!("unknown `{kind}` case `{authored}`"),
                 );
                 return None;
-            }
-            string_expr(case.text().to_owned())
+            };
+            string_expr(matched.name.clone())
         } else if kind == "Scalar" {
             self.ratio_scalar_expr(site, env, ast?, property.ty.nullable)?
         } else {
@@ -114,25 +123,41 @@ impl Checker<'_> {
             property.ty.nullable || kind == "Any"
         } else {
             (property.ty.nullable || !optional(value.ty))
-                && match kind {
-                    "RowKey" => matches!(base(value.ty), TY_STRING_ID | TY_INT_ID | TY_U64_ID),
-                    "Scalar" => matches!(base(value.ty), TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID),
-                    "Asset" => matches!(
+                && match scalar_coercion.map(|coercion| coercion.conversion) {
+                    Some(Conversion::LengthPxToF64) => matches!(
                         base(value.ty),
-                        TY_ASSET_ICON_ID
-                            | TY_ASSET_IMAGE_ID
-                            | TY_ASSET_CUE_ID
-                            | TY_ASSET_FONT_ID
-                            | TY_ASSET_CURSOR_ID
-                            | TY_STRING_ID
+                        TY_LENGTH_ID | TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID
                     ),
-                    _ => true,
+                    Some(Conversion::DurationToMs) => matches!(
+                        base(value.ty),
+                        TY_DURATION_ID | TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID
+                    ),
+                    None => match kind {
+                        "RowKey" => matches!(base(value.ty), TY_STRING_ID | TY_INT_ID | TY_U64_ID),
+                        "Scalar" => {
+                            matches!(base(value.ty), TY_INT_ID | TY_NUMBER_ID | TY_RATIO_ID)
+                        }
+                        "Asset" => matches!(
+                            base(value.ty),
+                            TY_ASSET_ICON_ID
+                                | TY_ASSET_IMAGE_ID
+                                | TY_ASSET_CUE_ID
+                                | TY_ASSET_FONT_ID
+                                | TY_ASSET_CURSOR_ID
+                                | TY_STRING_ID
+                        ),
+                        _ => true,
+                    },
                 }
         };
         let invalid_case = variant.is_some_and(|variant| {
             analysis.origins(&value).flatten().any(|origin| {
-                expr::text(origin)
-                    .is_some_and(|case| !variant.cases.iter().any(|item| item.name == case))
+                expr::text(origin).is_some_and(|case| {
+                    !variant
+                        .cases
+                        .iter()
+                        .any(|item| source_key(&item.name) == source_key(case))
+                })
             })
         });
         let invalid_unit = control

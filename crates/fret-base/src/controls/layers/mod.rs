@@ -403,7 +403,7 @@ impl Layers {
             _ => PlacementAlign::Start,
         };
         let positive = |name, default| {
-            scalar(&prop(name))
+            crate::controls::drag_number::length_px_or_scalar(&prop(name))
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .unwrap_or(default)

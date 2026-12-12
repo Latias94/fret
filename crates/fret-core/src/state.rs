@@ -1178,12 +1178,38 @@ impl UiTree {
         self.retire_pseudo_input(id, changed);
     }
 
+    /// Resolves a node's effective pseudo-state as if its locally authored bits in
+    /// `authored_mask` were replaced by `authored_bits`, preserving inherited states,
+    /// read-only text rules, open layer state, and controller state ownership without mutating the tree.
+    #[must_use]
+    pub fn resolve_pseudo_with_authored(
+        &self,
+        id: NodeId,
+        authored_mask: P,
+        authored_bits: P,
+    ) -> P {
+        let local = (self.local_pseudo.get(id).copied().unwrap_or_default() - authored_mask)
+            | (authored_bits & authored_mask);
+        self.resolve_pseudo_sources_with_local(id, self.pseudo_state(id), local, authored_mask)
+    }
+
     fn resolve_pseudo_sources(&self, id: NodeId, state: P) -> P {
+        let local = self.local_pseudo.get(id).copied().unwrap_or_default();
+        self.resolve_pseudo_sources_with_local(id, state, local, P::empty())
+    }
+
+    fn resolve_pseudo_sources_with_local(
+        &self,
+        id: NodeId,
+        state: P,
+        local: P,
+        skip_semantics: P,
+    ) -> P {
         let mut effective = state - FROM_SOURCES;
-        effective |= self.local_pseudo.get(id).copied().unwrap_or_default();
+        effective |= local;
         if let Some(semantics) = self.authored_semantics(id) {
             for (pseudo, flag) in SEMANTIC_STATES {
-                if semantics.flags.contains(flag) {
+                if !skip_semantics.contains(pseudo) && semantics.flags.contains(flag) {
                     effective.insert(pseudo);
                 }
             }

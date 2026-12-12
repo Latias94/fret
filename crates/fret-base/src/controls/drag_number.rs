@@ -362,19 +362,24 @@ impl Default for DragNumber {
 }
 
 pub(crate) fn scalar(value: &UiValue) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|value| value as f64))
+        .filter(|value| value.is_finite())
+}
+
+pub(crate) fn length_px_or_scalar(value: &UiValue) -> Option<f64> {
     match *value {
-        UiValue::Length(Length::Px(px)) => Some(f64::from(px)),
-        _ => value
-            .as_f64()
-            .or_else(|| value.as_i64().map(|value| value as f64)),
+        UiValue::Length(Length::Px(px)) => Some(f64::from(px)).filter(|value| value.is_finite()),
+        _ => scalar(value),
     }
-    .filter(|value| value.is_finite())
 }
 
 // The v1 compiler types `min` and `max` as lengths. Controls use numeric bounds.
 pub(crate) fn numeric_bounds(prop: &impl Fn(&str) -> UiValue) -> [Option<f64>; 2] {
-    [("minimum", "min"), ("maximum", "max")]
-        .map(|(name, alias)| scalar(&prop(name)).or_else(|| scalar(&prop(alias))))
+    [("minimum", "min"), ("maximum", "max")].map(|(name, alias)| {
+        length_px_or_scalar(&prop(name)).or_else(|| length_px_or_scalar(&prop(alias)))
+    })
 }
 
 impl DragNumber {

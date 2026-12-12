@@ -2143,7 +2143,7 @@ impl MountedBundle {
             .motion_generation
             .wrapping_add(u64::from(plan.replacement));
         candidate.structure_generation = self.structure_generation.wrapping_add(1);
-        for (index, (node, prior)) in candidate.nodes.iter_mut().zip(plan.previous).enumerate() {
+        for (index, (node, &prior)) in candidate.nodes.iter_mut().zip(&plan.previous).enumerate() {
             let mut old = prior.map(|index| &mut self.nodes[index]);
             node.exiting =
                 old.as_ref().is_some_and(|old| old.exiting) && tree.is_exiting_snapshot(node.node);
@@ -2242,6 +2242,20 @@ impl MountedBundle {
             .retain(|&id, _| managed.contains(&id) || exiting_portals.contains(&id));
         candidate.changed_properties.clear();
         candidate.inherit_control_changes(self, &managed);
+        for (index, &prior) in plan.previous.iter().enumerate() {
+            let Some(old_index) = prior else { continue };
+            let next = &candidate.nodes[index];
+            let old = &self.nodes[old_index];
+            let next_parent_role = next
+                .parent
+                .and_then(|parent| candidate.nodes[parent].input_role.as_deref());
+            let old_parent_role = old
+                .parent
+                .and_then(|parent| self.nodes[parent].input_role.as_deref());
+            if next.input_role != old.input_role || next_parent_role != old_parent_role {
+                candidate.changed_properties.insert(next.node);
+            }
+        }
         let preserved_routes = if !plan.reset {
             let mut map = super::events::PreservedRoutes::new();
             for &id in &managed {

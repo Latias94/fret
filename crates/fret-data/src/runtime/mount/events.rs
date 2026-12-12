@@ -2012,8 +2012,20 @@ pub(super) fn controller_value(
     tree: &impl vm::ResolveText,
     bundle: &FretBundle,
     previous: Option<&UiValue>,
+    expect_vec2: bool,
+    degree_scalar: bool,
 ) -> Option<UiValue> {
-    if value.len() == Some(2)
+    let base_ty = value.ty() & !fret_loader::NULLABLE_TYPE_BIT;
+    if degree_scalar
+        && base_ty == fret_loader::TY_NUMBER_ID
+        && let Some(degrees) = value.as_f64()
+        && degrees.is_finite()
+    {
+        return Some(UiValue::F64(degrees.to_radians()));
+    }
+    if expect_vec2
+        && !fields.contains_key(&base_ty)
+        && value.len() == Some(2)
         && matches!(
             bundle.nominal_kind(value.ty()),
             Some(fret_loader::NominalTypeKind::Tuple | fret_loader::NominalTypeKind::Struct)

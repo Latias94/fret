@@ -418,7 +418,13 @@ fn span_style(
             if let Some(weight) = value.field(fields::FONT_WEIGHT).and_then(span_weight) {
                 style.weight = Some(weight);
             }
-            // TextSpan has no per-run locale or tracking. Keep the leaf's inherited metrics.
+            if let Some(spacing) = value
+                .field(fields::LETTER_SPACING)
+                .and_then(vm::ValueRef::as_length)
+                .and_then(|length| units.for_font().pixels(length))
+            {
+                style.letter_spacing = Some(spacing);
+            }
         } else if let Some(count) = value.len() {
             for field in (0..count).filter_map(|index| value.field(index)) {
                 legacy_span_style(&mut style, field);

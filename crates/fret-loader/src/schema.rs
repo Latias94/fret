@@ -1690,6 +1690,16 @@ define_keyword_enum! {
 }
 
 define_keyword_enum! {
+    /// Closed keyword domain for `pixel_snap`.
+    pub enum PixelSnapKeyword {
+        /// Snap resting edges to physical pixels, switching to subpixel during transforms.
+        Auto => "auto",
+        /// Preserve fractional edges throughout the subtree.
+        None => "none",
+    }
+}
+
+define_keyword_enum! {
     /// Closed keyword domain for `sampling`.
     pub enum SamplingKeyword {
         /// Bilinear / linear texture filtering.
@@ -2058,14 +2068,10 @@ define_keyword_enum! {
 define_keyword_enum! {
     /// Closed keyword domain for `@animation(reduced_motion: ...)` and choreography tracks.
     pub enum AnimReducedMotionKeyword {
-        /// Fast-forward instantly to final settled values.
-        Instant => "instant",
-        /// Replace spatial motion with opacity crossfade.
-        Fade => "fade",
-        /// Preserve animation even under reduced motion.
+        /// Fast-forward animation to final settled values under reduced motion.
+        Reduce => "reduce",
+        /// Preserve animation even under reduced motion (first-party only).
         Keep => "keep",
-        /// Skip animation completely.
-        Skip => "skip",
     }
 }
 
@@ -2250,6 +2256,7 @@ mod tests {
         check_enum!(HitKeyword);
         check_enum!(FocusModeKeyword);
         check_enum!(FitKeyword);
+        check_enum!(PixelSnapKeyword);
         check_enum!(SamplingKeyword);
         check_enum!(NineSliceAxisKeyword);
         check_enum!(A11yModeKeyword);

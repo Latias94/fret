@@ -13,8 +13,8 @@ use fret_core::{
 use fret_loader::{
     MountProfile, TAINT_PUBLIC, blake3_64,
     schema::{
-        AnchorKeyword, BorderStyleKeyword, BuiltinProp, SamplingKeyword, ScrollAxisKeyword,
-        border_edge_record, insets_record, split_scope_record,
+        AnchorKeyword, BorderStyleKeyword, BuiltinProp, PixelSnapKeyword, SamplingKeyword,
+        ScrollAxisKeyword, border_edge_record, insets_record, split_scope_record,
     },
 };
 
@@ -555,6 +555,11 @@ impl Projection<'_> {
                 } else {
                     self.cursor_asset = None;
                     self.style.cursor = authored_name(value, fret_core::CursorIcon::AUTHORED_NAMES)
+                        .or_else(|| {
+                            value
+                                .as_text()
+                                .and_then(|text| text.resolve(tree, bundle.text_bytes()))
+                        })
                         .and_then(fret_core::CursorIcon::from_name);
                 }
             }
@@ -977,7 +982,18 @@ impl Projection<'_> {
                     .map(|n| n.max(0.0))
                     .unwrap_or(defaults.backdrop_blur)
             }
-            PixelSnap => self.style.pixel_snap = value.as_bool(),
+            PixelSnap => {
+                self.style.pixel_snap = if let Some(enabled) = value.as_bool() {
+                    Some(enabled)
+                } else if let Some(mode) = value.as_u64().and_then(PixelSnapKeyword::from_hash) {
+                    match mode {
+                        PixelSnapKeyword::Auto => None,
+                        PixelSnapKeyword::None => Some(false),
+                    }
+                } else {
+                    None
+                };
+            }
             Sampling => {
                 use fret_render::TextureSampling as S;
                 self.style.texture_sampling = value
@@ -1450,7 +1466,7 @@ impl Projection<'_> {
         }
     }
 
-    fn border_order(&mut self, edge: BorderEdge) {
+    fn border_width_order(&mut self, edge: BorderEdge) {
         let slot = match edge {
             BorderEdge::Start => 0,
             BorderEdge::End => 1,
@@ -1458,9 +1474,22 @@ impl Projection<'_> {
             BorderEdge::Right => 3,
             BorderEdge::All | BorderEdge::Top | BorderEdge::Bottom => return,
         };
-        self.border_order[slot] = self.border_order.into_iter().max().unwrap_or(0) + 1;
+        self.border_width_order[slot] = self.border_width_order.into_iter().max().unwrap_or(0) + 1;
         self.style.inline_edge_precedence[3] =
-            fret_core::layout::InlineEdgePrecedence::from_order(self.border_order);
+            fret_core::layout::InlineEdgePrecedence::from_order(self.border_width_order);
+    }
+
+    fn border_color_order(&mut self, edge: BorderEdge) {
+        let slot = match edge {
+            BorderEdge::Start => 0,
+            BorderEdge::End => 1,
+            BorderEdge::Left => 2,
+            BorderEdge::Right => 3,
+            BorderEdge::All | BorderEdge::Top | BorderEdge::Bottom => return,
+        };
+        self.border_color_order[slot] = self.border_color_order.into_iter().max().unwrap_or(0) + 1;
+        self.style.border_color_edge_precedence =
+            fret_core::layout::InlineEdgePrecedence::from_order(self.border_color_order);
     }
 
     fn border_color(
@@ -1469,7 +1498,7 @@ impl Projection<'_> {
         color: Option<fret_render::Color>,
         default: fret_render::Color,
     ) {
-        self.border_order(edge);
+        self.border_color_order(edge);
         match edge {
             BorderEdge::All => self.style.border_color = color.unwrap_or(default),
             BorderEdge::Start => self.style.border_inline_colors[0] = color,
@@ -1482,7 +1511,7 @@ impl Projection<'_> {
     }
 
     fn border_width(&mut self, edge: BorderEdge, width: Option<f32>, default: f32) {
-        self.border_order(edge);
+        self.border_width_order(edge);
         match edge {
             BorderEdge::All => self.style.border_width = width.unwrap_or(default),
             BorderEdge::Start => self.style.border_inline_widths[0] = width,

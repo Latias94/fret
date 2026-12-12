@@ -332,6 +332,91 @@ impl<'a> Anatomy<'a> {
 }
 
 impl MountedBundle {
+    /// Validates instantiated part cardinality and pairing against external catalog
+    /// descriptors whose runtime behavior is not compiled into `self.tags`.
+    pub fn validate_descriptor_parts(
+        &self,
+        descriptors: &crate::schema::DescriptorCatalog,
+    ) -> Result<(), String> {
+        let descriptor_for = |index: usize| {
+            let node = &self.nodes[index];
+            if crate::schema::registered_tag(&self.tags, &node.tag).is_some() {
+                return None;
+            }
+            let wrapped = node
+                .wrapped_symbol
+                .and_then(|sym| self.bundle.string(sym))
+                .map(|qualified| qualified.rsplit_once("::").map_or(qualified, |(_, n)| n));
+            descriptors.iter().find(|descriptor| {
+                descriptor.package != "fret-data"
+                    && !descriptor.parts.is_empty()
+                    && (wrapped.is_some_and(|name| protocol_name_matches(&descriptor.key, name))
+                        || protocol_name_matches(&descriptor.key, &node.tag))
+            })
+        };
+        let mut boundaries: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        let mut owners: Vec<(usize, &crate::schema::TagDescriptor)> = Vec::new();
+        let mut parts: BTreeMap<(usize, String), u32> = BTreeMap::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if !node.visible || node.exiting {
+                continue;
+            }
+            let parent_boundary = node.parent.and_then(|parent| boundaries[parent]);
+            if let (Some(owner), Some(part)) = (parent_boundary, node.part_name.as_deref()) {
+                *parts.entry((owner, part.replace('-', "_"))).or_insert(0) += 1;
+            }
+            if let Some(descriptor) = descriptor_for(index) {
+                boundaries[index] = Some(index);
+                owners.push((index, descriptor));
+                if let Some(part) = node.self_part.as_deref() {
+                    *parts.entry((index, part.replace('-', "_"))).or_insert(0) += 1;
+                }
+            } else if crate::schema::registered_tag(&self.tags, &node.tag)
+                .is_some_and(TagSpec::is_part_boundary)
+            {
+                boundaries[index] = None;
+            } else {
+                boundaries[index] = parent_boundary;
+            }
+        }
+        for (owner, descriptor) in owners {
+            let count = |id: &str| {
+                parts
+                    .get(&(owner, id.replace('-', "_")))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            for part in &descriptor.parts {
+                if part.placement == crate::schema::Placement::Root {
+                    continue;
+                }
+                let actual = count(&part.id);
+                let required = part
+                    .required_when
+                    .as_deref()
+                    .is_none_or(|dep| dep == "root" || count(dep) > 0);
+                if required && actual < part.min {
+                    return Err(format!("`{}` requires part `{}`", descriptor.key, part.id));
+                }
+                if part.max.is_some_and(|max| actual > max) {
+                    return Err(format!(
+                        "`{}` has too many `{}` parts",
+                        descriptor.key, part.id
+                    ));
+                }
+                if let Some(pair) = part.pair.as_deref()
+                    && actual != count(pair)
+                {
+                    return Err(format!(
+                        "`{}` part `{}` requires matching `{}` parts",
+                        descriptor.key, part.id, pair
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_parts(
         &self,
         tree: &super::UiTree,

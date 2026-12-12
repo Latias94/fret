@@ -584,4 +584,76 @@ mod tests {
         assert_eq!(cache.entries.budget(), cache.shared_budget);
         assert!(cache.entries.budget() > 6 * 1024 * 1024);
     }
+
+    #[test]
+    fn compact_measured_text_above_clip_culls_without_promoting_to_display_lru() {
+        use crate::{
+            layout::{FlexDirection, LayoutPass, Overflow, ViewportMetrics},
+            paint::{PaintCache, extract_draw_list},
+        };
+        use fret_render::{Color, DrawList};
+
+        let mut tree = UiTree::new();
+        let scroller = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(40.0);
+                style.flex_direction = FlexDirection::Column;
+                style.overflow_y = Overflow::Scroll;
+            }),
+        );
+        let row = NodeStyle::default().with(|style| {
+            style.width = Length::Px(120.0);
+            style.height = Length::Px(40.0);
+            style.flex_shrink = 0.0;
+            style.text_color = Color::WHITE;
+        });
+        let first = tree
+            .spawn_child(
+                scroller,
+                NodeKind::Text("Above viewport".into()),
+                row.clone(),
+            )
+            .unwrap();
+        let spacer = tree
+            .spawn_child(
+                scroller,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(120.0);
+                    style.height = Length::Px(120.0);
+                    style.flex_shrink = 0.0;
+                }),
+            )
+            .unwrap();
+        let visible = tree
+            .spawn_child(scroller, NodeKind::Text("Visible".into()), row)
+            .unwrap();
+        let _ = spacer;
+        let mut text = cache(8 * 1024 * 1024);
+        tree.layout(LayoutPass::new(ViewportMetrics::new([120.0, 40.0])).with_text(&mut text, 1.0));
+        assert!(text.measured.get((tree.id(), first)).is_some());
+        assert!(text.entries.get((tree.id(), first)).is_none());
+
+        assert!(tree.set_scroll_offset(scroller, [0.0, 160.0]));
+        let mut draw = DrawList::new();
+        extract_draw_list(
+            &tree,
+            scroller,
+            &mut text,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
+        assert!(
+            text.entries.get((tree.id(), first)).is_none(),
+            "culled compact-measured label above the scroll clip must not promote to display LRU"
+        );
+        assert!(
+            text.entries.get((tree.id(), visible)).is_some(),
+            "visible label must still paint and promote"
+        );
+        assert!(!draw.glyphs().is_empty());
+    }
 }

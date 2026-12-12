@@ -28,16 +28,21 @@ fn title_style_font_revision_and_scale_reshape_the_same_node() {
     let authored = TextStyle::default().with(|style| style.font_family = "Fira Mono".into());
     let style = authored.resolve(Direction::Ltr, None, 16.0);
     nodes.set_title(item, "Tab");
-    let (width, first_glyph) = {
+    let (width, node_key, first_glyph) = {
         let mut measurer = TabLabelMeasurer::new(&mut text, &mut nodes, style, 1.0);
         let width = measurer.tab_width(&member);
         assert!(width > 0.0);
         assert_eq!(measurer.tab_width(&member), width);
-        (width, measurer.glyphs(&member)[0].key)
+        let measured_keys = text.drain_reshapes().0.collect::<Vec<_>>();
+        assert_eq!(measured_keys.len(), 1);
+        let node_key = measured_keys[0];
+        let mut measurer = TabLabelMeasurer::new(&mut text, &mut nodes, style, 1.0);
+        let first_glyph = measurer.glyphs(&member)[0].key;
+        assert_eq!(measurer.glyphs(&member)[0].key, first_glyph);
+        (width, node_key, first_glyph)
     };
-    let reshape_keys = text.drain_reshapes().0.collect::<Vec<_>>();
-    assert_eq!(reshape_keys.len(), 1);
-    let node_key = reshape_keys[0];
+    // First paint promotes the measured tab label into the display LRU on the same node key.
+    assert_eq!(text.drain_reshapes().0.collect::<Vec<_>>(), [node_key]);
 
     nodes.set_title(item, "A longer tab title");
     let wider = TabLabelMeasurer::new(&mut text, &mut nodes, style, 1.0).tab_width(&member);

@@ -514,6 +514,7 @@ pub struct BaseRuntime {
     owner: Option<(TreeId, StoreId)>,
     seat_scopes: FxHashMap<InstanceId, input::SeatScopes>,
     owned_seat_scopes: FxHashMap<SeatId, OccupantId>,
+    seat_scope_candidates: FxHashMap<SeatId, OccupantId>,
     projector: Option<ControlProjector>,
     controls: SlotMap<ControlId, ControlState>,
     roots: FxHashMap<NodeId, ControlId>,
@@ -869,6 +870,7 @@ impl BaseRuntime {
             self.authored_read_only.remove(&node);
         }
         mount.unmount(tree, store)?;
+        self.retire_seat_scopes(tree, instance);
         let mut removed = SmallVec::new();
         self.retire_mounted_controls(tree, store, instance, &mut removed);
         self.publish_parts(removed, SmallVec::new());

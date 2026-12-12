@@ -1186,6 +1186,14 @@ impl MountedBlueprint {
             }
             None
         };
+        /// Validates instantiated part cardinality and pairing against external catalog descriptors.
+        pub fn validate_descriptor_parts(&self, descriptors: &crate::schema::DescriptorCatalog) -> std::result::Result<(), String> = {
+            #[cfg(feature = "source")]
+            if let Some(mount) = &self.mounted_bundle {
+                return mount.validate_descriptor_parts(descriptors);
+            }
+            Ok(())
+        };
         /// Resolves the write contract after template arguments and keyed row paths are projected.
         pub fn write_binding(&self, id: NodeId, property: &str) -> Option<fret_core::WriteBinding> = {
             if let Some(inputs) = &self.controller_inputs {

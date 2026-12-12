@@ -79,6 +79,8 @@ records! {
         pub weight: Option<FontWeight>,
         /// Font size override in logical pixels.
         pub size: Option<f32>,
+        /// Extra horizontal tracking between glyphs in logical pixels.
+        pub letter_spacing: Option<f32>,
         /// Draws a line below glyphs in the span.
         pub underline: bool,
         /// Draws a line through glyphs in the span.

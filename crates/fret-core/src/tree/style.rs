@@ -786,8 +786,10 @@ style_columns! {
         padding in padding: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
         /// Space outside the border box.
         margin in margin: EdgeInsets [STYLE_LAYOUT] = EdgeInsets::ZERO,
-        /// Cascade precedence for the horizontal edges of padding, margin, inset, and border, respectively.
+        /// Cascade precedence for the horizontal edges of padding, margin, inset, and border width, respectively.
         inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 4] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 4],
+        /// Independent cascade precedence for horizontal border color overrides (start/end vs left/right).
+        border_color_edge_precedence in border_color_precedence: InlineEdgePrecedence [Dirty::PAINT] = InlineEdgePrecedence::default(),
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(read_length()?),
         /// Insets the scroll target region used when revealing content.
@@ -1187,8 +1189,11 @@ impl StyleColumns {
         }
         let mut colors = physical.copied().unwrap_or_default();
         if let Some(&inline) = inline {
-            self.border_edge_precedence(id)
-                .resolve_overrides(&mut colors, inline, direction);
+            let precedence = self
+                .border_color_edge_precedence(id)
+                .copied()
+                .unwrap_or_default();
+            precedence.resolve_overrides(&mut colors, inline, direction);
         }
         let [left, right, top, bottom] =
             colors.map(|color| color.unwrap_or(self.visual[id].border_color));

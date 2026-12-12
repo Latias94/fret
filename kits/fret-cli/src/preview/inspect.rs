@@ -284,7 +284,7 @@ fn host_limits(
                 mounted
                     .wrapped_controller(node)
                     .and_then(|name| catalog.controller_key_for(name))
-                    .or_else(|| catalog.controller_key_for(tag))
+                    .or_else(|| catalog.tag_controller_key(tag))
             };
             if let Some(controller) = controller {
                 report.limit(

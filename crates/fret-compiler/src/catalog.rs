@@ -331,6 +331,8 @@ pub(crate) struct RecordField {
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Coercion {
     pub(crate) property: String,
+    #[serde(default)]
+    pub(crate) runtime: String,
     pub(crate) conversion: Conversion,
 }
 

@@ -31,6 +31,13 @@ pub(super) fn push_span_metrics(
         if let Some(size) = span.size {
             budget.push(builder, StyleProperty::FontSize(size), range.clone());
         }
+        if let Some(spacing) = span.letter_spacing {
+            budget.push(
+                builder,
+                StyleProperty::LetterSpacing(spacing),
+                range.clone(),
+            );
+        }
         if let Some(weight) = span.weight {
             budget.push(builder, weight, range.clone());
         }

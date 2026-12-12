@@ -193,12 +193,22 @@ impl ProjectCatalog {
         standard_tags()
     }
 
-    /// Resolves a controller tag or `wraps` controller name to its catalog descriptor key,
+    /// Resolves a `wraps` controller name to its catalog descriptor key,
     /// excluding built-in primitive layout and paint elements (`fret-data`).
     pub fn controller_key_for(&self, name: &str) -> Option<&str> {
         let key = controller_key(name);
         self.controls.descriptors.iter().find_map(|descriptor| {
             (descriptor.package != "fret-data" && controller_key(&descriptor.key) == key)
+                .then_some(descriptor.key.as_str())
+        })
+    }
+
+    /// Resolves a direct element tag name to a non-primitive catalog descriptor key.
+    /// Unlike [`Self::controller_key_for`], this requires an exact tag key match so
+    /// built-in primitives like `button` do not collide with `base_button`.
+    pub fn tag_controller_key(&self, tag: &str) -> Option<&str> {
+        self.controls.descriptors.iter().find_map(|descriptor| {
+            (descriptor.package != "fret-data" && descriptor.key == tag)
                 .then_some(descriptor.key.as_str())
         })
     }

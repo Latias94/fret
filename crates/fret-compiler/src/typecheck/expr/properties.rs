@@ -212,7 +212,7 @@ impl Checker<'_> {
                 n,
                 &value,
                 cases,
-                n == "aria_current" || hint.is_some_and(optional),
+                matches!(n, "aria_current" | "pixel_snap") || hint.is_some_and(optional),
             );
         }
         if n == "letter_spacing" {
@@ -244,7 +244,7 @@ impl Checker<'_> {
             n,
             "nine_slice_x" | "nine_slice_y" | "visible_chars_mode" | "cursor"
         );
-        let allows_bool = matches!(n, "aria_current" | "focusable" | "truncate");
+        let allows_bool = matches!(n, "aria_current" | "focusable" | "pixel_snap" | "truncate");
         let valid_type = (allows_null || !optional(value.ty))
             && match base(value.ty) {
                 TY_U64_ID => true,

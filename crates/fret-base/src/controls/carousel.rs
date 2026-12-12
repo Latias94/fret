@@ -180,10 +180,11 @@ impl Carousel {
             self.autoplay = autoplay;
         }
         self.swipe_enabled = prop("swipe").as_bool().unwrap_or(true);
-        self.threshold = crate::controls::drag_number::scalar(&prop("swipe-threshold"))
-            .map(|value| value as f32)
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(36.0);
+        self.threshold =
+            crate::controls::drag_number::length_px_or_scalar(&prop("swipe-threshold"))
+                .map(|value| value as f32)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(36.0);
     }
 
     pub(crate) fn default_value(&self) -> UiValue {

@@ -17,6 +17,7 @@ pub(super) struct LayoutSpan<'a> {
     pub family: Option<&'a str>,
     pub style: Option<FontStyle>,
     pub size: Option<f32>,
+    pub letter_spacing: Option<f32>,
     pub weight: Option<FontWeight>,
     pub variations: Option<&'a FontVariationSettings>,
     pub features: Option<&'a FontFeatureSettings>,
@@ -56,6 +57,7 @@ impl RichText {
                 family: span.font_family.as_deref(),
                 style: span.font_style,
                 size: span.size.filter(|size| size.is_finite() && *size > 0.0),
+                letter_spacing: span.letter_spacing.filter(|spacing| spacing.is_finite()),
                 weight: span.weight,
                 variations: span.font_variations.as_ref(),
                 features: span.font_features.as_ref(),
@@ -63,6 +65,7 @@ impl RichText {
             (shape.family.is_some()
                 || shape.style.is_some()
                 || shape.size.is_some()
+                || shape.letter_spacing.is_some()
                 || shape.weight.is_some()
                 || shape.variations.is_some()
                 || shape.features.is_some())

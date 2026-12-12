@@ -147,4 +147,39 @@ fn catalog_part_contract_matches_admission_with_the_hosts_tag() {
             );
         }
     }
+
+    // Even when an unrelated `if` branch defers static catalog part checking,
+    // instantiated descriptor anatomy validation must still catch missing required parts
+    // using the borrowed `ProjectCatalog::descriptors()` without leaking runtime tags.
+    let deferred_missing = "@fret(1)\nextern show_note: Bool = \"note\"\nexport component Main() wraps headless::StudioKnob { row &knob { if show_note { box &note } } }\n";
+    let mut fs = fret_compiler::MemoryPackageFs::new();
+    fs.insert_text(
+        "app/fret.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nrole='app'\nentry='src/main.fret'\n",
+    );
+    fs.insert_text("app/src/main.fret", deferred_missing);
+    let root = Path::new("app");
+    let project =
+        fret_tooling::project::compile_project(&catalog.package_files(&fs, root), root, |path| {
+            path.display().to_string()
+        })
+        .unwrap();
+    let bundle = project.bundle.expect("deferred component compiles");
+    let mut tree = fret_core::UiTree::default();
+    let mut store = DataStore::default();
+    let mounted = bundle
+        .mount(
+            "Main",
+            &mut tree,
+            &mut store,
+            BundleMountOptions {
+                tags: catalog.tags(),
+                ..BundleMountOptions::default()
+            },
+        )
+        .unwrap();
+    let err = mounted
+        .validate_descriptor_parts(catalog.descriptors())
+        .unwrap_err();
+    assert_eq!(err, "`studio_knob` requires part `dial`");
 }

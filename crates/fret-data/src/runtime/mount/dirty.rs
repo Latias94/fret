@@ -352,6 +352,14 @@ impl Link<'_> {
                     self.pseudo(node, target, true);
                     if u16::from_le_bytes([lo, hi]) & (1 << 6) != 0 {
                         self.direction(Some(node), target);
+                        for source in &self.mount.nodes[node].visual_sources {
+                            if source.mask & (1 << 6) != 0
+                                && let Some(id) =
+                                    self.mount.scoped_handle(source.instance, source.target)
+                            {
+                                push(self.readers.direction.entry(id).or_default(), target);
+                            }
+                        }
                     }
                 }
             }

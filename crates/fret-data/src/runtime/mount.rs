@@ -1674,8 +1674,12 @@ impl MountedBundle {
 
     /// Resolves the live seat for a retained node's authored input seat role.
     pub fn input_scope_seat(&self, tree: &UiTree, id: NodeId) -> Option<fret_core::SeatId> {
+        if self.tree != tree.id() {
+            return None;
+        }
         tree.kind(id)?;
-        let role = self.input_role(id)?;
+        let index = self.live_node_index(id)?;
+        let role = self.nodes[index].input_role.as_deref()?;
         let seat = self
             .input_roles
             .iter()
@@ -1684,8 +1688,12 @@ impl MountedBundle {
         (tree.input_seat_generation(seat) == generation).then_some(seat)
     }
 
-    /// Returns the verified `AssetRef<Cursor>` BLAKE3-128 digest projected on a live node.
+    /// Returns the verified `AssetRef<Cursor>` BLAKE3-128 digest projected on a live visible node.
     pub fn node_cursor_asset(&self, id: NodeId) -> Option<[u8; 16]> {
+        let index = self.live_node_index(id)?;
+        if !self.nodes[index].visible {
+            return None;
+        }
         self.node_cursors.get(&id).copied()
     }
 

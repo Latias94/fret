@@ -1007,7 +1007,10 @@ impl Range {
     pub fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         let number = |name| scalar(&prop(name));
         let step = number("step").filter(|value| *value > 0.0);
-        self.min_thumb = number("min-thumb-length").unwrap_or_default().max(0.0);
+        self.min_thumb =
+            crate::controls::drag_number::length_px_or_scalar(&prop("min-thumb-length"))
+                .unwrap_or_default()
+                .max(0.0);
         if matches!(self.model, Model::Bar(_) | Model::Area(_)) {
             let visibility = prop("visibility");
             if visibility.as_str().is_some() || self.overlay.is_some() {

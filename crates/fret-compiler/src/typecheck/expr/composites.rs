@@ -178,6 +178,7 @@ impl Checker<'_> {
         hint: impl Fn(&str) -> Option<Ty>,
     ) -> Option<BTreeMap<String, Expr>> {
         let mut fields = BTreeMap::new();
+        let mut segment_seen = std::collections::BTreeSet::new();
         for entry in record.items() {
             match entry {
                 ast::RecordEntry::Field(field) => {
@@ -189,11 +190,13 @@ impl Checker<'_> {
                     } else {
                         self.expr(site, env, ast, hint)?
                     };
-                    if fields.insert(name, value).is_some() {
+                    if !segment_seen.insert(name.clone()) {
                         self.error(site, field.syntax(), "E205", "duplicate record field");
                     }
+                    fields.insert(name, value);
                 }
                 ast::RecordEntry::Spread(spread) => {
+                    segment_seen.clear();
                     let value = self.expr(site, env, spread.value()?, None)?;
                     if !self.public(site, spread.syntax(), &value, "a record spread", false) {
                         return None;

@@ -340,6 +340,7 @@ impl ControlSpec {
             .with_control_behavior(self.control_metadata())
             .with_projected_contract("fret-base", 1)
             .with_property_coercions(self.metadata.coercions)
+            .with_scalar_coercions(self.metadata.scalar_coercions)
             .with_port_domains(self.metadata.port_domains)
             .with_template_ref_props(self.metadata.template_ref_props);
         let tag = if let Some(reset) = self.metadata.reset {

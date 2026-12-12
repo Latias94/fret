@@ -123,7 +123,7 @@ fn physical_and_logical_border_colors_follow_border_precedence_in_both_direction
             style.border_color = Color::WHITE;
             style.border_color_overrides = [Some(physical), None, Some(Color::TRANSPARENT), None];
             style.border_inline_colors = [Some(start), Some(end)];
-            style.inline_edge_precedence[3] = InlineEdgePrecedence::from_order([3, 1, 2, 0]);
+            style.border_color_edge_precedence = InlineEdgePrecedence::from_order([3, 1, 2, 0]);
         }),
     );
     for (direction, left, right) in [

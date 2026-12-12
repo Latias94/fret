@@ -513,7 +513,7 @@ impl TreeView {
         self.activate_on_click = prop("activate-on-click") == UiValue::Bool(true);
         self.swipe_toggle = prop("swipe-toggle") == UiValue::Bool(true);
         let height = row_height(Some(&prop("row-height")));
-        let indentation = scalar(&prop("indentation"))
+        let indentation = crate::controls::drag_number::length_px_or_scalar(&prop("indentation"))
             .map(|value| value as f32)
             .filter(|value| value.is_finite() && *value >= 0.0)
             .unwrap_or_default();

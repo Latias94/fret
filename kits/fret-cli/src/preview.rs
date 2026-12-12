@@ -1424,7 +1424,14 @@ fn render_entry(
             report.record_oracle(finding);
         }
     }
-    report.phases.mount = Status::Passed;
+    if let Err(message) = probe
+        .mounted
+        .validate_descriptor_parts(options.catalog.descriptors())
+    {
+        report.fail(Phase::Mount, "control_part", message, None);
+    } else {
+        report.phases.mount = Status::Passed;
+    }
     if matches!(
         mode,
         RenderMode::Preview {

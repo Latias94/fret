@@ -373,12 +373,15 @@ impl Subscriber {
         let mut normal_axes = 0;
         let mut size_declared = false;
         let mut normal_padding = partial_padding;
+        let mut normal_gap = 0u8;
+        let mut dynamic_flow_axis = false;
         let mut layouts: SmallVec<[ContainerQueryLayout; 4]> = self
             .declarations
             .iter()
             .map(|declaration| {
                 let prop = &node.props[declaration.property];
                 let name = name(declaration);
+                dynamic_flow_axis |= matches!(name, "dir" | "axis");
                 let layout = if declaration.conjunction_host.is_some()
                     && style::is_query_layout(name, &node.tag)
                     && !(partial_padding && matches!(name, "pad" | "padding"))
@@ -409,6 +412,7 @@ impl Subscriber {
                 if layout == ContainerQueryLayout::default() {
                     normal_axes |= size_axes(name);
                     normal_padding |= matches!(name, "pad" | "padding");
+                    normal_gap |= gap_axes(name);
                 }
                 layout
             })
@@ -427,7 +431,37 @@ impl Subscriber {
                 layout.padding = None;
             }
         }
+        if normal_gap != 0 {
+            for (layout, declaration) in layouts.iter_mut().zip(&self.declarations) {
+                if gap_axes(name(declaration)) & normal_gap != 0 {
+                    layout.gap = None;
+                    layout.row_gap = None;
+                    layout.column_gap = None;
+                }
+            }
+        }
+        // When a container query mutates `dir`/`axis` on the same node, axis-dependent
+        // alignment must cascade against the final effective flow axis rather than `base`.
+        if dynamic_flow_axis {
+            for (layout, declaration) in layouts.iter_mut().zip(&self.declarations) {
+                if matches!(
+                    name(declaration),
+                    "align_x" | "align_y" | "align" | "distribute"
+                ) {
+                    *layout = ContainerQueryLayout::default();
+                }
+            }
+        }
         layouts
+    }
+}
+
+fn gap_axes(name: &str) -> u8 {
+    match name {
+        "gap" => 3,
+        "gap_x" | "column_gap" => 1,
+        "gap_y" | "row_gap" => 2,
+        _ => 0,
     }
 }
 

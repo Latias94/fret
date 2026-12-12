@@ -2142,19 +2142,34 @@ impl TextLayoutCache {
                 + tree.glyph_effect(style).map_or(0.0, |sample| sample.effect.displacement());
             if y - margin >= clip.y + clip.height { return false; }
             // Above the clip, multiline text may extend below its allocated box.
-            let presentation = tree.text_presentation(id);
-            let (style, scale) = presentation.shaping_style(style).normalized(scale);
-            let presentation = presentation.shaping_key();
-            self.entries.get((tree.id(), id)).filter(|entry| {
+            let raw_presentation = tree.text_presentation(id);
+            let (style, scale) = raw_presentation.shaping_style(style).normalized(scale);
+            let presentation = raw_presentation.shaping_key();
+            let edit = tree.text_edit(id);
+            let align = tree.text_alignment(id, edit, tree.authored_semantics(id));
+            if let Some(entry) = self.entries.get((tree.id(), id)).filter(|entry| {
                 entry.presentation == presentation && entry.matches(value, style, scale, self.font_db_rev())
                     && entry.line_width == Some(entry.width_key(Some(bounds.width), scale))
                     && entry.numeric.is_none_or(|line| line.fits(style, AvailableSpace::Definite(bounds.width)))
-            }).is_none_or(|entry| {
-                let edit = tree.text_edit(id);
-                let align = tree.text_alignment(id, edit, tree.authored_semantics(id));
+            }) {
                 let origin = entry.origin(align, bounds, [0.0; 2], snap, edit.is_some());
-                origin[1] + offset[1] + entry.height() + margin > clip.y
-            })
+                return origin[1] + offset[1] + entry.height() + margin > clip.y;
+            }
+            if raw_presentation == TextPresentation::default()
+                && edit.is_none()
+                && self.trees.get(&tree.id()).and_then(|input| input.isolates.get(&id)).is_none()
+                && let Some(input) = MeasureInput::new(TextContent::Plain(value), style, scale, self.font_db_rev())
+                && let Some(measured) = self.measured.get((tree.id(), id)).filter(|entry| entry.matches(input))
+                && let Some(size) = measured.metrics.get(AvailableSpace::Definite(bounds.width), input.scale)
+            {
+                let block = size.first_line.map_or_else(
+                    || TextBlock { height: size.size.1, top_trim: 0.0 },
+                    |first| first.block,
+                );
+                let origin = align.origin(bounds, [0.0; 2], snap, block, false);
+                return origin[1] + offset[1] + size.size.1 + block.top_trim + margin > clip.y;
+            }
+            true
         };
     }
 

@@ -338,6 +338,7 @@ data_records! {
         record_types: Option<fn() -> Vec<crate::schema::TypeDescriptor>>,
         pub(crate) root_part: Option<(crate::schema::PartRole, &'static [&'static str])>,
         pub(crate) property_coercions: &'static [crate::schema::PropertyCoercionSpec],
+        pub(crate) scalar_coercions: &'static [crate::schema::PropertyCoercionSpec],
         pub(crate) port_domains: &'static [crate::schema::PortDomainSpec],
         pub(crate) template_ref_props: &'static [&'static str],
         pub(crate) virtual_source_policy: crate::schema::VirtualSourcePolicy,
@@ -659,6 +660,7 @@ impl TagSpec {
             && same_factory(self.authoring, other.authoring)
             && self.root_part == other.root_part
             && self.property_coercions == other.property_coercions
+            && self.scalar_coercions == other.scalar_coercions
             && self.port_domains == other.port_domains
             && self.template_ref_props == other.template_ref_props
             && self.virtual_source_policy == other.virtual_source_policy
@@ -689,6 +691,7 @@ impl TagSpec {
             record_types: None,
             root_part: None,
             property_coercions: &[],
+            scalar_coercions: &[],
             port_domains: &[],
             template_ref_props: &[],
             virtual_source_policy: crate::schema::VirtualSourcePolicy::Adapter,
@@ -804,6 +807,15 @@ impl TagSpec {
         coercions: &'static [crate::schema::PropertyCoercionSpec],
     ) -> Self {
         self.property_coercions = coercions;
+        self
+    }
+
+    /// Registers same-name scalar coercions (e.g. `Length::Px` or `Number` for distances).
+    pub const fn with_scalar_coercions(
+        mut self,
+        coercions: &'static [crate::schema::PropertyCoercionSpec],
+    ) -> Self {
+        self.scalar_coercions = coercions;
         self
     }
 
