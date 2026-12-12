@@ -1,16 +1,14 @@
-use std::ops::Range;
-
 use fret_render::{Color, DrawCmd, DrawList, FontScope, Rect};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{PaintDamage, PaintKey, PaintNode, SubtreeMissReason};
-use crate::{NodeId, PseudoState, SurfaceMapping, UiTree, spatial::PixelGrid};
+use super::{PaintDamage, PaintExtractionStats, PaintKey, PaintNode, SubtreeMissReason};
+use crate::{NodeId, SurfaceMapping, UiTree, layout::ViewportMetrics, spatial::PixelGrid};
 
 mod inputs;
 mod replay;
-pub(super) use inputs::{Probe, ProbeContext};
-pub(super) use replay::{Capture, RichCache};
+pub(super) use inputs::{InheritedPaint, ProbeContext, supports_rich};
+pub(super) use replay::{Capture, RichCache, Stamp};
 
 const MIN_NODES: usize = 8;
 const MAX_NODES: usize = 256;
@@ -20,9 +18,11 @@ const MAX_SURFACE_NODES: usize = 16_384;
 pub(super) struct FrameInputs {
     order: u64,
     layout: u64,
+    global_paint: u64,
     mapping: Option<SurfaceMapping>,
     grid: Option<[u32; 3]>,
     scale: u32,
+    viewport: Option<ViewportMetrics>,
     fonts: FontScope,
     flags: [bool; 2],
 }
@@ -40,9 +40,11 @@ impl FrameInputs {
         Self {
             order: tree.paint_order_revision(),
             layout: tree.surface_geometry_revision(root),
+            global_paint: tree.global_paint_revision(),
             mapping,
             grid: grid.map(|(grid_scale, [x, y])| [grid_scale, x, y].map(f32::to_bits)),
             scale: scale.to_bits(),
+            viewport: tree.layout_view(root),
             fonts,
             flags,
         }
@@ -57,9 +59,12 @@ impl FrameInputs {
             Some(SubtreeMissReason::ScaleOrSurfaceChanged)
         } else if self.fonts != previous.fonts {
             Some(SubtreeMissReason::FontScopeChanged)
-        } else if self.layout != previous.layout || self.flags[0] != previous.flags[0] {
+        } else if self.layout != previous.layout
+            || self.viewport != previous.viewport
+            || self.flags[0] != previous.flags[0]
+        {
             Some(SubtreeMissReason::DirtyLayout)
-        } else if self.flags != previous.flags {
+        } else if self.flags != previous.flags || self.global_paint != previous.global_paint {
             Some(SubtreeMissReason::DirtyPaint)
         } else {
             None
@@ -70,7 +75,7 @@ impl FrameInputs {
 /// A bounded set of disjoint subtrees in one `(TreeId, root)` paint order.
 ///
 /// Only admitted plain-box slices occupy the flat arenas, with room for one command per node.
-/// A dirty subtree overwrites its own slice, not its siblings' or a growing append log.
+/// Each subtree overwrites its own slice when its paint revision changes.
 #[derive(Debug, Default)]
 pub(super) struct SubtreeCache {
     inputs: Option<FrameInputs>,
@@ -85,12 +90,12 @@ pub(super) struct SubtreeCache {
 struct BoxSample {
     bounds: Rect,
     fill: Color,
-    pseudo: PseudoState,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Slice {
-    anchor: [u32; 2],
+    revision: u64,
+    anchor: [u32; 4],
     origin: Option<[u32; 2]>,
     offset: usize,
     count: Option<usize>,
@@ -129,31 +134,16 @@ impl BoxSample {
         Some(Self {
             bounds: tree.local_bounds(id)?,
             fill: visual.background,
-            pseudo: tree.pseudo_state(id),
         })
-    }
-
-    fn difference(self, other: Self) -> Option<SubtreeMissReason> {
-        let rect = |Rect {
-                        x,
-                        y,
-                        width,
-                        height,
-                    }| [x, y, width, height].map(f32::to_bits);
-        if rect(self.bounds) != rect(other.bounds) {
-            Some(SubtreeMissReason::DirtyLayout)
-        } else if self.pseudo != other.pseudo
-            || self.fill.to_array().map(f32::to_bits) != other.fill.to_array().map(f32::to_bits)
-        {
-            Some(SubtreeMissReason::DirtyPaint)
-        } else {
-            None
-        }
     }
 
     fn draws(self) -> bool {
         self.bounds.width > 0.0 && self.bounds.height > 0.0 && self.fill.a > 0.0
     }
+}
+
+fn rect_bits(rect: Rect) -> [u32; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(f32::to_bits)
 }
 
 impl SubtreeCache {
@@ -201,48 +191,32 @@ impl SubtreeCache {
     pub(super) fn emit(
         &mut self,
         tree: &UiTree,
-        order: &[PaintNode],
-        range: Range<usize>,
+        nodes: &[PaintNode],
         origin: Option<[f32; 2]>,
         out: &mut DrawList,
         damage: Option<&mut PaintDamage>,
+        stats: &mut PaintExtractionStats,
     ) -> Outcome {
-        let start = range.start;
-        let nodes = &order[range.clone()];
-        let Some(anchor) = nodes[0]
-            .rect(tree, origin)
-            .map(|rect| [rect.x, rect.y].map(f32::to_bits))
-        else {
+        let root = nodes[0];
+        let start = root.end - nodes.len();
+        let revision = tree.subtree_paint_revision(root.id);
+        let Some(anchor) = root.rect(tree, origin).map(rect_bits) else {
             return Outcome::Unsupported;
         };
         let origin_bits = origin.map(|origin| origin.map(f32::to_bits));
         let previous = self.slices.get(&start).copied();
-        let reason =
-            if let Some((slice, count)) = previous.and_then(|slice| Some((slice, slice.count?))) {
-                if (slice.anchor, slice.origin) != (anchor, origin_bits) {
-                    SubtreeMissReason::DirtyLayout
-                } else {
-                    match validate(
-                        tree,
-                        nodes,
-                        &self.samples[slice.offset..slice.offset + nodes.len()],
-                    ) {
-                        Ok(()) => {
-                            self.emit_slice(out, damage, nodes, slice.offset, count);
-                            return Outcome::Hit;
-                        }
-                        Err(reason) => reason,
-                    }
-                }
-            } else {
-                previous.map_or_else(|| self.initial_reason(), |_| SubtreeMissReason::DirtyPaint)
-            };
+        if let Some(slice) = previous
+            && let Some(count) = slice.count
+            && (slice.revision, slice.anchor, slice.origin) == (revision, anchor, origin_bits)
+        {
+            self.emit_slice(out, damage, nodes, slice.offset, count);
+            return Outcome::Hit;
+        }
         let mut sampled = SmallVec::<[(BoxSample, Rect); MAX_NODES]>::new();
-        if reason == SubtreeMissReason::UnsupportedFeature
-            || walk_shapes(tree, nodes, origin, |sample, bounds| {
-                sampled.push((sample, bounds))
-            })
-            .is_none()
+        if walk_shapes(tree, nodes, origin, stats, |sample, bounds| {
+            sampled.push((sample, bounds))
+        })
+        .is_none()
         {
             if let Some(slice) = self.slices.get_mut(&start) {
                 slice.count = None;
@@ -251,6 +225,22 @@ impl SubtreeCache {
         }
         let offset = previous.map_or(self.samples.len(), |slice| slice.offset);
         let end = offset + nodes.len();
+        let reason = previous.map_or_else(
+            || self.initial_reason(),
+            |slice| {
+                if (slice.anchor, slice.origin) != (anchor, origin_bits)
+                    || slice.count.is_some()
+                        && self.samples[offset..end]
+                            .iter()
+                            .zip(&sampled)
+                            .any(|(old, (new, _))| rect_bits(old.bounds) != rect_bits(new.bounds))
+                {
+                    SubtreeMissReason::DirtyLayout
+                } else {
+                    SubtreeMissReason::DirtyPaint
+                }
+            },
+        );
         if end > self.samples.len() {
             self.samples.resize(end, BoxSample::default());
             self.commands.resize(end, DrawCmd::PopTransform);
@@ -276,6 +266,7 @@ impl SubtreeCache {
         self.slices.insert(
             start,
             Slice {
+                revision,
                 anchor,
                 origin: origin_bits,
                 offset,
@@ -305,27 +296,11 @@ impl SubtreeCache {
     }
 }
 
-/// With no persistent general paint revision, trust exact live inputs, not the dirty queue.
-/// A host may clear that queue or alternate surfaces without extracting this subtree.
-/// The bounded probe replaces the general paint walk on a hit; it never validates unrelated nodes.
-fn validate(
-    tree: &UiTree,
-    nodes: &[PaintNode],
-    samples: &[BoxSample],
-) -> Result<(), SubtreeMissReason> {
-    for (&node, &previous) in nodes.iter().zip(samples) {
-        let current = BoxSample::sample(tree, node).ok_or(SubtreeMissReason::UnsupportedFeature)?;
-        if let Some(reason) = previous.difference(current) {
-            return Err(reason);
-        }
-    }
-    Ok(())
-}
-
 fn walk_shapes(
     tree: &UiTree,
     nodes: &[PaintNode],
     mut origin: Option<[f32; 2]>,
+    stats: &mut PaintExtractionStats,
     mut visit: impl FnMut(BoxSample, Rect),
 ) -> Option<()> {
     let order_start = nodes[0].end - nodes.len();
@@ -338,6 +313,7 @@ fn walk_shapes(
             origin = parent;
             let _ = ancestors.pop();
         }
+        stats.probe_node();
         let sample = BoxSample::sample(tree, node)?;
         let bounds = node.rect(tree, origin)?;
         visit(sample, bounds);

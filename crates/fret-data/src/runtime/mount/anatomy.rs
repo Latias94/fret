@@ -33,10 +33,17 @@ pub(super) fn wrapped_controller(
     })
 }
 
+pub(super) fn wrapper_symbol(owner: &rom::Owner) -> Option<u32> {
+    owner
+        .children(0)
+        .find(|(_, node)| node.tag == rom::WRAPS)
+        .map(|(_, wraps)| wraps.symbol)
+}
+
 fn wrapper_name<'a>(bundle: &'a FretBundle, owner: &rom::Owner) -> Option<&'a str> {
-    let (_, wraps) = owner.children(0).find(|(_, node)| node.tag == rom::WRAPS)?;
+    let symbol = wrapper_symbol(owner)?;
     bundle
-        .string(wraps.symbol)?
+        .string(symbol)?
         .rsplit_once("::")
         .map(|(_, name)| name)
 }

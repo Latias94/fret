@@ -112,7 +112,7 @@ impl UiTree {
             if in_flow {
                 self.on_lifecycle_transition(crate::lifecycle::Transition::NodeHidden(id));
             }
-            self.style_changed(id, super::PAINT_A11Y | super::DirtyFlags::HIT, false, true);
+            self.style_changed(id, super::PAINT_A11Y | super::DirtyFlags::HIT, true, true);
         }
         if presence == PanelPresence::ExitPaint && self.start_exit(id) {
             return Some(PanelExit {
@@ -291,6 +291,7 @@ impl UiTree {
             }
             tree.freeze_typography_for_exit(node);
             tree.exclude_exiting_snapshot_from_layout(node);
+            tree.mark_subtree_paint(node);
             tree.clear_semantic_announcement_for_exit(node);
             tree.mark_semantics(node);
             if tree.layers.is_layer_root(node) {
@@ -323,6 +324,7 @@ impl UiTree {
             tree.exit_snapshots.layers.remove(node);
             tree.thaw_typography_for_exit(node);
             tree.restore_exiting_snapshot_to_layout(node);
+            tree.mark_subtree_paint(node);
             tree.mark_semantics(node);
             if tree.layers.is_layer_root(node)
                 && let Some(parent) = tree.state_parent(node)

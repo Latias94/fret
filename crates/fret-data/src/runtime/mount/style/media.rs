@@ -101,6 +101,17 @@ impl MediaProjection {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.sprite.is_none()
+            && !self.inline_icon.has_icon()
+            && self.texture_fallback.texture.is_none()
+            && self.texture_fallback.color.is_none()
+            && self.bg_image.is_none()
+            && self.viewport.is_none()
+            && self.color_matrix.is_none()
+            && self.backdrop_saturation.is_none()
+    }
+
     pub(super) fn has_background_image(&self) -> bool {
         self.bg_image.is_some()
     }

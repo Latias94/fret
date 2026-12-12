@@ -238,6 +238,7 @@ struct Site {
     keyed_row: bool,
     structural_branch: bool,
     controller: Option<(&'static str, usize)>,
+    wrapped_symbol: Option<u32>,
     root_directives: SmallVec<[(usize, usize); 2]>,
 }
 
@@ -375,6 +376,7 @@ impl MountedBundle {
                 keyed_row: false,
                 structural_branch: false,
                 controller: build.controller(entry).map(|tag| (tag, instance)),
+                wrapped_symbol: build.wrapped_symbol(entry),
                 root_directives: SmallVec::new(),
             };
             #[cfg(feature = "source")]
@@ -571,6 +573,10 @@ impl Build<'_> {
             &self.mount.tags,
         )
         .map(|spec| spec.tag)
+    }
+
+    fn wrapped_symbol(&self, owner: u16) -> Option<u32> {
+        super::anatomy::wrapper_symbol(self.mount.rom.owners.get(&owner)?)
     }
 
     fn instance(
@@ -1345,6 +1351,7 @@ impl Build<'_> {
                 .controller(callee)
                 .map(|tag| (tag, instance))
                 .or(site.controller),
+            wrapped_symbol: self.wrapped_symbol(callee).or(site.wrapped_symbol),
             root_directives,
             ..site.clone()
         };
@@ -1686,6 +1693,7 @@ impl Build<'_> {
         self.mount.nodes.push(Retained {
             record: node_record,
             tag,
+            wrapped_symbol: site.wrapped_symbol,
             part_name,
             self_part,
             input_role,
@@ -1760,6 +1768,7 @@ impl Build<'_> {
                         gates: site.gates.clone(),
                         projection: site.projection.map(|(scope, _)| (scope, Some(parent))),
                         controller: None,
+                        wrapped_symbol: None,
                         root_directives: SmallVec::new(),
                         ..site.clone()
                     },

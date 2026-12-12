@@ -116,7 +116,10 @@ impl UiTree {
         };
         let new_epoch = self.occupants.advance(node);
         self.forget_declarative_portal(node);
-        self.parked_panels.remove(node);
+        if self.parked_panels.remove(node).is_some() {
+            self.invalidate_paint_order();
+            self.mark_subtree_paint(node);
+        }
         self.observe_occupant_retired(old_occupant);
         self.wake_registry.retire_owner(node);
         self.cancel_gestures_for_occupant(old_occupant);

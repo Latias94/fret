@@ -529,7 +529,7 @@ fn projected_pseudo_from(
     pseudo
 }
 
-fn cascade_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, preview: bool) -> u16 {
+fn cascade_local_pseudo(tree: &UiTree, node: &Retained) -> PseudoState {
     let id = node.node;
     let authored = node.authored_pseudo_mask;
     let mut state = tree.pseudo_state(id) - authored;
@@ -551,7 +551,7 @@ fn cascade_pseudo(mount: &MountedBundle, tree: &UiTree, node: &Retained, preview
     if let Some(control) = tree.control_semantics(id) {
         state |= control.state & authored;
     }
-    projected_pseudo_from(mount, tree, node, preview, state)
+    state
 }
 
 fn pseudo_mask(state: PseudoState) -> u16 {
@@ -846,6 +846,8 @@ struct Projection<'a> {
     semantic_description: Option<Option<smol_str::SmolStr>>,
     semantic_test_id: Option<Option<smol_str::SmolStr>>,
     semantic_value: Option<Option<smol_str::SmolStr>>,
+    base_local_pseudo: PseudoState,
+    preview_pseudo: bool,
     local_pseudo_mask: PseudoState,
     local_pseudo_bits: PseudoState,
     semantic_range: [Option<Option<f64>>; 3],

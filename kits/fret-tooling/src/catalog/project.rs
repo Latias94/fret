@@ -193,6 +193,16 @@ impl ProjectCatalog {
         standard_tags()
     }
 
+    /// Resolves a controller tag or `wraps` controller name to its catalog descriptor key,
+    /// excluding built-in primitive layout and paint elements (`fret-data`).
+    pub fn controller_key_for(&self, name: &str) -> Option<&str> {
+        let key = controller_key(name);
+        self.controls.descriptors.iter().find_map(|descriptor| {
+            (descriptor.package != "fret-data" && controller_key(&descriptor.key) == key)
+                .then_some(descriptor.key.as_str())
+        })
+    }
+
     /// Supplies the same catalog snapshot to package compilation and subsequent
     /// source-backed compilation of the captured inputs.
     pub fn package_files<'a>(&'a self, fs: &'a impl PackageFs, root: &Path) -> impl PackageFs + 'a {

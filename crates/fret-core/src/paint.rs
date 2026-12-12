@@ -36,7 +36,10 @@ pub use stats::{
     FullDamageReason, PaintDamagePath, PaintExtractionStats, ScrollPaintFallback, ScrollPaintPath,
     SubtreeMissReason,
 };
-use subtree_cache::{Capture, FrameInputs, Outcome, ProbeContext, RichCache, SubtreeCache};
+use subtree_cache::{
+    Capture, FrameInputs, InheritedPaint, Outcome, ProbeContext, RichCache, Stamp, SubtreeCache,
+    supports_rich,
+};
 pub use text_runs::{TextGlyphRun, inspect_text_runs};
 use verify::Verifier;
 
@@ -931,6 +934,22 @@ fn extract_impl<const PUBLIC: bool>(
             if let Some(reason) = subtree_block {
                 last_stats.miss(reason);
             } else {
+                let initial = subtrees.initial_reason();
+                let reason = match subtrees.rich.try_replay(
+                    tree,
+                    node,
+                    ctx,
+                    initial,
+                    out,
+                    damage.as_deref_mut(),
+                ) {
+                    Ok(()) => {
+                        last_stats.subtree_hits += 1;
+                        index = end;
+                        continue;
+                    }
+                    Err(reason) => reason,
+                };
                 if plain_subtrees
                     && !ctx.subpixel
                     && ctx.clip.is_none()
@@ -939,11 +958,11 @@ fn extract_impl<const PUBLIC: bool>(
                 {
                     match subtrees.emit(
                         tree,
-                        order,
-                        index..end,
+                        &order[index..end],
                         ctx.layout_origin,
                         out,
                         damage.as_deref_mut(),
+                        last_stats,
                     ) {
                         Outcome::Hit => {
                             last_stats.subtree_hits += 1;
@@ -959,40 +978,27 @@ fn extract_impl<const PUBLIC: bool>(
                     }
                 }
                 let context = ProbeContext {
-                    parent: ctx,
+                    parent_origin: ctx.layout_origin,
                     transforms: has_transforms,
                     root_font_size,
-                    list: out,
                 };
-                if subtrees
-                    .rich
-                    .probe
-                    .sample(tree, &order[index..end], index, context)
-                    .is_none()
+                if let Some(inherited) = InheritedPaint::new(tree, node, ctx)
+                    && supports_rich(tree, &order[index..end], context, last_stats).is_some()
                 {
+                    capture = Some(subtrees.rich.capture(
+                        node,
+                        scopes.len(),
+                        out,
+                        damage.as_deref(),
+                        reason,
+                        Stamp {
+                            revision: tree.subtree_paint_revision(id),
+                            inherited,
+                        },
+                    ));
+                } else {
                     subtrees.rich.discard(id);
                     last_stats.miss(SubtreeMissReason::UnsupportedFeature);
-                } else {
-                    let reason = subtrees.initial_reason();
-                    match subtrees
-                        .rich
-                        .try_replay(tree, id, reason, out, damage.as_deref_mut())
-                    {
-                        Ok(()) => {
-                            last_stats.subtree_hits += 1;
-                            index = end;
-                            continue;
-                        }
-                        Err(reason) => {
-                            capture = Some(subtrees.rich.capture(
-                                node,
-                                scopes.len(),
-                                out,
-                                damage.as_deref(),
-                                reason,
-                            ))
-                        }
-                    }
                 }
             }
         }

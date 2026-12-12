@@ -719,6 +719,7 @@ struct Retained {
     identity: u64,
     record: u32,
     tag: SmolStr,
+    wrapped_symbol: Option<u32>,
     part_name: Option<SmolStr>,
     self_part: Option<SmolStr>,
     input_role: Option<SmolStr>,
@@ -1711,6 +1712,18 @@ impl MountedBundle {
     /// Returns the controller or primitive tag attached to a live authored node.
     pub fn tag(&self, node: NodeId) -> Option<&str> {
         Some(self.nodes[self.node_index(node)?].tag.as_str())
+    }
+
+    /// Returns the unqualified `wraps` controller name attached to a component root node,
+    /// even when the host has not registered a runtime behavior for that controller.
+    pub fn wrapped_controller(&self, node: NodeId) -> Option<&str> {
+        let symbol = self.nodes[self.node_index(node)?].wrapped_symbol?;
+        let qualified = self.bundle.string(symbol)?;
+        Some(
+            qualified
+                .rsplit_once("::")
+                .map_or(qualified, |(_, name)| name),
+        )
     }
 
     #[cfg(feature = "source")]

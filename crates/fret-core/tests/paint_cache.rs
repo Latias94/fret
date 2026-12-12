@@ -1,19 +1,20 @@
 use allocation_counter::measure;
 use fret_core::{
-    ClipPath, DragPreview, InputDeviceId, NodeId, NodeKind, NodeStyle, PhysicalSequenceId,
-    PointerButton, PointerId, PointerSequenceKey, SeatId, ThemedBackground, Transform2d, UiTree,
-    UiValue,
+    ClipPath, DragPreview, FocusMode, InputDeviceId, NodeId, NodeKind, NodeStyle,
+    PhysicalSequenceId, PointerButton, PointerId, PointerSequenceKey, PseudoState, SeatId,
+    ThemedBackground, Transform2d, UiTree, UiValue,
     behaviors::{Curve, MotionProperty, TransitionSpec},
     input::{DragKindId, DragPayload},
-    layout::{FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
+    layout::{EdgeInsets, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics},
     paint::{
         FullDamageReason, PaintCache, PaintDamagePath, PaintOverlay, PaintOverlayContext,
         ScrollDrawList, ScrollPaintFallback, ScrollPaintPath, ScrollPaintUpdate, SubtreeMissReason,
         extract_draw_list_unobserved, extract_draw_list_with_damage,
         extract_draw_list_with_overlay, extract_scroll_draw_list,
     },
-    runtime::{ThemeContextId, ThemeScopeDiff},
-    text::TextLayoutCache,
+    runtime::{LayoutNodeFlags, TextMetrics, ThemeContextId, ThemeScopeDiff},
+    semantics::{SemanticsFlags, SemanticsNode, SemanticsRole},
+    text::{TextEditConfig, TextLayoutCache, TextStyle, TextVerticalAlign},
 };
 use fret_render::{
     BlendMode, BorderWidths, BoxShadow, ClipShape, Color, ColorMatrix, Corners, DamageRegion,
@@ -83,6 +84,8 @@ fn ten_thousand_nodes_reuse_clean_rows_and_rebuild_after_dirty_flags_are_cleared
         } else {
             assert_eq!(stats.subtree_hits, 98);
             assert_eq!(stats.subtree_misses(SubtreeMissReason::DirtyPaint), 1);
+            #[cfg(feature = "test-support")]
+            assert_eq!(stats.subtree_probed_nodes(), 101);
             assert_eq!(damage, DamageRegion::from(tree.bounds(last).unwrap()));
         }
         assert_eq!(
@@ -417,6 +420,444 @@ fn changing_an_unused_icon_stroke_cap_does_not_reuse_a_stale_icon_value() {
         1
     );
     assert_eq!(list.icons(), std::slice::from_ref(&edited));
+}
+
+#[test]
+fn manual_ancestor_bounds_invalidate_icon_content_with_a_rounded_anchor() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let parent = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let icon = Icon::new([IconPath::new("M0 0H24V24Z", IconStyle::Fill)]);
+    let (branch, icon) = icon_branch(&mut tree, parent, icon);
+    place(&mut tree, branch, Rect::new(1.0, 0.0, 32.0, 32.0));
+    for _ in 0..257 {
+        tree.spawn_child(parent, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+    }
+    place(
+        &mut tree,
+        parent,
+        Rect::new(16_777_216.0, 0.0, 100.0, 100.0),
+    );
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    for _ in 0..2 {
+        extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    }
+    assert_eq!(cache.last_stats().subtree_hits, 1);
+    let anchor = tree.bounds(branch);
+    let content = tree.content_bounds(icon);
+    let before = list.fingerprint();
+
+    // The branch's rounded anchor stays put, while the icon sums both ancestors.
+    place(&mut tree, root, Rect::new(1.0, 0.0, 100.0, 100.0));
+    assert_eq!(tree.bounds(branch), anchor);
+    assert_ne!(tree.content_bounds(icon), content);
+    tree.clear_dirty();
+    extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 0);
+    assert_ne!(list.fingerprint(), before);
+}
+
+struct RichGroup {
+    branch: NodeId,
+    tile: NodeId,
+    icon: NodeId,
+    text: NodeId,
+}
+
+const GROUP_NODES: u32 = 16;
+
+fn linear_gradient(angle: f32) -> Gradient {
+    Gradient::Linear {
+        angle,
+        stops: smallvec::smallvec![
+            GradientStop {
+                color: Color::WHITE,
+                offset: 0.0
+            },
+            GradientStop {
+                color: Color::BLACK,
+                offset: 1.0
+            },
+        ],
+        color_space: Default::default(),
+    }
+}
+
+fn rich_group(tree: &mut UiTree, root: NodeId, x: f32, y: f32) -> RichGroup {
+    let sized = |width, height| {
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(width);
+            style.height = Length::Px(height);
+            style.flex_shrink = 0.0;
+        })
+    };
+    let branch = tree
+        .spawn_child(root, NodeKind::Box, sized(112.0, 80.0))
+        .unwrap();
+    place(tree, branch, Rect::new(x, y, 112.0, 80.0));
+
+    let mut leaf = |kind, style, bounds: Rect| {
+        let node = tree.spawn_child(branch, kind, style).unwrap();
+        place(tree, node, bounds.translated([x, y]));
+        node
+    };
+    let tile = leaf(
+        NodeKind::Box,
+        sized(24.0, 20.0).with(|style| {
+            style.border_width = 1.0;
+            style.border_color = Color::BLACK;
+            style.background = Color::WHITE;
+        }),
+        Rect::new(2.0, 2.0, 24.0, 20.0),
+    );
+    let icon = leaf(
+        NodeKind::Icon(Icon::new([IconPath::new("M0 0H24V24Z", IconStyle::Fill)])),
+        sized(16.0, 16.0),
+        Rect::new(28.0, 2.0, 16.0, 16.0),
+    );
+    let text = leaf(
+        NodeKind::Text("label".into()),
+        sized(100.0, 24.0).with(|style| style.focus_mode = FocusMode::All),
+        Rect::new(2.0, 26.0, 100.0, 24.0),
+    );
+    leaf(
+        NodeKind::Box,
+        sized(16.0, 16.0).with(|style| {
+            style.decoration = Some(QuadDecoration {
+                gradient: Some(linear_gradient(0.5)),
+                ..Default::default()
+            });
+        }),
+        Rect::new(46.0, 2.0, 16.0, 16.0),
+    );
+    for i in 0..GROUP_NODES - 5 {
+        leaf(
+            NodeKind::Box,
+            sized(4.0, 4.0),
+            Rect::new(i as f32 * 6.0, 54.0, 4.0, 4.0),
+        );
+    }
+    RichGroup {
+        branch,
+        tile,
+        icon,
+        text,
+    }
+}
+
+#[test]
+fn changing_one_rich_group_probes_only_its_sixteen_nodes() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 1_200.0, 480.0));
+    let groups: Vec<_> = (0..50)
+        .map(|i| {
+            rich_group(
+                &mut tree,
+                root,
+                (i % 10) as f32 * 120.0,
+                (i / 10) as f32 * 90.0,
+            )
+        })
+        .collect();
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    text.register_font_bytes(font_test_data::AHEM);
+    cache.set_verify_cache(true);
+    let mut extract = |tree: &UiTree| {
+        extract_draw_list_with_damage(tree, root, &mut text, &mut cache, 1.0, &mut list);
+        cache.last_stats()
+    };
+    let first = extract(&tree);
+    assert_eq!(first.subtree_misses(SubtreeMissReason::FirstExtraction), 50);
+    #[cfg(feature = "test-support")]
+    assert_eq!(first.subtree_probed_nodes(), 50 * GROUP_NODES);
+    let warm = extract(&tree);
+    assert_eq!(warm.subtree_hits, 50);
+    #[cfg(feature = "test-support")]
+    assert_eq!(warm.subtree_probed_nodes(), 0);
+
+    color(&mut tree, groups[0].tile, Color::BLACK);
+    tree.clear_dirty();
+    let edited = extract(&tree);
+    assert_eq!(edited.subtree_hits, 49);
+    assert_eq!(edited.subtree_misses(SubtreeMissReason::DirtyPaint), 1);
+    #[cfg(feature = "test-support")]
+    {
+        assert_eq!(edited.subtree_probed_nodes(), GROUP_NODES);
+        println!(
+            "Rich subtree replay: {} clean hits, {} nodes probed in the edited group, uncached stream and damage matched",
+            edited.subtree_hits,
+            edited.subtree_probed_nodes(),
+        );
+    }
+
+    assert!(tree.project_node_typography(
+        root,
+        TextMetrics::default(),
+        LayoutNodeFlags::OVERRIDE_COLOR
+    ));
+    extract(&tree);
+    assert_eq!(extract(&tree).subtree_hits, 50);
+    tree.node_mut(root)
+        .unwrap()
+        .set_text_color(Color::WHITE)
+        .unwrap();
+    tree.clear_dirty();
+    assert_eq!(
+        extract(&tree).subtree_misses(SubtreeMissReason::DirtyPaint),
+        50
+    );
+}
+
+#[test]
+fn rich_revision_rebuilds_after_visual_mutations_and_editor_transitions() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 240.0, 160.0));
+    let RichGroup {
+        branch,
+        tile,
+        icon,
+        text: label,
+    } = rich_group(&mut tree, root, 0.0, 0.0);
+    for _ in 0..257 {
+        tree.spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+    }
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    text.register_font_bytes(font_test_data::AHEM);
+    cache.set_verify_cache(true);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    let mut fingerprint = list.fingerprint();
+    let mut check = |tree: &mut UiTree, name, changes_pixels, admits| {
+        tree.clear_dirty();
+        extract_draw_list_with_damage(tree, root, &mut text, &mut cache, 1.0, &mut list);
+        assert_eq!(cache.last_stats().subtree_hits, 0, "{name}");
+        if changes_pixels {
+            assert_ne!(fingerprint, list.fingerprint(), "{name}");
+        }
+        fingerprint = list.fingerprint();
+        extract_draw_list_with_damage(tree, root, &mut text, &mut cache, 1.0, &mut list);
+        assert_eq!(cache.last_stats().subtree_hits, u32::from(admits), "{name}");
+    };
+
+    color(&mut tree, tile, Color::BLACK);
+    check(&mut tree, "background", true, true);
+    tree.node_mut(tile)
+        .unwrap()
+        .set_border(3.0, Color::WHITE)
+        .unwrap();
+    check(&mut tree, "border", true, true);
+    tree.node_mut(tile)
+        .unwrap()
+        .set_corners(Corners::all(4.0))
+        .unwrap();
+    check(&mut tree, "radius", true, true);
+    tree.node_mut(tile).unwrap().set_opacity(0.6).unwrap();
+    check(&mut tree, "opacity", true, true);
+    tree.node_mut(tile)
+        .unwrap()
+        .edit_style(|style| {
+            style.decoration = Some(QuadDecoration {
+                shadows: smallvec::smallvec![BoxShadow {
+                    color: Color::BLACK,
+                    blur: 4.0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        })
+        .unwrap();
+    check(&mut tree, "shadow", true, true);
+    tree.node_mut(tile)
+        .unwrap()
+        .edit_style(|style| {
+            style
+                .decoration
+                .get_or_insert_with(QuadDecoration::default)
+                .gradient = Some(linear_gradient(1.0));
+        })
+        .unwrap();
+    check(&mut tree, "gradient", true, true);
+
+    assert!(
+        tree.node_mut(icon)
+            .unwrap()
+            .apply_property("stroke-width", &UiValue::F64(2.0))
+    );
+    check(&mut tree, "icon stroke", true, true);
+    tree.node_mut(label).unwrap().set_text("edit").unwrap();
+    check(&mut tree, "text", true, true);
+    tree.node_mut(label)
+        .unwrap()
+        .set_text_style(Some(TextStyle::default().with(|style| {
+            style.font_size = Length::Px(14.0);
+        })))
+        .unwrap();
+    check(&mut tree, "text style", true, true);
+    tree.node_mut(label)
+        .unwrap()
+        .set_text_color(Color::WHITE)
+        .unwrap();
+    check(&mut tree, "text color", true, true);
+    for (state, name) in [
+        (PseudoState::HOVERED, "hover"),
+        (PseudoState::ACTIVE, "active"),
+    ] {
+        tree.set_pseudo_state(tile, state, true);
+        assert!(tree.pseudo_state(tile).contains(state));
+        check(&mut tree, name, false, true);
+    }
+
+    tree.node_mut(tile)
+        .unwrap()
+        .edit_style(|style| {
+            let ring = style.decoration.get_or_insert_with(QuadDecoration::default);
+            ring.ring_width = 3.0;
+            ring.ring_color = Color::WHITE;
+        })
+        .unwrap();
+    check(&mut tree, "focus ring", true, true);
+    tree.node_mut(branch)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [2.0, 1.0],
+            ..Default::default()
+        })
+        .unwrap();
+    check(&mut tree, "transform", true, true);
+    tree.node_mut(branch)
+        .unwrap()
+        .edit_style(|style| {
+            style.clip_path =
+                ClipPath::parse("polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%)").unwrap();
+        })
+        .unwrap();
+    check(&mut tree, "clip", true, true);
+
+    tree.set_transitions(
+        tile,
+        &[(
+            MotionProperty::Opacity,
+            TransitionSpec {
+                duration: 1.0,
+                curve: Curve::Linear,
+            },
+        )],
+    );
+    tree.node_mut(tile).unwrap().set_opacity(1.0).unwrap();
+    assert!(tree.tick_animations(0.25));
+    check(&mut tree, "animation tick", true, true);
+
+    let extra = tree
+        .spawn_child(branch, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    place(&mut tree, extra, Rect::new(5.0, 12.0, 9.0, 9.0));
+    color(&mut tree, extra, Color::WHITE);
+    check(&mut tree, "child insertion", true, true);
+    tree.node_mut(extra)
+        .unwrap()
+        .edit_style(|style| style.z_index = -1)
+        .unwrap();
+    check(&mut tree, "z-index", true, true);
+    tree.append_child(root, extra).unwrap();
+    check(&mut tree, "child reparent", true, true);
+    assert!(tree.remove_subtree(extra));
+    check(&mut tree, "child removal", true, true);
+
+    assert!(tree.set_text_vertical_align(label, Some(TextVerticalAlign::Center)));
+    check(&mut tree, "explicit text alignment", true, true);
+    tree.node_mut(label)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(SemanticsRole::Button)))
+        .unwrap();
+    check(&mut tree, "button optical trim", true, false);
+    tree.node_mut(label).unwrap().set_semantics(None).unwrap();
+    check(&mut tree, "button optical trim cleared", true, true);
+
+    tree.node_mut(root)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::default().with(|node| {
+            node.flags = SemanticsFlags::SECRET;
+        })))
+        .unwrap();
+    check(&mut tree, "inherited text masking", true, false);
+    tree.node_mut(root).unwrap().set_semantics(None).unwrap();
+    check(&mut tree, "inherited text masking removed", true, true);
+
+    tree.set_focus(Some(label));
+    assert_eq!(tree.focused(), Some(label));
+    check(&mut tree, "focused", false, false);
+    tree.set_text_input(label, Some(TextEditConfig::default()));
+    check(&mut tree, "editor attaches", false, false);
+    assert!(tree.set_text_selection_utf16(label, [0, 2]));
+    check(&mut tree, "selected text", true, false);
+    assert!(tree.set_text_selection_utf16(label, [2, 2]));
+    check(&mut tree, "caret", true, false);
+    assert!(tree.tick_caret(0.6));
+    check(&mut tree, "caret blink", true, false);
+    tree.set_focus(None);
+    tree.set_text_input(label, None);
+    check(&mut tree, "editor detaches", false, true);
+}
+
+#[test]
+fn published_text_insets_and_scroll_offsets_invalidate_a_warm_rich_subtree() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let RichGroup {
+        branch,
+        text: label,
+        ..
+    } = rich_group(&mut tree, root, 0.0, 0.0);
+    tree.node_mut(branch)
+        .unwrap()
+        .edit_style(|style| {
+            style.flex_direction = FlexDirection::Column;
+            style.overflow_y = Overflow::Scroll;
+        })
+        .unwrap();
+    let viewport = ViewportMetrics::new([240.0, 160.0]);
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    text.register_font_bytes(font_test_data::AHEM);
+    cache.set_verify_cache(true);
+    tree.layout(LayoutPass::new(viewport).with_text(&mut text, 1.0));
+    let bounds = tree.bounds(label);
+    let mut render = |tree: &mut UiTree, text: &mut TextLayoutCache| {
+        tree.clear_dirty();
+        extract_draw_list_with_damage(tree, root, text, &mut cache, 1.0, &mut list);
+        (list.fingerprint(), cache.last_stats().subtree_hits)
+    };
+    let (initial, _) = render(&mut tree, &mut text);
+    assert_eq!(render(&mut tree, &mut text), (initial, 1));
+    tree.node_mut(label)
+        .unwrap()
+        .edit_style(|style| {
+            style.padding = EdgeInsets::all(Length::Px(3.0));
+        })
+        .unwrap();
+    render(&mut tree, &mut text);
+    tree.layout(LayoutPass::new(viewport).with_text(&mut text, 1.0));
+    assert_eq!(tree.bounds(label), bounds);
+    let (padded, hits) = render(&mut tree, &mut text);
+    assert_eq!(hits, 0);
+    assert_ne!(padded, initial);
+    assert_eq!(render(&mut tree, &mut text), (padded, 1));
+
+    assert!(tree.set_scroll_offset(branch, [0.0, 5.0]));
+    let (scrolled, hits) = render(&mut tree, &mut text);
+    assert_eq!(hits, 0);
+    assert_ne!(scrolled, padded);
+    assert_eq!(render(&mut tree, &mut text), (scrolled, 1));
 }
 
 #[test]
@@ -994,4 +1435,93 @@ fn active_translation_transition_keeps_static_sibling_cached_and_verifies() {
     extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
     extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
     assert_eq!(cache.last_stats().subtree_hits, 2);
+}
+
+#[test]
+fn retargeting_translation_before_first_tick_invalidates_rich_cache_on_pixel_grid() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 200.0, 120.0));
+    let group = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    place(&mut tree, group, Rect::new(8.0, 8.0, 120.0, 60.0));
+    color(&mut tree, group, Color::WHITE);
+    let mut leaves = Vec::new();
+    for index in 0..8 {
+        let leaf = tree
+            .spawn_child(group, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        place(
+            &mut tree,
+            leaf,
+            Rect::new(12.0 + 4.0 * index as f32, 12.0, 16.0, 16.0),
+        );
+        color(&mut tree, leaf, Color::BLACK);
+        leaves.push(leaf);
+    }
+    let mover = leaves[0];
+    assert!(
+        tree.node_mut(mover)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::F64(0.25))
+    );
+    let spec = TransitionSpec {
+        duration: 0.5,
+        curve: Curve::Linear,
+    };
+    tree.set_transitions(mover, &[(MotionProperty::TranslateX, spec)]);
+
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    tree.clear_dirty();
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 1);
+
+    // Start an implicit translation transition and extract immediately BEFORE the first tick.
+    assert!(
+        tree.node_mut(mover)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::F64(24.25))
+    );
+    tree.clear_dirty();
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 0);
+}
+
+#[test]
+fn deep_chain_batch_paint_mutations_coalesce_within_one_epoch() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut chain = Vec::with_capacity(2_000);
+    let mut parent = root;
+    for _ in 0..2_000 {
+        let child = tree
+            .spawn_child(parent, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        place(&mut tree, child, Rect::new(0.0, 0.0, 10.0, 10.0));
+        color(&mut tree, child, Color::WHITE);
+        chain.push(child);
+        parent = child;
+    }
+
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    tree.clear_dirty();
+
+    // Mutating every node in a depth-2,000 chain in one batch coalesces ancestor stamps.
+    for &node in &chain {
+        color(&mut tree, node, Color::BLACK);
+    }
+    tree.clear_dirty();
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert!(list.commands().iter().any(|cmd| matches!(
+        cmd,
+        DrawCmd::SdfQuad { fill, .. } if *fill == Color::BLACK
+    )));
 }

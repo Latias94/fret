@@ -1465,6 +1465,7 @@ fn render_entry(
         probe.runtime.text,
         inspect::LayoutFixture {
             blueprint,
+            catalog: &options.catalog,
             file_uris: &file_uris,
             draw: probe.runtime.draw_list,
             bundle: candidate.bundle(),

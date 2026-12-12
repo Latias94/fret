@@ -6,10 +6,10 @@ use fret_render::{
 };
 use rustc_hash::FxHashMap;
 
-use super::{PaintNode, Probe, SubtreeMissReason};
+use super::{InheritedPaint, PaintNode, SubtreeMissReason};
 use crate::{
     NodeId, UiTree,
-    paint::{PaintDamage, PaintKey},
+    paint::{PaintContext, PaintDamage, PaintKey},
 };
 
 const MAX_RECYCLED_ENTRIES: usize = 16;
@@ -18,15 +18,13 @@ const MAX_RECYCLED_ENTRIES: usize = 16;
 pub(in crate::paint) struct RichCache {
     entries: FxHashMap<NodeId, Entry>,
     recycled: Vec<Entry>,
-    pub(in crate::paint) probe: Probe,
     bindings: Vec<ThemeBinding>,
     resolved: Vec<ThemeBinding>,
 }
 
 #[derive(Debug, Default)]
 struct Entry {
-    inputs: Probe,
-    valid: bool,
+    stamp: Option<Stamp>,
     tracking_damage: bool,
     list: DrawList,
     marks: Vec<(usize, PaintKey)>,
@@ -35,12 +33,17 @@ struct Entry {
 
 impl Entry {
     fn clear(&mut self) {
-        self.valid = false;
-        self.inputs.clear();
+        self.stamp = None;
         self.list.clear();
         self.marks.clear();
         self.bindings.clear();
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::paint) struct Stamp {
+    pub(in crate::paint) revision: u64,
+    pub(in crate::paint) inherited: InheritedPaint,
 }
 
 type Slots = (Option<GradientPayloadIndex>, Option<BgImagePayloadIndex>);
@@ -62,6 +65,7 @@ pub(in crate::paint) struct Capture {
     mark: Option<usize>,
     admitted: bool,
     reason: SubtreeMissReason,
+    stamp: Stamp,
 }
 
 impl Capture {
@@ -74,12 +78,12 @@ impl RichCache {
     /// Order changes invalidate content, not the storage associated with surviving roots.
     pub(super) fn invalidate(&mut self) {
         for entry in self.entries.values_mut() {
-            entry.valid = false;
+            entry.stamp = None;
         }
     }
 
     pub(super) fn recycle_invalid(&mut self) {
-        for (_, entry) in self.entries.extract_if(|_, entry| !entry.valid) {
+        for (_, entry) in self.entries.extract_if(|_, entry| entry.stamp.is_none()) {
             recycle(&mut self.recycled, entry);
         }
     }
@@ -87,23 +91,23 @@ impl RichCache {
     pub(in crate::paint) fn try_replay(
         &mut self,
         tree: &UiTree,
-        node: NodeId,
+        node: PaintNode,
+        parent: PaintContext,
         initial: SubtreeMissReason,
         out: &mut DrawList,
         damage: Option<&mut PaintDamage>,
     ) -> Result<(), SubtreeMissReason> {
-        let entry = self
-            .entries
-            .get(&node)
-            .filter(|entry| entry.valid)
-            .ok_or(initial)?;
+        let entry = self.entries.get(&node.id).ok_or(initial)?;
+        let previous = entry.stamp.ok_or(initial)?;
         if entry.tracking_damage != damage.is_some() {
             return Err(SubtreeMissReason::FirstExtraction);
         }
-        if self.probe.layout != entry.inputs.layout {
+        let inherited =
+            InheritedPaint::new(tree, node, parent).ok_or(SubtreeMissReason::UnsupportedFeature)?;
+        if inherited != previous.inherited {
             return Err(SubtreeMissReason::DirtyLayout);
         }
-        if !self.probe.same_paint(&entry.inputs) {
+        if tree.subtree_paint_revision(node.id) != previous.revision {
             return Err(SubtreeMissReason::DirtyPaint);
         }
         self.resolved.clear();
@@ -149,6 +153,7 @@ impl RichCache {
         out: &DrawList,
         damage: Option<&PaintDamage>,
         reason: SubtreeMissReason,
+        stamp: Stamp,
     ) -> Capture {
         self.bindings.clear();
         Capture {
@@ -160,6 +165,7 @@ impl RichCache {
             mark: damage.map(PaintDamage::mark_count),
             admitted: true,
             reason,
+            stamp,
         }
     }
 
@@ -214,7 +220,6 @@ impl RichCache {
         ) {
             return SubtreeMissReason::UnsupportedFeature;
         }
-        std::mem::swap(&mut self.probe, &mut entry.inputs);
         if let Some((damage, mark)) = damage.zip(capture.mark) {
             entry.marks.extend(
                 damage
@@ -224,7 +229,7 @@ impl RichCache {
             );
         }
         entry.tracking_damage = capture.mark.is_some();
-        entry.valid = true;
+        entry.stamp = Some(capture.stamp);
         capture.reason
     }
 }

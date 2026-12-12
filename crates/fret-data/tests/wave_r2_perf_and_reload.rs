@@ -482,6 +482,98 @@ export component Main() {
 }
 
 #[test]
+fn hud_reload_5000_updates_one_keyed_cell() {
+    let bundles = ["#23324b", "#e77c95"].map(|fill| {
+        let mut source = String::from("@fret(1)\nexport component Main() { col(key: \"page\") {\n");
+        for row in 0..49 {
+            writeln!(source, "row(key: \"row-{row}\") {{").unwrap();
+            for cell in 0..101 {
+                let color = if (row, cell) == (0, 0) {
+                    fill
+                } else {
+                    "#23324b"
+                };
+                writeln!(
+                    source,
+                    "frame(key: \"cell-{cell}\", w: 8px, h: 8px, bg: {color})"
+                )
+                .unwrap();
+            }
+            source.push_str("}\n");
+        }
+        source.push_str("}}");
+        FretBundle::from_fretb(&compile_bytes(&source), &MountProfile::default()).unwrap()
+    });
+    for (bundle, count) in bundles.iter().zip([1, 2]) {
+        let inks = bundle.section(SectionKind::InkAndGradient).unwrap();
+        assert_eq!(SafeBytes(inks).u32_le(0), Some(count));
+    }
+    let colors = [
+        Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+        Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff),
+    ];
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = bundles[0]
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let root = mount.root();
+    let row = tree.find_by_key(root, "row-0").unwrap();
+    let cell = tree.find_by_key(row, "cell-0").unwrap();
+    let neighbor = tree.find_by_key(row, "cell-1").unwrap();
+    let occupants: Vec<_> = std::iter::once(root)
+        .chain(mount.live_nodes())
+        .map(|node| (node, tree.occupant_id(node).unwrap()))
+        .collect();
+    assert_eq!(occupants.len(), 5_000);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([1_000.0, 900.0])));
+    mount.take_delta();
+
+    let mut times = [Duration::ZERO; 101];
+    let mut max_bytes = 0;
+    let mut max_allocs = 0;
+    for (index, target) in [1, 0].into_iter().cycle().take(103).enumerate() {
+        tree.clear_dirty();
+        let mut elapsed = Duration::ZERO;
+        let info = measure(|| {
+            let start = Instant::now();
+            mount
+                .reload(&bundles[target], "Main", &mut tree, &mut store, options)
+                .unwrap();
+            elapsed = start.elapsed();
+        });
+        if let Some(sample) = index.checked_sub(2) {
+            times[sample] = elapsed;
+            max_bytes = max_bytes.max(info.bytes_total);
+            max_allocs = max_allocs.max(info.count_total);
+        }
+        assert_eq!(mount.last_flush_node_count(), 1);
+        assert_eq!(mount.pool_watermark().static_ink_base, target as u32 + 1);
+        assert_eq!(mount.root(), root);
+        assert_eq!(tree.find_by_key(row, "cell-0"), Some(cell));
+        assert_eq!(tree.style(cell).unwrap().background, colors[target]);
+        assert_eq!(tree.style(neighbor).unwrap().background, colors[0]);
+    }
+    assert_eq!(tree.len(), 5_000);
+    assert!(
+        occupants
+            .iter()
+            .all(|(node, id)| tree.occupant_id(*node) == Some(*id))
+    );
+    assert_eq!(mount.take_delta(), Default::default());
+
+    times.sort_unstable();
+    println!(
+        "HudReload5000 publication median {:?}, p99 {:?}, max {:?}, max {max_bytes} B ({max_allocs} allocations)",
+        times[50], times[99], times[100],
+    );
+    assert!(max_bytes < 4_096, "warmed reload allocated {max_bytes} B");
+    if !cfg!(debug_assertions) {
+        assert!(times[99] < Duration::from_micros(500), "{times:?}");
+    }
+}
+
+#[test]
 fn reload_relinks_visual_inputs_and_updates_skin_tokens_and_motion() {
     let source = r##"@fret(1)
 extern readonly first: Number = "first"
@@ -854,6 +946,89 @@ export component Main() {
 }
 
 #[test]
+fn resizing_the_app_ink_pool_readmits_the_active_mod() {
+    let source = r##"@fret(1)
+export component Main() {
+    col {
+        frame &accent(bg: #23324b)
+        frame &base(bg: #23324b)
+        frame &card as export part card: Skin<Paint>
+    }
+}
+"##;
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text("fret.toml", "[workspace]\nmembers = ['host', 'patch']\n");
+    fs.insert_text("host/fret.toml", "[package]\nname = 'app'\nversion = '1.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n[exports]\n'.' = 'src/main.fret'\n");
+    fs.insert_text("host/src/main.fret", source);
+    fs.insert_text("patch/fret.toml", "[package]\nname = 'patch'\nversion = '1.0.0'\nrole = 'mod'\nentry = 'src/main.fret'\n[mod]\ntarget = 'app'\ntarget_version = '>=1.0, <2.0'\n");
+    fs.insert_text(
+        "patch/src/main.fret",
+        "@fret(1)\n@mod override Main { part card { bg: #3a6b8c } }",
+    );
+    let output = compile_package(
+        &fs,
+        "patch",
+        None,
+        &CompileOptions {
+            pack_mod: true,
+            ..Default::default()
+        },
+    );
+    let archive = ModArchive::from_fretpak(
+        &output
+            .fretpak
+            .unwrap_or_else(|| panic!("{:?}", output.diagnostics)),
+        &MountProfile::default(),
+    )
+    .unwrap();
+    let before =
+        FretBundle::compile_package(&fs, "host", None, &CompileOptions::default()).unwrap();
+    fs.insert_text(
+        "host/src/main.fret",
+        source.replacen("#23324b", "#e77c95", 1),
+    );
+    let after = FretBundle::compile_package(&fs, "host", None, &CompileOptions::default()).unwrap();
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions {
+        package: Some("app"),
+        ..Default::default()
+    };
+    let mut mount = before
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let accent = mount.named_node("accent").unwrap();
+    let card = mount.named_node("card").unwrap();
+    let occupant = tree.occupant_id(card).unwrap();
+    mount
+        .reload(&after, "Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    let layer = mount
+        .mount_mod(&archive, &mut tree, &mut store)
+        .unwrap()
+        .id
+        .unwrap();
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(mount.mod_pool_base(layer).unwrap().static_ink_base, 2);
+    let mod_color = Color::from_srgb8(0x3a, 0x6b, 0x8c, 0xff);
+    assert_eq!(tree.style(card).unwrap().background, mod_color);
+
+    for (bundle, base, color) in [
+        (&before, 1, Color::from_srgb8(0x23, 0x32, 0x4b, 0xff)),
+        (&after, 2, Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff)),
+    ] {
+        mount
+            .reload(bundle, "Main", &mut tree, &mut store, options)
+            .unwrap();
+        assert_eq!(mount.mod_pool_base(layer).unwrap().static_ink_base, base);
+        assert_eq!(mount.pool_watermark().static_ink_base, base + 1);
+        assert_eq!(tree.occupant_id(card), Some(occupant));
+        assert_eq!(tree.style(card).unwrap().background, mod_color);
+        assert_eq!(tree.style(accent).unwrap().background, color);
+    }
+}
+
+#[test]
 fn solid_ink_reload_preserves_an_open_portal_and_a_running_exit() {
     let source = r##"@fret(1)
 extern readonly show_toast: Bool = "show_toast"
@@ -1100,6 +1275,135 @@ fn presentation_reload_stays_fast_when_solid_ink_pool_grows_shrinks_or_remaps() 
         .unwrap();
     assert_eq!(mount.last_flush_node_count(), 1);
     assert_eq!(tree.style(cell0).unwrap().background, base_color);
+}
+
+#[test]
+fn fresh_bundle_sequential_5000_node_reload_and_extern_shared_rom_stay_fast() {
+    let build_5k = |c0: &str, c1: &str| {
+        let mut source = String::from("@fret(1)\nexport component Main() { col(key: \"page\") {\n");
+        for row in 0..49 {
+            writeln!(source, "row(key: \"row-{row}\") {{").unwrap();
+            for cell in 0..101 {
+                let color = if (row, cell) == (0, 0) {
+                    c0
+                } else if (row, cell) == (0, 1) {
+                    c1
+                } else {
+                    "#23324b"
+                };
+                writeln!(
+                    source,
+                    "frame(key: \"cell-{cell}\", w: 8px, h: 8px, bg: {color})"
+                )
+                .unwrap();
+            }
+            source.push_str("}\n");
+        }
+        source.push_str("}}");
+        FretBundle::from_fretb(&compile_bytes(&source), &MountProfile::default()).unwrap()
+    };
+
+    // Independent bundles A -> B -> C -> D (never toggling the same pair, bypassing reverse_ink_edit).
+    let bundles = [
+        build_5k("#23324b", "#23324b"),
+        build_5k("#e77c95", "#23324b"),
+        build_5k("#e77c95", "#3a6b8c"),
+        build_5k("#48b89f", "#3a6b8c"),
+        build_5k("#23324b", "#23324b"),
+    ];
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = bundles[0]
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let root = mount.root();
+    let row = tree.find_by_key(root, "row-0").unwrap();
+    let cell0 = tree.find_by_key(row, "cell-0").unwrap();
+    let cell1 = tree.find_by_key(row, "cell-1").unwrap();
+
+    let expected = [
+        (
+            1,
+            1,
+            Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff),
+            Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+        ),
+        (
+            2,
+            1,
+            Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff),
+            Color::from_srgb8(0x3a, 0x6b, 0x8c, 0xff),
+        ),
+        (
+            3,
+            1,
+            Color::from_srgb8(0x48, 0xb8, 0x9f, 0xff),
+            Color::from_srgb8(0x3a, 0x6b, 0x8c, 0xff),
+        ),
+        (
+            4,
+            2,
+            Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+            Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+        ),
+    ];
+    for (idx, expected_flushed, want0, want1) in expected {
+        tree.clear_dirty();
+        let mut elapsed = Duration::ZERO;
+        let info = measure(|| {
+            let start = Instant::now();
+            mount
+                .reload(&bundles[idx], "Main", &mut tree, &mut store, options)
+                .unwrap();
+            elapsed = start.elapsed();
+        });
+        assert_eq!(mount.last_flush_node_count(), expected_flushed);
+        assert_eq!(tree.style(cell0).unwrap().background, want0);
+        assert_eq!(tree.style(cell1).unwrap().background, want1);
+        assert!(
+            info.bytes_total < 8_192,
+            "step {idx} fresh 5k reload allocated {} B",
+            info.bytes_total
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                elapsed < Duration::from_millis(2),
+                "step {idx} fresh 5k reload took {elapsed:?}"
+            );
+        }
+    }
+
+    // Extern-bound mount holds a second Arc<rom::Templates> for event scopes; editing one
+    // static solid ink must stay on local presentation reload rather than full staging rebuild.
+    let make_extern_bundle = |accent: &str| {
+        let source = format!(
+            "@fret(1)\nextern label: String\nexport component Main() {{\n  col {{\n    frame &accent(bg: {accent})\n    frame &base(bg: #23324b)\n    text(label)\n  }}\n}}"
+        );
+        FretBundle::from_fretb(&compile_bytes(&source), &MountProfile::default()).unwrap()
+    };
+    let ext_a = make_extern_bundle("#23324b");
+    let ext_b = make_extern_bundle("#e77c95");
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let path = store.path("label");
+    assert!(store.set(path, "hello".into()));
+    let ext_opts = BundleMountOptions {
+        extern_paths: &[path],
+        ..BundleMountOptions::default()
+    };
+    let mut ext_mount = ext_a
+        .mount("Main", &mut tree, &mut store, ext_opts)
+        .unwrap();
+    let accent = ext_mount.named_node("accent").unwrap();
+    let occupant = tree.occupant_id(accent).unwrap();
+    ext_mount
+        .reload(&ext_b, "Main", &mut tree, &mut store, ext_opts)
+        .unwrap();
+    assert_eq!(ext_mount.last_flush_node_count(), 1);
+    assert_eq!(tree.occupant_id(accent), Some(occupant));
+    assert_eq!(
+        tree.style(accent).unwrap().background,
+        Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff)
+    );
 }
 
 #[test]

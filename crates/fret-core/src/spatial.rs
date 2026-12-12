@@ -193,6 +193,14 @@ pub(crate) struct GlideStart {
 }
 
 impl GlideStart {
+    pub(crate) fn bits(self) -> ([u32; 3], [u32; 4]) {
+        let (scale, [x, y]) = self.grid;
+        (
+            [scale, x, y].map(f32::to_bits),
+            self.edges.map(f32::to_bits),
+        )
+    }
+
     fn apply(self, bounds: Rect) -> Rect {
         let [left, right, top, bottom] = self.edges;
         Rect::new(
@@ -986,6 +994,7 @@ impl UiTree {
         if !self.spatial.write(id, local) {
             return false;
         }
+        self.mark_subtree_paint(id);
         self.layout_transition_changed(id, old, local);
         if (old.width, old.height) == (local.width, local.height) {
             self.mark_semantic_geometry(id);

@@ -9,7 +9,7 @@ use fret_core::{
 };
 use fret_data::{DataStore, UiValue, expr::CompiledExpr};
 use fret_render::{Color, DrawList, UiSurface};
-use fret_wgpu::{FrameStats, PassTargetKey, WgpuUiRenderer, renderer::InstanceUpload};
+use fret_wgpu::{FrameRingUpload, FrameStats, PassTargetKey, StagingRing, WgpuUiRenderer};
 use serde::{Deserialize, Serialize};
 
 use super::{layout_with_text, spawn_child, text_cache};
@@ -202,7 +202,7 @@ fn local_update(
     let target = offscreen_target(device, extent, extent);
     let mut renderer = WgpuUiRenderer::new(device, adapter).unwrap();
     let mut state = renderer.create_pass_state();
-    let mut belt = wgpu::util::StagingBelt::new(device.clone(), 2 * 1024 * 1024);
+    let mut ring = StagingRing::with_chunk_size(device, 2 * 1024 * 1024);
     let size = extent as f32;
     let surface = UiSurface::Offscreen {
         width: size,
@@ -250,28 +250,28 @@ fn local_update(
             layout_with_text(&mut tree, &mut text, (size, size));
             extract_draw_list(&tree, root, &mut text, &mut paint_cache, 1.0, &mut list);
             tree.clear_dirty();
+            ring.begin_frame().expect("begin staging ring");
             let staged = renderer
-                .prepare_with_staging(
+                .prepare_with_ring(
                     &mut state,
                     &list,
                     TARGET,
                     surface,
                     &text,
-                    InstanceUpload {
-                        queue,
+                    FrameRingUpload {
                         encoder: &mut upload_encoder,
-                        belt: &mut belt,
+                        ring: &mut ring,
                     },
                 )
                 .expect("prepare offscreen Fret frame");
             frame_stats = staged.stats();
             upload = Some(staged);
-            belt.finish();
+            ring.finish(&mut upload_encoder)
+                .expect("finish staging ring");
             Some(totals(frame_stats))
         });
         let submission = queue.submit([upload_encoder.finish()]);
         upload.expect("recorded UI upload").submitted(&submission);
-        belt.recall();
 
         let mut draw_encoder = device.create_command_encoder(&Default::default());
         {
@@ -293,6 +293,7 @@ fn local_update(
                 timeout: None,
             })
             .expect("complete offscreen Fret frame");
+        ring.recall().expect("recall staging ring");
 
         assert_eq!(bindings_patched, 1);
         assert_eq!(frame_stats.quad_instances, tiles);

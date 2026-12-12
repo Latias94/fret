@@ -1170,6 +1170,14 @@ impl MountedBlueprint {
             }
             Some(self.nodes.get(id)?.tag.as_str())
         };
+        /// Returns the unqualified `wraps` controller name on a component root node.
+        pub fn wrapped_controller(&self, id: NodeId) -> Option<&str> = {
+            #[cfg(feature = "source")]
+            if let Some(mount) = &self.mounted_bundle {
+                return self.is_live_node(id).then(|| mount.wrapped_controller(id)).flatten();
+            }
+            None
+        };
         /// Resolves the write contract after template arguments and keyed row paths are projected.
         pub fn write_binding(&self, id: NodeId, property: &str) -> Option<fret_core::WriteBinding> = {
             if let Some(inputs) = &self.controller_inputs {

@@ -1091,8 +1091,14 @@ impl UiTree {
             if hidden_changed {
                 self.refresh_motion_visibility(id);
                 self.semantic_visibility_changed(id, hidden);
-            } else if changed.contains(F::DEBUG_OVERLAY) && let Some(parent) = self.parent(id) {
-                self.mark_semantics(parent);
+            } else {
+                if changed.contains(F::HIDDEN) {
+                    self.invalidate_paint_order();
+                    self.mark_subtree_paint(id);
+                }
+                if changed.contains(F::DEBUG_OVERLAY) && let Some(parent) = self.parent(id) {
+                    self.mark_semantics(parent);
+                }
             }
             if !(hidden_changed && hidden) && self.retire_pseudo_input(id, pseudo) {
                 self.invalidate_pointer_geometry();

@@ -1307,10 +1307,10 @@ export component Main() {
     assert!(
         error
             .message
-            .contains("`meter` property `padding_extra` has an incompatible type")
+            .contains("`gauge` property `padding_extra` has an incompatible type")
     );
     assert!(
-        invalid[error.span.start..error.span.start + error.span.len].starts_with("meter &stable")
+        invalid[error.span.start..error.span.start + error.span.len].starts_with("gauge &stable")
     );
     assert_eq!(mounted.active_prop(&store, id, "padding_extra"), length);
     assert_eq!(mounted.take_delta(&mut store), MountDelta::default());

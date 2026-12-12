@@ -9,6 +9,7 @@ use fret_base::BaseRuntime;
 use fret_core::{NodeId, NodeKind, UiTree, text::TextLayoutCache};
 use fret_data::{DataStore, UiBlueprint, patch::MountedBlueprint, runtime::FretBundle};
 use fret_render::{Color, DrawList, Rect};
+use fret_tooling::catalog::ProjectCatalog;
 use fret_tooling::oracle::{
     LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutPosition, LayoutSource, OracleVerdict,
     TextContrastInput, TextContrastPaint, inspect_layout_with_file_uris, inspect_text_contrast,
@@ -60,6 +61,7 @@ pub(super) struct LayoutNode {
 
 pub(super) struct LayoutFixture<'a> {
     pub blueprint: &'a UiBlueprint,
+    pub catalog: &'a ProjectCatalog,
     pub file_uris: &'a BTreeMap<u32, &'a str>,
     pub draw: &'a DrawList,
     pub bundle: Option<&'a FretBundle>,
@@ -159,7 +161,15 @@ pub(super) fn collect_layout(
             rect: inspected.bounds,
         };
         host_limits(
-            report, tree, store, mounted, base, &resources, node, &location,
+            report,
+            tree,
+            store,
+            mounted,
+            base,
+            fixture.catalog,
+            &resources,
+            node,
+            &location,
         );
         report.layout.insert(
             location.path.clone(),
@@ -248,6 +258,7 @@ fn host_limits(
     store: &DataStore,
     mounted: &MountedBlueprint,
     base: &BaseRuntime,
+    catalog: &ProjectCatalog,
     resources: &Resources<'_>,
     node: NodeId,
     location: &NodeLocation,
@@ -261,14 +272,28 @@ fn host_limits(
                 .unwrap_or(tag);
             report.limit(RUNTIME_PHASES, "host_slot", name, Some(location.clone()));
         }
-        if base.control(node).is_none()
-            && mounted
+        if base.control(node).is_none() {
+            let controller = if mounted
                 .module()
                 .custom_tags()
                 .iter()
                 .any(|spec| spec.tag == tag)
-        {
-            report.limit(RUNTIME_PHASES, "controller", tag, Some(location.clone()));
+            {
+                Some(tag)
+            } else {
+                mounted
+                    .wrapped_controller(node)
+                    .and_then(|name| catalog.controller_key_for(name))
+                    .or_else(|| catalog.controller_key_for(tag))
+            };
+            if let Some(controller) = controller {
+                report.limit(
+                    RUNTIME_PHASES,
+                    "controller",
+                    controller,
+                    Some(location.clone()),
+                );
+            }
         }
     }
     let asset_path = authored_texture_path(resources, mounted, store, node);
