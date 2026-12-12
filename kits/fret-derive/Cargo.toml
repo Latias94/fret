@@ -8,6 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
 description = "Derive typed Fret view model bindings and host reflection schemas."
+exclude = ["/tests/"]
 
 [lints]
 workspace = true
