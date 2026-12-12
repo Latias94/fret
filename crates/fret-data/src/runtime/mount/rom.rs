@@ -128,14 +128,17 @@ pub(super) struct Record {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct OutputSite {
     pub(super) ty: u16,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Owner {
     pub(super) id: u16,
     pub(super) name: u32,
+    pub(super) record_bytes: usize,
     pub(super) records: Vec<Record>,
     pub(super) bindings: Vec<Binding>,
     pub(super) outputs: BTreeMap<u16, OutputSite>,
@@ -158,6 +161,7 @@ impl Owner {
         if count == 0 || count > reader.0.len() / 20 {
             return Err(INVALID);
         }
+        let before_records = reader.0.len();
         let mut records = Vec::new();
         records.try_reserve_exact(count).map_err(|_| QUOTA)?;
         let mut words = Vec::new();
@@ -244,6 +248,7 @@ impl Owner {
                 site_ordinal += 1;
             }
         }
+        let record_bytes = before_records - reader.0.len();
         let bindings: Vec<Binding> = reader
             .take(bindings, 20)?
             .0
@@ -284,6 +289,7 @@ impl Owner {
         let mut owner = Self {
             id,
             name,
+            record_bytes,
             records,
             bindings,
             outputs,
@@ -486,6 +492,7 @@ pub(super) fn literal_text(bundle: &FretBundle, id: u32) -> Option<&str> {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct MotionTrack {
     pub(super) duration_ms: f32,
     pub(super) delay_ms: f32,
@@ -517,12 +524,14 @@ impl MotionTrack {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct KeyframePoint {
     pub(super) record: usize,
     pub(super) position: f32,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Skin {
     pub(super) owner: u16,
     pub(super) parameters: Vec<SkinParameter>,
@@ -532,6 +541,7 @@ pub(super) struct Skin {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct SkinParameter {
     pub(super) slot: u16,
     pub(super) ty: u16,
@@ -579,6 +589,7 @@ impl Skin {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Templates {
     pub(super) symbol_limit: u32,
     pub(super) owners: BTreeMap<u16, Owner>,
