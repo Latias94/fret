@@ -30,32 +30,119 @@ enum Span {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct Contour(u32);
+struct Contour {
+    start: Point,
+    first: u32,
+}
 
 impl Contour {
     const CLOSED: u32 = 1 << 31;
 
-    fn new(first_segment: usize) -> Option<Self> {
-        let start = u32::try_from(first_segment).ok()?;
-        (start < Self::CLOSED).then_some(Self(start))
+    fn new(start: Point, first_segment: usize) -> Option<Self> {
+        let first = u32::try_from(first_segment).ok()?;
+        (first < Self::CLOSED).then_some(Self { start, first })
     }
 
     fn first_segment(self) -> usize {
-        (self.0 & !Self::CLOSED) as usize
+        (self.first & !Self::CLOSED) as usize
     }
 
     fn closed(self) -> bool {
-        self.0 & Self::CLOSED != 0
+        self.first & Self::CLOSED != 0
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum Verb {
+/// Keep the common one-curve path canonical without initializing a capacity-sized array.
+#[derive(Debug, Default, Clone)]
+enum Segments {
     #[default]
-    Line,
-    Quad,
-    Cubic,
-    Arc,
+    Empty,
+    One(Curve),
+    Two([Curve; 2]),
+    Lines {
+        items: [[Point; 2]; 8],
+        len: u8,
+    },
+    Heap(Vec<Curve>),
+}
+
+impl Segments {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_) => 2,
+            Self::Lines { len, .. } => usize::from(*len),
+            Self::Heap(items) => items.len(),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Heap(items) => items.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, curve: Curve) {
+        match self {
+            Self::Empty => *self = Self::One(curve),
+            Self::One(first) => *self = Self::Two([*first, curve]),
+            Self::Two([Curve::Line(first), Curve::Line(second)])
+                if matches!(curve, Curve::Line(_)) =>
+            {
+                let Curve::Line(third) = curve else { return };
+                let mut items = [[[0.0; 2]; 2]; 8];
+                items[..3].copy_from_slice(&[*first, *second, third]);
+                *self = Self::Lines { items, len: 3 };
+            }
+            Self::Two(previous) => {
+                let mut items = Vec::with_capacity(4);
+                items.extend_from_slice(previous);
+                items.push(curve);
+                *self = Self::Heap(items);
+            }
+            Self::Lines { items, len } => {
+                let count = usize::from(*len);
+                if let Curve::Line(line) = curve
+                    && count < items.len()
+                {
+                    items[count] = line;
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(count * 2);
+                    heap.extend(items[..count].iter().copied().map(Curve::Line));
+                    heap.push(curve);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(items) => items.push(curve),
+        }
+    }
+
+    fn curves(&self) -> &[Curve] {
+        match self {
+            Self::One(curve) => std::slice::from_ref(curve),
+            Self::Two(curves) => curves,
+            Self::Heap(curves) => curves,
+            _ => &[],
+        }
+    }
+
+    fn curve_at(&self, index: usize) -> Curve {
+        match self {
+            Self::Lines { items, .. } => Curve::Line(items[index]),
+            _ => self.curves()[index],
+        }
+    }
+}
+
+impl PartialEq for Segments {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && (0..self.len()).all(|index| self.curve_at(index) == other.curve_at(index))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -144,9 +231,8 @@ pub struct FlattenedEdge {
 /// An immutable, multi-subpath centerline with cached conservative bounds.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct VectorPath {
-    contours: InlineBuffer<Contour, 8>,
-    verbs: InlineBuffer<Verb, 8>,
-    points: InlineBuffer<Point, 16>,
+    contours: InlineBuffer<Contour, 2>,
+    segments: Segments,
     control_bounds: Option<Bounds>,
 }
 
@@ -177,20 +263,48 @@ impl VectorPath {
         self.control_bounds
     }
 
-    fn visit(&self, tolerance: f32, mut visit: impl FnMut(FlattenedEdge, Span)) {
+    #[cfg(test)]
+    pub(super) fn is_heap_allocated(&self) -> bool {
+        matches!(self.contours, InlineBuffer::Heap(_)) || matches!(self.segments, Segments::Heap(_))
+    }
+
+    fn visit(&self, tolerance: f32, visit: impl FnMut(FlattenedEdge, Span)) {
+        match &self.segments {
+            Segments::Lines { items, len } => {
+                self.visit_segments(&items[..usize::from(*len)], Curve::Line, tolerance, visit);
+            }
+            _ => self.visit_segments(self.segments.curves(), |curve| curve, tolerance, visit),
+        }
+    }
+
+    fn visit_segments<Item: Copy>(
+        &self,
+        items: &[Item],
+        curve: impl Fn(Item) -> Curve,
+        tolerance: f32,
+        mut visit: impl FnMut(FlattenedEdge, Span),
+    ) {
         let mut length = 0.0;
-        let mut points = self.points.iter().copied();
         for (subpath_index, contour) in self.contours.iter().enumerate() {
             let end = self
                 .contours
                 .get(subpath_index + 1)
-                .map_or(self.verbs.len(), |next| next.first_segment());
-            let verbs = &self.verbs[contour.first_segment()..end];
-            let Some(start) = points.next() else {
-                return;
+                .map_or(items.len(), |next| next.first_segment());
+            let segments = &items[contour.first_segment()..end];
+            let closing = if contour.closed() {
+                segments
+                    .last()
+                    .map(|&item| Curve::Line([curve(item).end(), contour.start]))
+            } else {
+                None
             };
-            let mut cursor = start;
-            let mut emit = |segment: Curve, segment_index| {
+            for (segment_index, segment) in segments
+                .iter()
+                .copied()
+                .map(&curve)
+                .chain(closing)
+                .enumerate()
+            {
                 segment.flatten(tolerance, |points, range, span| {
                     let next = length + distance(wide(points[0]), wide(points[1]));
                     visit(
@@ -205,39 +319,8 @@ impl VectorPath {
                     );
                     length = next;
                 });
-            };
-            for (segment_index, &verb) in verbs.iter().enumerate() {
-                let Some(segment) = verb.curve(cursor, &mut points) else {
-                    return;
-                };
-                cursor = segment.end();
-                emit(segment, segment_index);
-            }
-            if contour.closed() && !verbs.is_empty() {
-                emit(Curve::Line([cursor, start]), verbs.len());
             }
         }
-    }
-}
-
-impl Verb {
-    fn curve(self, start: Point, points: &mut impl Iterator<Item = Point>) -> Option<Curve> {
-        Some(match self {
-            Self::Line => Curve::Line([start, points.next()?]),
-            Self::Quad => Curve::Bezier(Bezier::quad([start, points.next()?, points.next()?])),
-            Self::Cubic => Curve::Bezier(Bezier::cubic([
-                start,
-                points.next()?,
-                points.next()?,
-                points.next()?,
-            ])?),
-            Self::Arc => {
-                let center = points.next()?;
-                let [radius, angle] = points.next()?;
-                let [sweep, _] = points.next()?;
-                Curve::Arc(CircleArc::new(center, radius, angle, sweep)?)
-            }
-        })
     }
 }
 
@@ -251,6 +334,7 @@ pub struct PathBuilder {
 
 impl PathBuilder {
     /// Creates a builder with no active subpath.
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
@@ -258,8 +342,7 @@ impl PathBuilder {
     /// Drops all recorded segments while retaining their storage.
     pub fn clear(&mut self) -> &mut Self {
         self.path.contours.clear();
-        self.path.verbs.clear();
-        self.path.points.clear();
+        self.path.segments.clear();
         self.path.control_bounds = None;
         self.cursor = None;
         self
@@ -271,17 +354,18 @@ impl PathBuilder {
     }
 
     /// Transfers the finished path out of the builder.
+    #[inline]
     pub fn build(self) -> VectorPath {
         self.path
     }
 
     /// Starts a new subpath at a finite point.
+    #[inline]
     pub fn move_to(&mut self, point: Point) -> &mut Self {
         if finite(point)
-            && let Some(contour) = Contour::new(self.path.verbs.len())
+            && let Some(contour) = Contour::new(point, self.path.segments.len())
         {
             self.path.contours.push(contour);
-            self.path.points.push(point);
             self.cursor = Some(point);
         }
         self
@@ -290,7 +374,7 @@ impl PathBuilder {
     /// Appends a straight segment from the current point to `end`.
     pub fn line_to(&mut self, end: Point) -> &mut Self {
         if let Some(start) = self.cursor.filter(|_| finite(end)) {
-            self.push(Curve::Line([start, end]), Verb::Line, [end]);
+            self.push(Curve::Line([start, end]));
         }
         self
     }
@@ -298,22 +382,19 @@ impl PathBuilder {
     /// Appends a quadratic Bézier segment to the current subpath.
     pub fn quad_to(&mut self, control: Point, end: Point) -> &mut Self {
         if let Some(start) = self.cursor.filter(|_| finite(control) && finite(end)) {
-            self.push(
-                Curve::Bezier(Bezier::quad([start, control, end])),
-                Verb::Quad,
-                [control, end],
-            );
+            self.push(Curve::Bezier(Bezier::quad([start, control, end])));
         }
         self
     }
 
     /// Appends a cubic Bézier segment with two interior controls in traversal order.
+    #[inline]
     pub fn cubic_to(&mut self, first: Point, second: Point, end: Point) -> &mut Self {
         if let Some(cubic) = self
             .cursor
             .and_then(|start| Bezier::cubic([start, first, second, end]))
         {
-            self.push(Curve::Bezier(cubic), Verb::Cubic, [first, second, end]);
+            self.push(Curve::Bezier(cubic));
         }
         self
     }
@@ -333,11 +414,7 @@ impl PathBuilder {
                 _ => {}
             }
             if self.cursor.is_some() {
-                self.push(
-                    Curve::Arc(arc),
-                    Verb::Arc,
-                    [center, [radius, start], [sweep, 0.0]],
-                );
+                self.push(Curve::Arc(arc));
             }
         }
         self
@@ -348,18 +425,16 @@ impl PathBuilder {
         if self.cursor.take().is_some()
             && let Some(contour) = self.path.contours.last_mut()
         {
-            contour.0 |= Contour::CLOSED;
+            contour.first |= Contour::CLOSED;
         }
         self
     }
 
-    fn push<const COUNT: usize>(&mut self, curve: Curve, verb: Verb, points: [Point; COUNT]) {
+    #[inline]
+    fn push(&mut self, curve: Curve) {
         curve.bounds().include_in(&mut self.path.control_bounds);
         self.cursor = Some(curve.end());
-        self.path.verbs.push(verb);
-        for point in points {
-            self.path.points.push(point);
-        }
+        self.path.segments.push(curve);
     }
 }
 
@@ -485,40 +560,54 @@ mod tests {
 
     #[test]
     fn inline_and_spilled_storage_compare_and_flatten_identically() {
-        let draw = |builder: &mut PathBuilder| {
+        let rectangle = |builder: &mut PathBuilder| {
             builder
                 .move_to([0.0, 0.0])
                 .line_to([5.0, 0.0])
-                .quad_to([8.0, 2.0], [5.0, 5.0])
-                .cubic_to([2.0, 8.0], [-4.0, 6.0], [-1.0, 4.0])
+                .line_to([5.0, 5.0])
+                .line_to([0.0, 5.0])
+                .close();
+        };
+        let curves = |builder: &mut PathBuilder| {
+            builder
+                .move_to([0.0, 0.0])
+                .quad_to([2.0, 5.0], [5.0, 5.0])
                 .close()
                 .arc([20.0, 12.0], 4.0, 0.0, 1.0);
         };
-        let mut inline = PathBuilder::new();
-        draw(&mut inline);
-        let inline = inline.build();
-        assert!(matches!(inline.points, InlineBuffer::Inline { .. }));
-        assert!(matches!(inline.verbs, InlineBuffer::Inline { .. }));
-        assert!(matches!(inline.contours, InlineBuffer::Inline { .. }));
-
         let mut forced_heap = PathBuilder::new();
         for _ in 0..16 {
             forced_heap
                 .move_to([0.0; 2])
                 .cubic_to([1.0; 2], [2.0; 2], [3.0; 2]);
         }
-        forced_heap.clear();
-        draw(&mut forced_heap);
-        let forced_heap = forced_heap.build();
-        assert!(matches!(forced_heap.points, InlineBuffer::Heap(_)));
-        assert!(matches!(forced_heap.verbs, InlineBuffer::Heap(_)));
-        assert!(matches!(forced_heap.contours, InlineBuffer::Heap(_)));
-        assert_eq!(inline, forced_heap);
         let flatten = |path: &VectorPath| {
             let mut edges = Vec::new();
             path.flatten(0.25, |edge| edges.push(edge));
             edges
         };
-        assert_eq!(flatten(&inline), flatten(&forced_heap));
+        for draw in [rectangle as fn(&mut PathBuilder), curves] {
+            let mut inline = PathBuilder::new();
+            draw(&mut inline);
+            let inline = inline.build();
+            assert!(!inline.is_heap_allocated());
+            draw(forced_heap.clear());
+            let heap = forced_heap.as_path();
+            assert!(heap.is_heap_allocated());
+            assert_eq!(&inline, heap);
+            assert_eq!(flatten(&inline), flatten(heap));
+        }
+    }
+
+    #[test]
+    fn full_circle_sweep_is_canonical_for_path_equality() {
+        let circle = |sweep| {
+            let mut path = PathBuilder::new();
+            path.arc([20.0, 12.0], 4.0, 1.0, sweep);
+            path.build()
+        };
+        assert_eq!(circle(7.0), circle(8.0));
+        assert_eq!(circle(-7.0), circle(-8.0));
+        assert_ne!(circle(7.0), circle(-7.0));
     }
 }

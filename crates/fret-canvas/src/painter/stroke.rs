@@ -13,6 +13,14 @@ pub(super) struct StrokeUnion {
 }
 
 impl StrokeUnion {
+    pub(super) fn trim_idle(&mut self) {
+        trim(&mut self.segments, 128);
+        trim(&mut self.edges, 256);
+        trim(&mut self.events, 512);
+        trim(&mut self.active, 256);
+        trim(&mut self.triangles, 512);
+    }
+
     pub(super) fn joined_triangles(
         &mut self,
         points: &[Point],
@@ -60,6 +68,13 @@ impl StrokeUnion {
         }
         tessellate_union(edges, events, active, triangles);
         triangles
+    }
+}
+
+fn trim<Item>(scratch: &mut Vec<Item>, retained: usize) {
+    scratch.clear();
+    if scratch.capacity() > retained * 4 {
+        scratch.shrink_to(retained);
     }
 }
 
@@ -181,6 +196,63 @@ fn append_trapezoid(
     for triangle in [[first, second, third], [first, third, fourth]] {
         if turn(triangle[0], triangle[1], triangle[2]) > 0.0 {
             triangles.push(triangle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanvasCmd, Painter2D};
+    use fret_render::Color;
+
+    fn capacities(scratch: &StrokeUnion) -> [usize; 5] {
+        [
+            scratch.segments.capacity(),
+            scratch.edges.capacity(),
+            scratch.events.capacity(),
+            scratch.active.capacity(),
+            scratch.triangles.capacity(),
+        ]
+    }
+
+    #[test]
+    fn painter_clear_trims_high_water_scratch_without_regrowing_for_ordinary_strokes() {
+        let mut painter = Painter2D::new();
+        let command = CanvasCmd::CubicBezier {
+            p0: [0.0, 0.0],
+            p1: [12.0, 5.0],
+            p2: [3.0, 11.0],
+            p3: [9.0, -1.0],
+            stroke_width: 2.0,
+            color: Color::WHITE,
+        };
+        painter.push(command.clone());
+        let mut expected = Vec::new();
+        painter.tessellate(0.25, &mut expected);
+        assert!(!expected.is_empty());
+
+        let scratch = &mut painter.stroke.get_mut().unwrap().polyline.union;
+        scratch.segments.reserve(8192);
+        scratch.edges.reserve(8192);
+        scratch.events.reserve(8192);
+        scratch.active.reserve(8192);
+        scratch.triangles.reserve(8192);
+        painter.clear();
+        let warmed = capacities(&painter.stroke.get_mut().unwrap().polyline.union);
+        assert_eq!(warmed, [128, 256, 512, 256, 512]);
+        let mut triangles = Vec::with_capacity(expected.len());
+        for _ in 0..8 {
+            painter.push(command.clone());
+            painter.tessellate(0.25, &mut triangles);
+            assert_eq!(triangles, expected);
+            painter.clear();
+            triangles.clear();
+            assert_eq!(
+                capacities(&painter.stroke.get_mut().unwrap().polyline.union),
+                warmed
+            );
+            assert_eq!(triangles.capacity(), expected.len());
         }
     }
 }

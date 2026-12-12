@@ -1,9 +1,11 @@
 use std::hash::Hasher;
 
-use fret_render::{ClipShape, DamageRegion, DrawCmd, DrawList, GlyphRunSource};
+use fret_render::{ClipShape, DamageRegion, DrawCmd, DrawList, GlyphRunSource, Rect, UiSurface};
 
 use super::{ExtractionHooks, PaintCache, PaintDamage, ScrollPaint, extract_impl};
 use crate::{NodeId, UiTree, text::TextLayoutCache};
+
+mod scroll;
 
 #[derive(Debug, Default)]
 pub(super) struct Verifier {
@@ -63,10 +65,11 @@ impl Verifier {
         tree: &UiTree,
         root: NodeId,
         text: &mut TextLayoutCache,
-        scale: f32,
+        surface: UiSurface,
         cached: &DrawList,
         scroll: &ScrollPaint,
     ) {
+        let scale = surface.scale_factor();
         self.scratch = cached.clone();
         let mut fresh = PaintCache {
             bypass_subtrees: true,
@@ -104,6 +107,31 @@ impl Verifier {
             "scroll cache offsets: {context:?}"
         );
         self.check_lists(tree, root, scale, cached);
+
+        extract_impl::<false>(
+            tree,
+            root,
+            text,
+            &mut PaintCache {
+                bypass_subtrees: true,
+                ..Default::default()
+            },
+            scale,
+            &mut self.scratch,
+            ExtractionHooks::default(),
+        );
+        let (width, height) = surface.logical_size();
+        let viewport = Rect::new(0.0, 0.0, width, height);
+        let grid = tree.screen_snap(root);
+        let cached = scroll::visible(cached, &scroll.offsets, grid, viewport);
+        let fresh = scroll::visible(&self.scratch, &[], grid, viewport);
+        assert!(
+            cached.is_some() && fresh.is_some(),
+            "invalid scroll verification stream: {context:?}"
+        );
+        if let Some((cached, fresh)) = cached.zip(fresh) {
+            cached.check(&fresh, context);
+        }
     }
 
     fn check_lists(&mut self, tree: &UiTree, root: NodeId, scale: f32, cached: &DrawList) {

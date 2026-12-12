@@ -8,6 +8,8 @@ use super::geometry::{Bounds, Wide, distance, lerp, tolerance_or_default, wide};
 use super::{FlattenedEdge, GradientRamp, VectorPath};
 
 mod strip;
+#[cfg(test)]
+mod tests;
 use strip::Strip;
 
 /// Packed XY and premultiplied linear RGBA. The upload format is always little endian.
@@ -252,9 +254,9 @@ impl StrokeMesh {
             scratch.runs.clear();
             let mut open = None;
             for edge in edges {
-                let points @ [start, end] = edge.points.map(wide);
-                let length = distance(start, end);
                 if let Some(dash) = &mut dash {
+                    let points @ [start, end] = edge.points.map(wide);
+                    let length = distance(start, end);
                     let window = match viewport {
                         Some(viewport) => viewport.clip_line(points),
                         None => Some([0.0, 1.0]),

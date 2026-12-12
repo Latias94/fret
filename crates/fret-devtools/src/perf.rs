@@ -98,12 +98,12 @@ struct InlineFrame {
     present: u8,
     builtin: [StageTiming; TimingStage::BUILT_IN.len()],
     custom: [Option<(u16, StageTiming)>; CUSTOM_SLOTS],
-    legacy_extra: BTreeMap<u16, StageTiming>,
+    deferred: Option<FrameTiming>,
     view: OnceLock<FrameTiming>,
 }
 
 impl InlineFrame {
-    fn update(&mut self, stage: TimingStage, timing: StageTiming, legacy: bool) {
+    fn update_inline(&mut self, stage: TimingStage, timing: StageTiming) -> bool {
         let target = if let TimingStage::Custom(id) = stage {
             if let Some((_, existing)) =
                 self.custom.iter_mut().flatten().find(|(key, _)| *key == id)
@@ -111,23 +111,57 @@ impl InlineFrame {
                 existing
             } else if let Some(empty) = self.custom.iter_mut().find(|slot| slot.is_none()) {
                 &mut empty.insert((id, StageTiming::default())).1
-            } else if legacy {
-                self.legacy_extra.entry(id).or_default()
-            } else if let Some(existing) = self.legacy_extra.get_mut(&id) {
-                existing
             } else {
-                return;
+                return false;
             }
         } else if let Some(index) = stage.index() {
             self.present |= 1 << index;
             &mut self.builtin[index]
         } else {
-            return;
+            return false;
         };
         target.merge(timing);
+        true
     }
 
-    fn stages(&self) -> impl Iterator<Item = (TimingStage, StageTiming)> + '_ {
+    fn update(&mut self, stage: TimingStage, timing: StageTiming) {
+        let inline = self.update_inline(stage, timing);
+        if let Some(view) = self.view.get_mut() {
+            if let Some(existing) = view.stages.get_mut(&stage) {
+                existing.merge(timing);
+            } else if inline {
+                self.deferred = self.view.take();
+            }
+        } else if !inline
+            && let Some(existing) = self
+                .deferred
+                .as_mut()
+                .and_then(|view| view.stages.get_mut(&stage))
+        {
+            existing.merge(timing);
+        }
+    }
+
+    fn record(&mut self, frame: FrameTiming) {
+        for (&stage, &timing) in &frame.stages {
+            self.update_inline(stage, timing);
+        }
+        let deferred = self.deferred.take();
+        let mut view = if let Some(mut previous) = self.view.take().or(deferred) {
+            for (stage, timing) in frame.stages {
+                previous.stages.entry(stage).or_default().merge(timing);
+            }
+            previous
+        } else {
+            frame
+        };
+        for (stage, timing) in self.inline_stages() {
+            view.stages.insert(stage, timing);
+        }
+        let _ = self.view.set(view);
+    }
+
+    fn inline_stages(&self) -> impl Iterator<Item = (TimingStage, StageTiming)> + '_ {
         TimingStage::BUILT_IN
             .into_iter()
             .zip(self.builtin)
@@ -138,19 +172,43 @@ impl InlineFrame {
                     .iter()
                     .flatten()
                     .copied()
-                    .chain(self.legacy_extra.iter().map(|(&id, &timing)| (id, timing)))
                     .map(|(id, timing)| (TimingStage::Custom(id), timing)),
             )
     }
 
+    fn stages(&self) -> impl Iterator<Item = (TimingStage, StageTiming)> + '_ {
+        self.inline_stages().chain(
+            self.view
+                .get()
+                .or(self.deferred.as_ref())
+                .into_iter()
+                .flat_map(|view| &view.stages)
+                .filter_map(|(&stage, &timing)| match stage {
+                    TimingStage::Custom(id) if self.custom_timing(id).is_none() => {
+                        Some((stage, timing))
+                    }
+                    _ => None,
+                }),
+        )
+    }
+
+    fn custom_timing(&self, id: u16) -> Option<StageTiming> {
+        self.custom
+            .iter()
+            .flatten()
+            .find_map(|&(key, timing)| (key == id).then_some(timing))
+    }
+
     fn duration(&self, series: TimingSeries) -> Option<Duration> {
         match series.stage {
-            TimingStage::Custom(id) => self
-                .custom
-                .iter()
-                .flatten()
-                .find_map(|&(key, timing)| (key == id).then_some(timing))
-                .or_else(|| self.legacy_extra.get(&id).copied())?,
+            TimingStage::Custom(id) => self.custom_timing(id).or_else(|| {
+                self.view
+                    .get()
+                    .or(self.deferred.as_ref())?
+                    .stages
+                    .get(&series.stage)
+                    .copied()
+            })?,
             stage => self.builtin[stage.index()?],
         }
         .duration(series.device)
@@ -185,9 +243,7 @@ impl PerfHistory {
     /// Merges late timings for resident frames. New frames evict the oldest frame ordinal.
     pub fn record(&mut self, frame: FrameTiming) {
         if let Some(slot) = self.frame_slot(frame.frame) {
-            for (stage, timing) in frame.stages {
-                slot.update(stage, timing, true);
-            }
+            slot.record(frame);
         }
     }
 
@@ -214,7 +270,7 @@ impl PerfHistory {
     pub fn record_stages(&mut self, frame: u64, stages: &[(TimingStage, StageTiming)]) {
         if let Some(slot) = self.frame_slot(frame) {
             for &(stage, timing) in stages {
-                slot.update(stage, timing, false);
+                slot.update(stage, timing);
             }
         }
     }
@@ -229,11 +285,7 @@ impl PerfHistory {
                 .binary_search_by_key(&frame, |sample| sample.frame)
         };
         match index {
-            Ok(index) => {
-                let slot = &mut self.frames[index];
-                slot.view.take();
-                Some(slot)
-            }
+            Ok(index) => self.frames.get_mut(index),
             Err(0) if self.frames.len() == self.capacity.get() => None,
             Err(mut index) => {
                 if self.frames.len() == self.capacity.get() {
@@ -446,7 +498,7 @@ mod tests {
             history
                 .frames
                 .iter()
-                .all(|slot| slot.view.get().is_none() && slot.legacy_extra.is_empty())
+                .all(|slot| slot.view.get().is_none() && slot.deferred.is_none())
         );
     }
 
@@ -468,6 +520,8 @@ mod tests {
         history.record(FrameTiming { frame: 2, stages });
         assert!(!history.is_available());
         assert_eq!(history.frames().next().unwrap().stages.len(), 10);
+        history.record_stage(2, TimingStage::Paint, TimingDevice::Cpu, Duration::ZERO);
+        assert!(history.frames[0].view.get().is_none());
         history.record_stage(2, TimingStage::Custom(9), TimingDevice::Gpu, Duration::ZERO);
         assert_eq!(
             history.latest(TimingSeries {
@@ -476,6 +530,72 @@ mod tests {
             }),
             Some(Duration::ZERO)
         );
-        assert_eq!(history.series().len(), 1);
+        assert_eq!(history.series().len(), 2);
+        assert_eq!(history.frames().next().unwrap().stages.len(), 11);
+    }
+
+    #[test]
+    fn legacy_record_keeps_the_supplied_map_and_merges_in_place() {
+        let mut history = PerfHistory::new(NonZeroUsize::MIN);
+        for frame in 0..32 {
+            let stages = BTreeMap::from([(
+                TimingStage::Paint,
+                StageTiming {
+                    cpu: Some(Duration::from_micros(frame)),
+                    gpu: None,
+                },
+            )]);
+            let address = std::ptr::from_ref(&stages[&TimingStage::Paint]);
+            history.record(FrameTiming { frame, stages });
+            assert_eq!(history.latest_frame(), Some(frame));
+            let snapshot = history.frames().next_back().unwrap();
+            assert_eq!(
+                std::ptr::from_ref(&snapshot.stages[&TimingStage::Paint]),
+                address
+            );
+
+            let gpu = Some(Duration::from_micros(frame * 2));
+            history.record(FrameTiming {
+                frame,
+                stages: BTreeMap::from([(TimingStage::Paint, StageTiming { cpu: None, gpu })]),
+            });
+            let snapshot = history.frames().next_back().unwrap();
+            let timing = &snapshot.stages[&TimingStage::Paint];
+            assert_eq!(std::ptr::from_ref(timing), address);
+            assert_eq!(timing.cpu, Some(Duration::from_micros(frame)));
+            assert_eq!(timing.gpu, gpu);
+        }
+    }
+
+    #[test]
+    fn batch_recording_and_latest_ordinal_use_only_the_preallocated_ring() {
+        let mut history = PerfHistory::new(NonZeroUsize::new(16).unwrap());
+        assert_eq!(history.latest_frame(), None);
+        let capacity = history.frames.capacity();
+        for frame in 0..1024 {
+            let batch = [
+                TimingStage::Input,
+                TimingStage::Paint,
+                TimingStage::Custom(3),
+            ]
+            .map(|stage| {
+                (
+                    stage,
+                    StageTiming {
+                        cpu: Some(Duration::ZERO),
+                        gpu: None,
+                    },
+                )
+            });
+            history.record_stages(frame, &batch);
+            assert_eq!(history.latest_frame(), Some(frame));
+        }
+        assert_eq!(history.frames.capacity(), capacity);
+        assert!(
+            history
+                .frames
+                .iter()
+                .all(|slot| slot.view.get().is_none() && slot.deferred.is_none())
+        );
     }
 }

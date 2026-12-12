@@ -16,7 +16,8 @@ use fret_core::{
 use fret_render::{
     BlendMode, BoxShadow, ClipShape, Color, ColorMatrix, Corners, DamageRegion, DrawCmd, DrawList,
     Gradient, GradientRomTemplate, GradientStop, Icon, IconPath, IconStyle, Isolation, MaterialId,
-    PaintInkRef, PaintTemplateId, QuadDecoration, Rect, TextureId, UiSurface, UvRect,
+    PaintInkRef, PaintTemplateId, QuadDecoration, Rect, StrokeLineCap, TextureId, UiSurface,
+    UvRect,
 };
 
 const VIEW: [f32; 2] = [960.0, 768.0];
@@ -175,6 +176,109 @@ fn warmed_grid_reuses_paint_and_damage_storage_without_allocating() {
             "{tracking}: {allocation:?}"
         );
     }
+}
+
+fn icon_branch(tree: &mut UiTree, root: NodeId, icon: Icon) -> (NodeId, NodeId) {
+    let branch = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    place(tree, branch, Rect::new(0.0, 0.0, 32.0, 32.0));
+    for _ in 0..6 {
+        let leaf = tree
+            .spawn_child(branch, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        place(tree, leaf, Rect::new(0.0, 0.0, 32.0, 32.0));
+    }
+    let icon = tree
+        .spawn_child(branch, NodeKind::Icon(icon), NodeStyle::default())
+        .unwrap();
+    place(tree, icon, Rect::new(0.0, 0.0, 24.0, 24.0));
+    (branch, icon)
+}
+
+#[test]
+fn alternating_z_order_reuses_warmed_rich_entries_without_allocations() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let first = Icon::new([IconPath::new("M0 0H24V24Z", IconStyle::Fill)]);
+    let second = Icon::new([IconPath::new("M0 0H12V12Z", IconStyle::Fill)]);
+    let (branch, _) = icon_branch(&mut tree, root, first.clone());
+    icon_branch(&mut tree, root, second.clone());
+    for _ in 0..257 {
+        tree.spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+    }
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.enable_damage_tracking();
+    let mut extract = |frame: usize| {
+        let z = if frame.is_multiple_of(2) { 1 } else { -1 };
+        tree.node_mut(branch)
+            .unwrap()
+            .edit_style(|style| style.z_index = z)
+            .unwrap();
+        extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+        assert_eq!(list.icons().len(), 2);
+        assert_eq!(&list.icons()[0], if z < 0 { &first } else { &second });
+        if frame > 0 {
+            assert_eq!(
+                cache
+                    .last_stats()
+                    .subtree_misses(SubtreeMissReason::DirtyOrder),
+                2
+            );
+        }
+        tree.clear_dirty();
+    };
+    for frame in 0..8 {
+        extract(frame);
+    }
+    let allocations = measure(|| {
+        for frame in 8..32 {
+            extract(frame);
+        }
+    });
+    assert_eq!(
+        (allocations.count_total, allocations.bytes_total),
+        (0, 0),
+        "{allocations:?}"
+    );
+}
+
+#[test]
+fn changing_an_unused_icon_stroke_cap_does_not_reuse_a_stale_icon_value() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let original = Icon::new([IconPath::new("M0 0H24V24Z", IconStyle::Fill)]);
+    let (_, icon) = icon_branch(&mut tree, root, original.clone());
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    for _ in 0..2 {
+        extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    }
+    assert_eq!(cache.last_stats().subtree_hits, 1);
+    assert_eq!(list.icons(), std::slice::from_ref(&original));
+
+    let mut edited = original.clone();
+    assert!(!edited.set_stroke_line_cap(StrokeLineCap::Square));
+    assert_eq!(edited.id(), original.id());
+    assert_ne!(edited, original);
+    tree.node_mut(icon)
+        .unwrap()
+        .set_kind(NodeKind::Icon(edited.clone()))
+        .unwrap();
+    tree.clear_dirty();
+    extract_draw_list_unobserved(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(
+        cache
+            .last_stats()
+            .subtree_misses(SubtreeMissReason::DirtyPaint),
+        1
+    );
+    assert_eq!(list.icons(), std::slice::from_ref(&edited));
 }
 
 #[test]
@@ -474,7 +578,7 @@ fn scroll_offsets_within_and_outside_overscan_have_distinct_attribution() {
             }),
         )
         .unwrap();
-    for _ in 0..16 {
+    for index in 0_usize..16 {
         tree.spawn_child(
             scroll,
             NodeKind::Box,
@@ -482,7 +586,11 @@ fn scroll_offsets_within_and_outside_overscan_have_distinct_attribution() {
                 style.width = Length::Px(100.0);
                 style.height = Length::Px(64.0);
                 style.flex_shrink = 0.0;
-                style.background = Color::BLACK;
+                style.background = if index.is_multiple_of(2) {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                };
             }),
         )
         .unwrap();
@@ -501,7 +609,7 @@ fn scroll_offsets_within_and_outside_overscan_have_distinct_attribution() {
             0.0,
             ScrollPaintPath::Rebuilt(ScrollPaintFallback::FirstExtraction),
         ),
-        (40.0, ScrollPaintPath::Hit),
+        (40.5, ScrollPaintPath::Hit),
         (
             410.0,
             ScrollPaintPath::Rebuilt(ScrollPaintFallback::OffsetOutsideOverscan),
@@ -537,5 +645,48 @@ fn scroll_offsets_within_and_outside_overscan_have_distinct_attribution() {
     assert_eq!(
         cache.last_stats().scroll,
         ScrollPaintPath::Visible(ScrollPaintFallback::DamageTracking)
+    );
+}
+
+#[test]
+fn scroll_verifier_checks_visible_fallback_without_scroll_groups() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.clip_children = true;
+            style.corners = Corners::all(4.0);
+        }),
+    );
+    place(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let leaf = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    place(&mut tree, leaf, Rect::new(0.0, 0.0, 8.0, 8.0));
+    color(&mut tree, leaf, Color::BLACK);
+
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    let draw = extract_scroll_draw_list(
+        &tree,
+        root,
+        &mut text,
+        &mut cache,
+        UiSurface::ScreenOverlay {
+            width: 100.0,
+            height: 100.0,
+            scale_factor: 1.0,
+        },
+        &mut list,
+        ScrollPaintUpdate::Rebuild,
+    );
+    let ScrollDrawList::Visible(visible) = draw else {
+        panic!("expected ordinary visible paint")
+    };
+    assert_eq!(visible.commands().len(), 3);
+    assert_eq!(
+        cache.last_stats().scroll,
+        ScrollPaintPath::Visible(ScrollPaintFallback::NoScrollGroups)
     );
 }

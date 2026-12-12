@@ -58,6 +58,8 @@ pub struct FastPathAttribution {
     pub damage_incremental: u64,
     /// Frames whose renderer reused prepared content.
     pub renderer_prepare_hits: u64,
+    paint_sampled: bool,
+    renderer_prepare_sampled: bool,
     subtree_misses: [u64; SubtreeMissReason::ALL.len()],
     scroll_fallbacks: [u64; ScrollPaintFallback::ALL.len()],
     damage_full: [u64; FullDamageReason::ALL.len()],
@@ -67,6 +69,7 @@ pub struct FastPathAttribution {
 impl FastPathAttribution {
     /// Accumulates the outcomes from one extraction.
     pub fn record_paint(&mut self, stats: PaintExtractionStats) {
+        self.paint_sampled = true;
         self.subtree_hits = self
             .subtree_hits
             .saturating_add(u64::from(stats.subtree_hits));
@@ -95,10 +98,21 @@ impl FastPathAttribution {
 
     /// Records a renderer prepare outcome. `Ok(())` denotes reuse, not simply success.
     pub fn record_renderer_prepare(&mut self, outcome: Result<(), RendererPrepareFallback>) {
+        self.renderer_prepare_sampled = true;
         match outcome {
             Ok(()) => increment(&mut self.renderer_prepare_hits),
             Err(reason) => increment(&mut self.renderer_prepare_fallbacks[reason as usize]),
         }
+    }
+
+    /// Whether the caller has reported any paint extraction outcomes.
+    pub fn paint_sampled(&self) -> bool {
+        self.paint_sampled
+    }
+
+    /// Whether the caller has reported any renderer prepare outcomes.
+    pub fn renderer_prepare_sampled(&self) -> bool {
+        self.renderer_prepare_sampled
     }
 
     /// Number of subtree misses with this reason.
