@@ -17,7 +17,11 @@ mod types;
 #[cfg(all(test, feature = "source"))]
 mod tests;
 
-use std::{fmt, ops::Range, sync::Arc};
+use std::{
+    fmt,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use fret_core::runtime::StrRef;
 use fret_loader::{
@@ -182,6 +186,14 @@ impl std::error::Error for BundleError {
 #[derive(Clone)]
 pub struct FretBundle(Arc<OwnedBundle>);
 
+pub(super) struct BundleImage(Weak<OwnedBundle>);
+
+impl BundleImage {
+    pub(super) fn matches(&self, bundle: &FretBundle) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&bundle.0))
+    }
+}
+
 struct OwnedBundle {
     bytes: Vec<u8>,
     bundle: Range<usize>,
@@ -212,6 +224,10 @@ impl fmt::Debug for FretBundle {
 impl FretBundle {
     pub(super) fn same_image(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn image_ref(&self) -> BundleImage {
+        BundleImage(Arc::downgrade(&self.0))
     }
 
     pub(super) fn same_expression_layout(&self, other: &Self) -> bool {
