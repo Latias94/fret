@@ -1,0 +1,88 @@
+@fret(1)
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+import { StudioDensityTokens } from "@fret_ui/studio/themes/density.fret"
+
+skin LogTimeSkin {
+    font_family: $StudioTokens.font.mono
+    font_numeric: .tabular
+    direction: .ltr
+}
+
+export component ConsolePoolRow() {
+    state time: String = ""
+    state level: String = "info"
+    state message: String = ""
+    state repeats: Int = 1
+    state detail: String = ""
+
+    let level_label = match level {
+        "warning" => "Warn",
+        "error" => "Error",
+        "success" => "Success",
+        _ => "Info",
+    }
+    let level_color = match level {
+        "warning" => $StudioTokens.status.warning,
+        "error" => $StudioTokens.status.danger,
+        "success" => $StudioTokens.status.success,
+        _ => $StudioTokens.status.info,
+    }
+    let row_height = $StudioDensityTokens.density.row
+    col(w: 1fr, pad_x: $StudioTokens.space.sm) {
+        flow(w: 1fr, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+            text(
+                time,
+                key: "time",
+                w: clamp(0dp, max(64dp, 6rem - 32dp), 100%),
+                h: row_height,
+                skin: LogTimeSkin,
+                color: $StudioTokens.text.secondary,
+                overflow_wrap: .anywhere,
+                selectable: true,
+            ) as export part time: Skin<Paint, Typography>
+            text(
+                level_label,
+                w: clamp(0dp, max(58dp, 3.625rem), 100%),
+                h: row_height,
+                color: level_color,
+                overflow_wrap: .anywhere,
+                selectable: false,
+            )
+            col(w: clamp(0dp, 1fr, 100%)) {
+                flow(w: 100%, wrap: true, align_y: .start, gap: $StudioTokens.space.md) {
+                    text(
+                        message,
+                        key: "message",
+                        w: clamp(0dp, 1fr, 100%),
+                        h: row_height,
+                        line_height: 1.4x,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    ) as export part message: Skin<Paint, Typography>
+                    text(
+                        f"×{repeats}",
+                        key: "repeats",
+                        w: clamp(0dp, max(58dp, 3.625rem), 100%),
+                        h: row_height,
+                        display: repeats > 1 ? .auto : .none,
+                        skin: LogTimeSkin,
+                        color: $StudioTokens.text.secondary,
+                        text_align: .end,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    ) as export part repeats: Skin<Paint, Typography>
+                }
+                text(
+                    detail,
+                    w: 100%,
+                    display: detail == "" ? .none : .auto,
+                    pad_bottom: $StudioTokens.space.sm,
+                    color: $StudioTokens.text.secondary,
+                    overflow_wrap: .anywhere,
+                    selectable: true,
+                )
+            }
+        }
+    }
+}

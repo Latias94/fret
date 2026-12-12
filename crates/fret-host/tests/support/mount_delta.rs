@@ -20,7 +20,7 @@ const SURFACE: SurfaceId = SurfaceId(42);
 const KIT_PANEL: TagSpec = TagSpec::new(
     "kit_panel",
     &[CustomPropSpec {
-        name: "panel-height",
+        name: "panel_height",
         kind: ValueKind::I64,
         required: true,
     }],
@@ -28,12 +28,12 @@ const KIT_PANEL: TagSpec = TagSpec::new(
 const SOURCE: &str = r#"
     @fret(1)
 
-    template Main {
-        if (visible) {
-            kit_panel &panel {
-                width: 80px
-                panel-height: height
-            }
+    extern readonly visible: Bool
+    extern readonly height: Int
+
+    export component Main() {
+        if visible {
+            kit_panel &panel(w: 80dp, panel_height: height)
         }
     }
 "#;
@@ -53,7 +53,7 @@ impl Panels {
             }
             for &id in delta.spawned.iter().chain(&delta.props_changed) {
                 if mount.tag(id) == Some(KIT_PANEL.tag) {
-                    let Some(UiValue::I64(height)) = mount.active_prop(store, id, "panel-height")
+                    let Some(UiValue::I64(height)) = mount.active_prop(store, id, "panel_height")
                     else {
                         panic!("expected the panel's resolved height");
                     };
@@ -210,7 +210,7 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
     assert_eq!(ui.tree.bounds(panel).unwrap().height, 12.0);
 
     let mut assets = MemoryAssetProvider::default();
-    let revised = SOURCE.replace("panel-height: height", "panel-height: 36");
+    let revised = SOURCE.replace("panel_height: height", "panel_height: 36");
     assets
         .insert(
             uri.as_str(),
@@ -235,7 +235,7 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
 
     let final_delta = app.mount.unmount(&mut ui.tree, &mut ui.store);
     assert_eq!(final_delta.removed, [panel]);
-    ui.flush_mounts_with_app(SURFACE, &mut text, &mut app)
+    ui.flush_mounts_with_app(SURFACE, None, &mut text, &mut app)
         .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&36));
     app.panels.receive()(&mut ui.tree, &ui.store, &app.mount, &final_delta);
@@ -251,7 +251,7 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
         panels: Panels::default(),
         final_delta: None,
     };
-    ui.flush_mounts_with_app(SURFACE, &mut text, &mut app)
+    ui.flush_mounts_with_app(SURFACE, None, &mut text, &mut app)
         .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&12));
 
@@ -297,11 +297,11 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
             @fret(1)
 
             extern readonly show_child: Bool = "show_child"
-            template Main {
-                if (show_child) {
-                    host_slot &child { key: "child" }
+            export component Main() {
+                if show_child {
+                    host_slot &child(key: "child")
                 }
-                host_slot &sibling { key: "sibling" }
+                host_slot &sibling(key: "sibling")
             }
             "#,
     )
@@ -314,15 +314,10 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
             @fret(1)
 
             extern readonly height: Int = "height"
-            template Main {
-                kit_panel {
-                    width: 80px
-                    panel-height: height
-                }
-                toggle {
-                    width: 80px
-                    height: 8px
-                    button @part(trigger)
+            export component Main() {
+                kit_panel(w: 80dp, panel_height: height)
+                toggle(w: 80dp, h: 8dp) {
+                    button as part trigger
                 }
             }
             "#,

@@ -553,7 +553,7 @@ fn host_owned_recovery_rebuilds_the_instance_and_device() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
-#[ignore = "requires a native window system and a GPU adapter"]
+#[ignore = "requires a native desktop session and GPU"]
 fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
     use winit::application::ApplicationHandler;
     use winit::event_loop::{ActiveEventLoop, EventLoop, run_on_demand::EventLoopExtRunOnDemand};

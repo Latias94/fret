@@ -336,7 +336,7 @@ pub(super) fn texture(
     })
 }
 
-pub(super) const SV_MATERIAL: &str = "@fret-ui/studio/color-picker-sv";
+pub(super) const SV_MATERIAL: &str = "@fret_ui/studio/color-picker-sv";
 
 pub(super) fn register_color_material(
     device: &wgpu::Device,

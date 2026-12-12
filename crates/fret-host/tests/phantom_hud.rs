@@ -88,11 +88,10 @@ fn axis(hud: &mut Hud, axis: GamepadAxis, value: f32) {
 
 fn text<'a>(hud: &'a Hud, name: &str) -> &'a str {
     let id = hud.node(name).unwrap();
-    match hud.tree.kind(id) {
-        Some(fret_core::NodeKind::Text(value)) => value.as_str(),
-        Some(fret_core::NodeKind::RichText(value)) => value.text.as_str(),
-        _ => panic!("expected text: {name}"),
-    }
+    hud.tree
+        .text_content(id)
+        .unwrap_or_else(|| panic!("expected text: {name}"))
+        .as_str()
 }
 
 fn dialogue_glyphs(hud: &Hud) -> &[PositionedGlyph] {
@@ -116,8 +115,12 @@ fn gamepad_focus(hud: &mut Hud) {
     let strike = hud.node("strike").unwrap();
     assert!(hud.tree.set_focus_in(hud.root(), strike));
     axis(hud, GamepadAxis::LeftStickX, 0.82);
+    step(hud, 16);
+    assert_eq!(hud.tree.focused(), hud.node("relay"));
+    axis(hud, GamepadAxis::LeftStickX, 0.0);
     axis(hud, GamepadAxis::LeftStickY, 0.82);
     step(hud, 16);
+    axis(hud, GamepadAxis::LeftStickY, 0.0);
     let pause = hud.node("pause").unwrap();
     assert_eq!(hud.tree.focused(), Some(pause));
     assert!(
@@ -173,9 +176,28 @@ fn deterministic_smoke() {
 
     let strike = hud.node("strike").unwrap();
     let center = center(&hud, strike);
-    assert!(hud.tree.world_affine(strike).is_none());
-    assert_eq!(hud.tree.hit_test(hud.root(), center), Some(strike));
     let bounds = hud.tree.visual_bounds(strike).unwrap();
+    assert_eq!(Some(bounds), hud.tree.bounds(strike));
+    assert_eq!(hud.tree.hit_test(hud.root(), center), Some(strike));
+    for node in hud
+        .tree
+        .snapshot(fret_core::observe::SnapshotMode::Public)
+        .nodes
+    {
+        if let Some(value) = hud.tree.text_content(node.id)
+            && let Some(runs) = hud.text.semantic_runs(&hud.tree, node.id)
+        {
+            assert!(
+                runs.iter()
+                    .all(|run| value.as_str().get(run.bytes.clone()).is_some()),
+                "text geometry does not match node {:?} key {:?} kind {:?}: {:?}",
+                node.id,
+                hud.tree.key(node.id),
+                hud.tree.kind(node.id),
+                runs
+            );
+        }
+    }
     let mut a11y = Accessibility::default();
     a11y.set_active(true);
     let updates = a11y.update(
@@ -570,10 +592,16 @@ fn metal_offscreen_capture() -> hud::Result<()> {
     key(&mut hud, KeyCode::GamepadSouth, true);
     key(&mut hud, KeyCode::GamepadSouth, false);
     step(&mut hud, 0);
+    assert_eq!(
+        hud.last_skill.as_ref().and_then(fret_core::UiValue::as_str),
+        Some("TRACE")
+    );
+    assert!(hud.node("wheel").is_none());
     let control = hud.node("ult-trigger").unwrap();
     assert!(hud.tree.set_focus_in(hud.root(), control));
     key(&mut hud, KeyCode::GamepadSouth, true);
     hold_frames(&mut hud, 700);
+    assert_eq!(hud.ultimates, 1);
     key(&mut hud, KeyCode::GamepadSouth, false);
     // Capture after the authored 160 ms entrance has reached full opacity.
     step(&mut hud, 160);

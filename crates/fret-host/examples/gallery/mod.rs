@@ -6,20 +6,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use fret_base::{BaseRuntime, CONTROL_TAGS, Toast, ToastTimer, TreeViewSkin, UiSurfaceRuntime};
+use fret_base::{
+    BaseRuntime, CONTROL_TAGS, Toast, ToastTimer, TreeViewSkin, UiSurfaceRuntime, WriteOutcome,
+    WriteRejection,
+};
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, CommandContext, CommandDescriptor, EditPhase,
     InputEvent, InputResponse, NodeId, PointerButton, PointerId, UiAction, UiTree, UiValue,
     behaviors::KeepLifecycle,
     input::PointerPhase,
+    semantics::SemanticsRole,
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint,
-    asset::{
-        AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, LoadOutcome,
-        MemoryAssetProvider, load_blueprint,
-    },
     frame::SurfaceFrameInput,
     patch::{CustomTagSpec, EnvironmentScope, MountOptions, MountedBlueprint},
 };
@@ -33,19 +33,18 @@ use fret_host::{
 };
 use fret_render::{Color, UiSurface};
 use fret_table::DATA_TABLE_TAG;
-use fret_ui_assets::BuiltinAssetProvider;
 use winit::window::Theme;
 
 mod collections;
+#[path = "../support/package.rs"]
+mod package;
 mod settings;
-#[allow(dead_code)]
-#[path = "../../../../kits/fret-tooling/src/stories.rs"]
 mod stories;
 mod verification;
 
 use collections::GalleryCollections;
 use settings::SettingsForm;
-use stories::{STORY_ENTRY, StoryCatalog, StoryFixture, StoryMotion};
+use stories::{StoryCatalog, StoryFixture, StoryMotion};
 use verification::{gallery_key, select_page, verify_settings, verify_staples};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -65,298 +64,21 @@ const EXPORT_PNG: &str = "fret-ui-app.command.export-png";
 const EXPORT_JPEG: &str = "fret-ui-app.command.export-jpeg";
 const RENAME_ROW: &str = "fret-ui-studio.outliner.rename";
 const OPEN_STORY: &str = "showcase.story.";
+const MENU_SELECTION: &str = "gallery.menu_selection";
+const OUTLINER_SELECTION: &str = "gallery.outliner_selection";
+const RENDER_QUALITY: &str = "gallery.render_quality";
 
 const GALLERY_CHROME: &str = include_str!("chrome.fret");
 
-const STORY_CHROME: &str = r#"
-import "gallery_chrome.fret"
-import "@fret-ui/app/components/toast.fret" as app
-import "@fret-ui/stories/app/_command_palette.fret" as commands
-style (.story-shell) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-}
-style (.story-stage) {
-    width: 100%
-    height: 0px
-    min-height: 0px
-    flex-grow: 1
-    flex-direction: "column"
-    bg: $(surface.base)
-}
-style (.story-scroll) {
-    width: 100%
-    height: 0px
-    min-height: 0px
-    flex-grow: 1
-    flex-direction: "column"
-}
-"#;
-
-const APP_SHELL_FRET: &str = r#"
-@fret(1)
-
-import "gallery_chrome.fret"
-import "@fret-ui/app/gallery.fret" as app
-extern render_quality: String? = "gallery.render_quality"
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
-}
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-}
-style (.showcase-root) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    clip-children: true
-    bg: $(app::surface.base)
-}
-template Showcase {
-    box &showcase_root {
-        key: "showcase_root"
-        class: "showcase-root"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "app")
-        app::Gallery &gallery(hosted_collections: true, selected_render_quality <=> render_quality)
-    }
-}
-"#;
-
-const STUDIO_SHELL_FRET: &str = r#"
-@fret(1)
-
-import "gallery_chrome.fret"
-import "@fret-ui/studio/gallery.fret"
-import "@fret-ui/stories/app/_command_palette.fret" as commands
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/app/themes/dark.fret" as commands
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/studio/themes/light.fret"
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/app/themes/light.fret" as commands
-}
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high_contrast.fret"
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-    import "@fret-ui/app/themes/high_contrast.fret" as commands
-}
-style (.showcase-root) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    clip-children: true
-    bg: $(surface.base)
-}
-style (.showcase-stage) {
-    width: 100%
-    height: 0px
-    flex-grow: 1
-    padding: 8px
-}
-template Showcase {
-    box &showcase_root {
-        key: "showcase_root"
-        class: "showcase-root"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "studio")
-        box &showcase_stage {
-            class: "showcase-stage"
-            Gallery &gallery()
-        }
-        commands::GalleryCommandPalette &palette()
-    }
-}
-"#;
-
-const DUAL_SHELL_FRET: &str = r#"
-@fret(1)
-
-import "gallery_chrome.fret"
-import "@fret-ui/app/index.fret" as app
-import "@fret-ui/stories/app/_command_palette.fret" as commands
-import "@fret-ui/studio/gallery.fret" as studio
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/app/themes/dark.fret" as commands
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
-theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/app/themes/light.fret" as commands
-    import "@fret-ui/studio/themes/light.fret" as studio
-}
-theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-    import "@fret-ui/app/themes/high_contrast.fret" as commands
-    import "@fret-ui/studio/themes/high_contrast.fret" as studio
-}
-action preview_settings_open() = "preview.settings.open"
-action preview_settings_reload() = "preview.settings.reload"
-action preview_settings_close() = "preview.settings.close"
-action preview_settings_save() = "preview.settings.save"
-action preview_settings_undo() = "preview.settings.undo"
-struct ShowcaseSettings {
-    name: String
-    samples: Int
-}
-extern readonly committed_settings: ShowcaseSettings = "showcase.settings"
-extern readonly settings_can_undo: Bool? = "showcase.settings_can_undo"
-state settings_open: Bool = false
-state settings_dirty: Bool = false
-state settings_stale: Bool = false
-state settings_error: String = ""
-state draft_name: String = ""
-state draft_samples: String = ""
-state live_sync: Bool = true
-style (.showcase-root) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    clip-children: true
-    bg: $(studio::surface.base)
-}
-style (.showcase-dual-stage) {
-    width: 100%
-    height: 0px
-    min-height: 0px
-    flex-grow: 1
-    padding: 12px
-    gap: 12px
-    align-items: "stretch"
-}
-style (.showcase-dual-app-pane) {
-    width: clamp(230px, 28vw, 336px)
-    flex-shrink: 0
-    flex-direction: "column"
-    gap: $(app::space.md)
-    padding: $(app::space.md)
-    bg: $(app::surface.base)
-    border-width: 1
-    border-color: $(app::border.subtle)
-    radius: $(app::radius.lg)
-}
-style (.showcase-settings-body) {
-    flex-direction: "column"
-    gap: $(app::space.md)
-}
-style (.showcase-settings-summary) {
-    color: $(app::text.primary)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-md)
-    font-variant-numeric: "tabular"
-}
-style (.showcase-settings-warning) {
-    color: $(app::status.warning)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-md)
-}
-style (.showcase-dual-studio-pane) {
-    width: 0px
-    min-width: 0px
-    height: 100%
-    flex-grow: 1
-    border-width: 1
-    border-color: $(studio::border.subtle)
-    radius: $(studio::radius.sm)
-    padding: 6px
-    bg: $(studio::surface.base)
-}
-template Showcase {
-    box &showcase_root {
-        key: "showcase_root"
-        class: "showcase-root"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "dual")
-        box &dual_stage {
-            class: "showcase-dual-stage"
-            box &dual_app_pane {
-                class: "showcase-dual-app-pane"
-                app::CardFrame &dual_app_card(title: "Project settings", description: "App workspace settings alongside the Studio inspector.") {
-                    slot default {
-                        app::Badge &dual_badge(label: "Ready", tone: Success)
-                        text &committed_name {
-                            key: "committed_name"
-                            class: "showcase-settings-summary"
-                            value: f"Project: {(committed_settings).name}"
-                        }
-                        text &committed_samples {
-                            key: "committed_samples"
-                            class: "showcase-settings-summary"
-                            value: f"Samples: {(committed_settings).samples}"
-                        }
-                        app::Switch &dual_sync(label: "Live preview sync", checked <=> live_sync)
-                        app::Dialog &settings(
-                            open: settings_open,
-                            title: "Project settings",
-                            trigger_label: "Edit project settings",
-                            confirm_label: "Save",
-                            request_open: true,
-                            request_dismiss: true,
-                            show_cancel: true,
-                            show_confirm: true,
-                        ) {
-                            on open => emit preview_settings_open()
-                            on close => emit preview_settings_close()
-                            on dismiss => emit preview_settings_close()
-                            on confirm => emit preview_settings_save()
-                            slot body {
-                                box &settings_fields {
-                                    class: "showcase-settings-body"
-                                    if (settings_stale) {
-                                        text &settings_conflict {
-                                            key: "settings_conflict"
-                                            role: "alert"
-                                            aria-live: "assertive"
-                                            class: "showcase-settings-warning"
-                                            value: "Project settings changed elsewhere. Reload to edit the current values."
-                                        }
-                                        app::Button &settings_reload(label: "Reload settings", variant: Outline, test_id: "settings-reload") {
-                                            on activate => emit preview_settings_reload()
-                                        }
-                                    }
-                                    app::Input &settings_name(label: "Project name", value <=> draft_name, autofocus: true)
-                                    app::Input &settings_samples(label: "Samples", description: settings_error == "" ? "Range: 1–64 samples." : "", error: settings_error, value <=> draft_samples, numeric: true)
-                                    if (settings_dirty) {
-                                        text &settings_dirty {
-                                            key: "settings_dirty"
-                                            role: "status"
-                                            class: "showcase-settings-summary"
-                                            value: "Unsaved changes"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        app::Button &settings_undo(part: "trigger", label: "Undo settings change", variant: Ghost, disabled: !(settings_can_undo ?? false), test_id: "settings-undo") {
-                            on activate => emit preview_settings_undo()
-                        }
-                    }
-                }
-            }
-            box &dual_studio_wrap {
-                class: "showcase-dual-studio-pane"
-                studio::Gallery &studio_content()
-            }
-        }
-        commands::GalleryCommandPalette &palette()
-    }
-}
-"#;
-
-fn blueprint(assets: &mut impl AssetProvider, uri: &str) -> Result<UiBlueprint> {
-    match load_blueprint(assets, &AssetUri::new(uri)?)? {
-        LoadOutcome::Ready(blueprint) => Ok(blueprint),
-        LoadOutcome::Pending { uris, .. } => Err(format!("pending assets: {uris:?}").into()),
-    }
-}
+const APP_SHOWCASE: &str = include_str!("app_showcase.fret");
+const SHOWCASE: &str = include_str!("showcase.fret");
+const OUTLINER_ROW: &str = include_str!("outliner_row.fret");
+const REGISTRIES: &[(&str, &str)] = &[
+    ("app", "fret-ui-app"),
+    ("studio", "fret-ui-studio"),
+    ("icons", "fret-ui-icons"),
+    ("stories", "stories"),
+];
 
 fn text(value: &str) -> UiValue {
     UiValue::Str(Arc::from(value))
@@ -406,25 +128,69 @@ fn seed_gallery_store() -> DataStore {
     let mut store = DataStore::new();
     seed_showcase_chrome(&mut store);
     SettingsForm::seed(&mut store);
-    for fixture in [
-        StoryFixture::AppWorkspace,
-        StoryFixture::AppCraft,
-        StoryFixture::AppCollections,
-        StoryFixture::StudioWorkspace,
-    ] {
-        fixture.seed(&mut store);
-    }
+    set_str(&mut store, RENDER_QUALITY, "Balanced");
+    stories::seed_disclosure(
+        &mut store,
+        [
+            ("Overview", "Current preview"),
+            ("History", "Recent exports"),
+        ],
+        [
+            (1, "Preview", "PNG · sRGB · 1920 × 1080"),
+            (2, "Output", "Keep the approved preview."),
+        ],
+    );
     set_list(
         &mut store,
-        "gallery.sections",
+        "gallery.export_columns",
+        collections::EXPORT_COLUMNS
+            .map(|(id, label)| record([("id", id.into()), ("label", text(label))])),
+    );
+    set_list(
+        &mut store,
+        "gallery.menu_items",
         [
-            ("workspace", "Workspace & Settings"),
-            ("craft", "Craft & Overlays"),
-            ("data", "Data & Collections"),
-        ]
-        .map(|(id, label)| record([("id", text(id)), ("label", text(label))])),
+            menu_item(1, "Duplicate", [("shortcut", text("D"))]),
+            menu_item(2, "", [("separator", true.into())]),
+            menu_item(3, "Include grid", [("kind", text("checkbox"))]),
+            menu_item(
+                4,
+                "Export",
+                [(
+                    "items",
+                    UiValue::List([menu_item(5, "PNG", []), menu_item(6, "JPEG", [])].into()),
+                )],
+            ),
+            menu_item(7, "Archive", [("disabled", true.into())]),
+        ],
     );
     store
+}
+
+fn menu_item(
+    id: u64,
+    label: &str,
+    overrides: impl IntoIterator<Item = (&'static str, UiValue)>,
+) -> UiValue {
+    record(
+        [
+            ("id", id.into()),
+            ("label", text(label)),
+            ("shortcut", UiValue::Null),
+            ("icon", UiValue::Null),
+            ("variant", text("default")),
+            ("disabled", false.into()),
+            ("checked", UiValue::Null),
+            ("default_checked", false.into()),
+            ("group", UiValue::Null),
+            ("kind", text("item")),
+            ("separator", false.into()),
+            ("close_on_select", UiValue::Null),
+            ("items", UiValue::List(Default::default())),
+        ]
+        .into_iter()
+        .chain(overrides),
+    )
 }
 
 fn custom_tags() -> Vec<CustomTagSpec> {
@@ -454,26 +220,81 @@ fn mount_showcase(
     id: SurfaceId,
     blueprint: UiBlueprint,
     tags: &[CustomTagSpec],
-) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
-    mount_gallery(
+    mounts: &mut BTreeMap<SurfaceId, MountedBlueprint>,
+) -> Result<GallerySurface> {
+    let mut ui = showcase_surface(id);
+    let mount = mount_gallery_blueprint(
         id,
         blueprint,
         tags,
-        "Showcase",
-        seed_gallery_store(),
-        EnvironmentScope::Surface,
-    )
+        match id {
+            APP_SURFACE => "AppShowcase",
+            STUDIO_SURFACE => "StudioShowcase",
+            DUAL_SURFACE => "DualShowcase",
+            _ => return Err("not a showcase surface".into()),
+        },
+        &mut ui,
+        MountOptions::default(),
+    )?;
+    ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
+    if id != APP_SURFACE {
+        attach_outliner_rows(&mut ui, &mount)?;
+    }
+    mounts.insert(id, mount);
+    Ok((id, ui))
 }
 
+fn showcase_surface(id: SurfaceId) -> Box<HostedSurface> {
+    let mut store = seed_gallery_store();
+    if id != APP_SURFACE {
+        StoryFixture::StudioWorkspace.seed(&mut store);
+    }
+    new_gallery_surface(store)
+}
+
+#[cfg(test)]
 fn mount_gallery(
     id: SurfaceId,
     blueprint: UiBlueprint,
     tags: &[CustomTagSpec],
     entry: &str,
-    mut store: DataStore,
+    store: DataStore,
     environment: EnvironmentScope,
 ) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
-    let mut tree = UiTree::new();
+    let mut ui = new_gallery_surface(store);
+    let mount = mount_gallery_blueprint(
+        id,
+        blueprint,
+        tags,
+        entry,
+        &mut ui,
+        MountOptions {
+            environment,
+            ..Default::default()
+        },
+    )?;
+    Ok((ui, mount))
+}
+
+fn mount_gallery_blueprint(
+    id: SurfaceId,
+    blueprint: UiBlueprint,
+    tags: &[CustomTagSpec],
+    entry: &str,
+    ui: &mut HostedSurface,
+    mut options: MountOptions,
+) -> Result<MountedBlueprint> {
+    register_gallery_commands(ui, id);
+    let HostedSurface { tree, store, .. } = ui;
+    let compiled = blueprint.compile(tags)?;
+    options.track_changes = true;
+    let mount = compiled.mount(tree, store, entry, options)?;
+    ui.root = mount.root();
+    Ok(mount)
+}
+
+fn register_gallery_commands(ui: &mut HostedSurface, id: SurfaceId) {
+    let HostedSurface { tree, store, .. } = ui;
     let open = store.action_interner_mut().intern(PALETTE_OPEN);
     tree.commands_mut()
         .register(CommandDescriptor::new(open, "Open command palette"));
@@ -491,28 +312,22 @@ fn mount_gallery(
                 .with_argument_resolver(|_, context| context.entity().cloned())
                 .with_enablement(|_, context, args| {
                     context.tags().iter().any(|tag| tag.0 == "Outliner")
-                        && args.and_then(UiValue::as_str).is_some()
+                        && args
+                            .or_else(|| context.entity())
+                            .and_then(UiValue::as_u64)
+                            .is_some()
                 }),
         );
     }
-    let compiled = blueprint.compile(tags)?;
-    let mount = compiled.mount(
-        &mut tree,
-        &mut store,
-        entry,
-        MountOptions {
-            track_changes: true,
-            environment,
-            ..Default::default()
-        },
-    )?;
-    let ui = Box::new(HostedSurface::new(
-        tree,
+}
+
+fn new_gallery_surface(store: DataStore) -> Box<HostedSurface> {
+    Box::new(HostedSurface::new(
+        UiTree::new(),
         store,
         BaseRuntime::default(),
-        mount.root(),
-    ));
-    Ok((ui, mount))
+        NodeId::default(),
+    ))
 }
 
 fn showcase_fonts(headless: bool) -> TextLayoutCache {
@@ -522,18 +337,11 @@ fn showcase_fonts(headless: bool) -> TextLayoutCache {
         text = TextLayoutCache::with_system_fonts();
     }
     text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
-    let mut assets = BuiltinAssetProvider::new();
-    for uri in [
-        "@fret-ui/app/fonts/InterVariable.ttf",
-        "@fret-ui/app/fonts/JetBrainsMonoVariable.ttf",
+    for bytes in [
+        include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf").as_slice(),
+        include_bytes!("../../../../registries/fret-ui-app/fonts/JetBrainsMonoVariable.ttf")
+            .as_slice(),
     ] {
-        let AssetStatus::Ready {
-            bytes: AssetBytes::Static(bytes),
-            ..
-        } = assets.fetch(uri)
-        else {
-            unreachable!("packaged gallery font {uri}");
-        };
         text.register_font_blob(Blob::new(Arc::new(bytes)));
     }
     if headless {
@@ -596,7 +404,6 @@ struct GalleryApp {
     toast_viewport: Option<fret_base::ControlId>,
     story_viewports: BTreeMap<SurfaceId, fret_base::ControlId>,
     motion: BTreeMap<SurfaceId, StoryMotion>,
-    story_fixtures: BTreeMap<SurfaceId, StoryFixture>,
     story_surfaces: BTreeMap<String, SurfaceId>,
     #[cfg(test)]
     errors: Vec<String>,
@@ -637,9 +444,10 @@ impl GalleryApp {
                         .effective_command_shortcut(command.action, context)
                         .map(|chord| chord.label(ui.tree.shortcut_platform()));
                     Some(record([
-                        ("id", UiValue::I64(i64::from(command.action.0))),
+                        ("id", u64::from(command.action.0).into()),
                         ("label", text(&command.label)),
                         ("shortcut", text(shortcut.as_deref().unwrap_or(""))),
+                        ("detail", UiValue::Null),
                         (
                             "disabled",
                             UiValue::Bool(matches!(
@@ -691,10 +499,19 @@ impl GalleryApp {
         name: &str,
     ) -> Option<fret_core::PathId> {
         let mount = self.mounts.get(&id)?;
-        ["workspace_page", "craft_page", "studio_gallery"]
+        ["workspace_page", "studio_gallery", "collections_page"]
             .into_iter()
-            .filter_map(|key| ui.tree.find_by_key(ui.root, key))
-            .find_map(|scope| mount.module_local_path(&ui.store, scope, name))
+            .filter_map(|key| find_node_by_key(&ui.tree, ui.root, key))
+            .find_map(|scope| {
+                mount
+                    .state_path(Some(scope), name)
+                    .or_else(|| mount.module_local_path(&ui.store, scope, name))
+            })
+            .or_else(|| {
+                mount
+                    .live_nodes()
+                    .find_map(|node| mount.state_path(Some(node), name))
+            })
     }
 
     fn get_local_str<'a>(
@@ -774,18 +591,6 @@ impl HostApp for GalleryApp {
         if id == DUAL_SURFACE {
             self.settings.refresh(runtime.frame.store, mount);
         }
-        if self.story_surfaces.values().any(|&surface| surface == id) {
-            let themes: &[_] = match self.theme {
-                GalleryTheme::Dark => &["showcase_dark"],
-                GalleryTheme::Light => &["showcase_light"],
-                GalleryTheme::HighContrast => &["showcase_dark", "showcase_high_contrast"],
-            };
-            mount.set_themes(
-                runtime.frame.tree,
-                runtime.frame.store,
-                themes.iter().map(|&name| name.into()),
-            )?;
-        }
         let mut collection_error = None;
         runtime.flush_with_mount_deltas([&mut *mount], |tree, store, mount, delta| {
             if id == APP_SURFACE
@@ -856,8 +661,8 @@ impl HostApp for GalleryApp {
                 .tree
                 .semantic_node(focused)
                 .and_then(|node| node.active_descendant)
-                .and_then(|row| view.row_key(row))
-                .map(|key| text(key));
+                .and_then(|row| view.row_typed_key(row))
+                .map(fret_base::RowKey::to_value);
             ui.tree.set_command_entity(focused, entity);
         }
         false
@@ -904,30 +709,40 @@ impl HostApp for GalleryApp {
                 channel: None,
                 ..
             } = &action
-                && matches!(
-                    ui.store.resolve_path(*path),
-                    Some("gallery.outliner_selection" | "gallery.render_quality")
-                )
+                && let Some(name @ (OUTLINER_SELECTION | RENDER_QUALITY)) =
+                    ui.store.resolve_path(*path)
             {
-                if let Some(value) = ui
+                let proposed = ui
                     .store
-                    .get(*path)
-                    .and_then(|baseline| mode.apply_to(baseline))
-                {
-                    let _ = ui.store.set(*path, value.clone());
-                    if let Some(key) = ui.controls.edit_key_for_action(&action)
-                        && let Some(revision) = ui.store.revision(*path)
-                    {
-                        ui.controls.acknowledge_write(
-                            &mut ui.tree,
-                            &mut ui.store,
-                            key,
-                            fret_base::WriteOutcome::Accepted {
-                                canonical: value,
-                                revision,
-                            },
-                        );
-                    }
+                    .public_value(*path)
+                    .and_then(|baseline| mode.apply_to(baseline));
+                let selection = if name == OUTLINER_SELECTION {
+                    "Scene object selection"
+                } else {
+                    "Render quality"
+                };
+                let outcome = proposed
+                    .filter(|value| {
+                        ui.store.public_value(*path) == Some(value)
+                            || ui.store.set(*path, value.clone())
+                    })
+                    .zip(ui.store.revision(*path))
+                    .map_or_else(
+                        || {
+                            self.status = format!("{selection} was rejected by the host Store");
+                            WriteOutcome::Rejected(WriteRejection {
+                                code: "gallery.selection.invalid".into(),
+                                message: self.status.as_str().into(),
+                            })
+                        },
+                        |(canonical, revision)| WriteOutcome::Accepted {
+                            canonical,
+                            revision,
+                        },
+                    );
+                if let Some(key) = ui.controls.edit_key_for_action(&action) {
+                    ui.controls
+                        .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome);
                 }
                 continue;
             }
@@ -943,31 +758,15 @@ impl HostApp for GalleryApp {
             else {
                 continue;
             };
-            if let Some(mount) = self.mounts.get(&id) {
-                for (fixture, key) in [
-                    (StoryFixture::AppWorkspace, "workspace_page"),
-                    (StoryFixture::AppCraft, "craft_page"),
-                ] {
-                    if (id == APP_SURFACE || self.story_fixtures.get(&id) == Some(&fixture))
-                        && let Some(scope) = ui.tree.find_by_key(ui.root, key)
-                    {
-                        fixture.apply_action_at(
-                            &mut ui.store,
-                            action_id,
-                            payload.as_ref(),
-                            |store, name| mount.module_local_path(store, scope, name),
-                        );
-                    }
-                }
-            }
             let Some(name) = ui.store.action_interner().resolve(action_id) else {
                 continue;
             };
+            let name = name.to_owned();
             let arg = payload.as_ref().and_then(UiValue::as_str).unwrap_or("");
             if let Some(motion) = self.motion.get_mut(&id) {
-                motion.apply_action(name, arg);
+                motion.apply_action(&name, arg);
             }
-            match name {
+            match name.as_str() {
                 story if story.starts_with(OPEN_STORY) => {
                     if let Some(&target) = self.story_surfaces.get(story) {
                         commands.push(HostCommand::Show(target));
@@ -991,7 +790,7 @@ impl HostApp for GalleryApp {
                         _ => GalleryTheme::Dark,
                     };
                     self.status = format!("Theme -> {}", self.theme.name());
-                    commands.push(HostCommand::Redraw(id));
+                    commands.extend(self.mounts.keys().copied().map(HostCommand::Redraw));
                 }
                 "showcase.dir" => {
                     self.rtl = !self.rtl;
@@ -999,12 +798,15 @@ impl HostApp for GalleryApp {
                     commands.push(HostCommand::Redraw(id));
                 }
                 "gallery.export" => {
+                    self.set_local(id, ui, "export_open", true.into());
                     self.status = "Opened Export Dialog".into();
                 }
                 "gallery.export.cancel" => {
+                    self.set_local(id, ui, "export_open", false.into());
                     self.status = "Export Dialog cancelled".into();
                 }
                 "gallery.export.confirm" => {
+                    self.set_local(id, ui, "export_open", false.into());
                     self.push_toast(id, ui, "Export prepared.", Some(Duration::from_secs(5)));
                     self.status = "Export confirmed".into();
                 }
@@ -1029,12 +831,19 @@ impl HostApp for GalleryApp {
                     }
                     .into();
                 }
-                "gallery.confirm.open" | "gallery.confirm.cancel" => {}
+                "gallery.confirm.open" => self.set_local(id, ui, "confirm_open", true.into()),
+                "gallery.confirm.cancel" => self.set_local(id, ui, "confirm_open", false.into()),
                 "gallery.confirm.apply" => {
+                    self.set_local(id, ui, "confirm_open", false.into());
+                    self.set_local(id, ui, "workspace_notes", "".into());
                     self.status = "Review notes cleared".into();
                 }
                 "gallery.menu.select" => {
-                    self.status = format!("Menu action: {arg}");
+                    if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
+                        let selection = ui.store.path(MENU_SELECTION);
+                        let _ = ui.store.set(selection, key.into());
+                        self.status = format!("Menu action: {key}");
+                    }
                 }
                 "gallery.apply" => {
                     self.status = "Applied workspace settings".into();
@@ -1079,7 +888,7 @@ impl HostApp for GalleryApp {
                         command_context.or_else(|| self.palette_contexts.get(&id).cloned());
                     if let Some(action) = payload
                         .as_ref()
-                        .and_then(UiValue::as_i64)
+                        .and_then(UiValue::as_u64)
                         .and_then(|id| u32::try_from(id).ok())
                         .map(ActionId)
                         && let Some(opening) = opening
@@ -1096,7 +905,9 @@ impl HostApp for GalleryApp {
                 EXPORT_PNG => self.status = "Export PNG requested".into(),
                 EXPORT_JPEG => self.status = "Export JPEG requested".into(),
                 RENAME_ROW => {
-                    self.status = format!("Rename requested for scene object {arg}");
+                    if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
+                        self.status = format!("Rename requested for scene object {key}");
+                    }
                 }
                 "preview.settings.open"
                 | "preview.settings.reload"
@@ -1108,7 +919,7 @@ impl HostApp for GalleryApp {
                         .get(&DUAL_SURFACE)
                         .filter(|_| id == DUAL_SURFACE)
                     {
-                        match name {
+                        match name.as_str() {
                             "preview.settings.open" | "preview.settings.reload" => {
                                 self.settings.open(&mut ui.store, mount)
                             }
@@ -1162,12 +973,16 @@ impl HostApp for GalleryApp {
                     self.status = format!("Asset picker clicked: {arg}");
                 }
                 "fret-ui-studio.tools.activate" => {
-                    set_str(&mut ui.store, "gallery.active_tool", arg);
-                    self.status = format!("Active tool -> {arg}");
+                    if let Some(tool) = payload.as_ref().and_then(UiValue::as_u64) {
+                        let path = ui.store.path("gallery.active_tool");
+                        let _ = ui.store.set(path, tool.into());
+                        self.status = format!("Active tool -> {tool}");
+                    }
                 }
                 "fret-ui-studio.assets.select" => {
-                    self.set_local(id, ui, "studio_selected_asset", text(arg));
-                    self.status = format!("Selected asset: {arg}");
+                    if let Some(asset) = payload.as_ref().and_then(UiValue::as_u64) {
+                        self.status = format!("Selected asset: {asset}");
+                    }
                 }
                 "fret-ui-studio.dock.close" => {
                     self.status = format!("Close requested for tab: {arg} (kept open in showcase)");
@@ -1182,8 +997,8 @@ impl HostApp for GalleryApp {
                         set_list(&mut ui.store, "gallery.log", []);
                         set_str(&mut ui.store, "gallery.log_count", "000");
                         self.status = "Cleared Diagnostics log (click again to restore)".into();
-                    } else if let Some(rows) = StoryFixture::StudioWorkspace.log_rows() {
-                        set_list(&mut ui.store, "gallery.log", rows);
+                    } else {
+                        set_list(&mut ui.store, "gallery.log", StoryFixture::log_rows());
                         set_str(&mut ui.store, "gallery.log_count", "003");
                         self.status = "Restored Diagnostics log".into();
                     }
@@ -1208,57 +1023,56 @@ impl HostApp for GalleryApp {
     }
 }
 
-fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
-    let mut shells = MemoryAssetProvider::default();
-    for (uri, source) in [
-        ("gallery_chrome.fret", GALLERY_CHROME),
-        ("app_showcase.fret", APP_SHELL_FRET),
-        ("studio_showcase.fret", STUDIO_SHELL_FRET),
-        ("dual_showcase.fret", DUAL_SHELL_FRET),
-    ] {
-        shells.insert(uri, AssetBytes::Static(source.as_bytes()))?;
-    }
-    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
-    let tags = custom_tags();
-    let (mut app_ui, mut app_mount) = mount_showcase(
-        APP_SURFACE,
-        blueprint(&mut assets, "app_showcase.fret")?,
-        &tags,
-    )?;
-    let (mut studio_ui, mut studio_mount) = mount_showcase(
-        STUDIO_SURFACE,
-        blueprint(&mut assets, "studio_showcase.fret")?,
-        &tags,
-    )?;
-    let (mut dual_ui, mut dual_mount) = mount_showcase(
-        DUAL_SURFACE,
-        blueprint(&mut assets, "dual_showcase.fret")?,
-        &tags,
-    )?;
+fn build_all() -> Result<(Box<GalleryApp>, GallerySurfaces)> {
+    let (mounts, surfaces) = build_showcases()?;
+    Ok((gallery_app(mounts, &surfaces)?, surfaces))
+}
 
-    for (ui, mount) in [
-        (&mut app_ui, &mut app_mount),
-        (&mut studio_ui, &mut studio_mount),
-        (&mut dual_ui, &mut dual_mount),
+fn build_showcases() -> Result<(BTreeMap<SurfaceId, MountedBlueprint>, GallerySurfaces)> {
+    let app_blueprint = package::compile(
+        "app_showcase.fret",
+        &[
+            ("app_showcase.fret", APP_SHOWCASE),
+            ("chrome.fret", GALLERY_CHROME),
+        ],
+        &[("app", "fret-ui-app")],
+    )?;
+    let blueprint = package::compile(
+        "showcase.fret",
+        &[
+            ("showcase.fret", SHOWCASE),
+            ("chrome.fret", GALLERY_CHROME),
+            ("outliner_row.fret", OUTLINER_ROW),
+        ],
+        REGISTRIES,
+    )?;
+    let tags = custom_tags();
+    let mut mounts = BTreeMap::new();
+    let mut surfaces = Vec::with_capacity(3);
+    for (id, blueprint) in [
+        (APP_SURFACE, app_blueprint),
+        (STUDIO_SURFACE, blueprint.clone()),
+        (DUAL_SURFACE, blueprint),
     ] {
-        ui.controls.attach(&mut ui.tree, &mut ui.store, mount)?;
+        surfaces.push(mount_showcase(id, blueprint, &tags, &mut mounts)?);
     }
-    for (ui, mount, template) in [
-        (&mut studio_ui, &studio_mount, "TreeOutlinerRow"),
-        (&mut dual_ui, &dual_mount, "studio::TreeOutlinerRow"),
-    ] {
-        mount_outliner(ui, mount, template, StoryFixture::StudioWorkspace)?;
-    }
+    Ok((
+        mounts,
+        surfaces.try_into().expect("three showcase surfaces"),
+    ))
+}
+
+fn gallery_app(
+    mounts: BTreeMap<SurfaceId, MountedBlueprint>,
+    surfaces: &GallerySurfaces,
+) -> Result<Box<GalleryApp>> {
+    let app_mount = &mounts[&APP_SURFACE];
     let toast_viewport = app_mount
         .live_nodes()
         .find(|&node| app_mount.tag(node) == Some("toast_viewport"))
-        .and_then(|node| app_ui.controls.control(node))
+        .and_then(|node| surfaces[0].1.controls.control(node))
         .ok_or("App gallery is missing its toast viewport")?;
-    let mut mounts = BTreeMap::new();
-    mounts.insert(APP_SURFACE, app_mount);
-    mounts.insert(STUDIO_SURFACE, studio_mount);
-    mounts.insert(DUAL_SURFACE, dual_mount);
-    let app = GalleryApp {
+    Ok(Box::new(GalleryApp {
         mounts,
         palette_contexts: BTreeMap::new(),
         theme: GalleryTheme::Dark,
@@ -1270,135 +1084,125 @@ fn build_all() -> Result<(GalleryApp, GallerySurfaces)> {
         story_viewports: BTreeMap::new(),
         motion: BTreeMap::from([(APP_SURFACE, StoryMotion::default())]),
         story_surfaces: BTreeMap::new(),
-        story_fixtures: BTreeMap::new(),
         #[cfg(test)]
         errors: Vec::new(),
-    };
-    Ok((
-        app,
-        [
-            (APP_SURFACE, app_ui),
-            (STUDIO_SURFACE, studio_ui),
-            (DUAL_SURFACE, dual_ui),
-        ],
-    ))
-}
-
-fn mount_outliner(
-    ui: &mut HostedSurface,
-    mount: &MountedBlueprint,
-    template: &str,
-    fixture: StoryFixture,
-) -> Result<()> {
-    if let Some(rows) = fixture.outliner_rows() {
-        let outline = verification::required(ui, "outline")?;
-        let control = ui
-            .controls
-            .control(outline)
-            .ok_or("Scene Objects outliner control missing")?;
-        ui.controls.set_tree_view_skin(
-            &mut ui.tree,
-            &mut ui.store,
-            mount,
-            control,
-            TreeViewSkin::new(mount.module().clone(), template, 16),
-        )?;
-        ui.controls
-            .set_tree_view_rows(&mut ui.tree, &mut ui.store, control, rows)?;
-    }
-    Ok(())
+    }))
 }
 
 fn mount_story(
     id: SurfaceId,
-    story: &stories::Story<'_>,
+    story: &stories::Story,
 ) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
-    let content = if story.header.fixture == Some(StoryFixture::StudioWorkspace) {
-        format!("{STORY_ENTRY}()")
+    let studio_workspace = story.header.fixture == Some(StoryFixture::StudioWorkspace);
+    let blueprint = compile_story(story, studio_workspace)?;
+    let mut ui = story_surface(story)?;
+    let viewport = fret_core::layout::ViewportMetrics::new(story.header.viewport.map(|n| n as f32));
+    let mut environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
+    environment.color_scheme = Some(ColorScheme::Dark);
+    let input_roles = if story.header.id == "game.hud-kit-suite" {
+        vec![("player_two".into(), fret_core::SeatId(1))]
     } else {
-        format!(r#"scroll_view &story_scroll {{ class: "story-scroll"; {STORY_ENTRY}() }}"#)
+        Vec::new()
     };
-    let theme_pkg = if story.uri.as_str().contains("/studio/") {
-        "@fret-ui/studio"
+    let mount = mount_gallery_blueprint(
+        id,
+        blueprint,
+        &custom_tags(),
+        "Showcase",
+        &mut ui,
+        MountOptions {
+            environment: EnvironmentScope::Initial(environment),
+            input_roles,
+            ..Default::default()
+        },
+    )?;
+    ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
+    if studio_workspace {
+        attach_outliner_rows(&mut ui, &mount)?;
+    }
+    Ok((ui, mount))
+}
+
+fn compile_story(story: &stories::Story, studio_workspace: bool) -> Result<UiBlueprint> {
+    let (content, row_export) = if studio_workspace {
+        (
+            "Story()",
+            r#"export import { GalleryOutlinerRow } from "./outliner_row.fret""#,
+        )
     } else {
-        "@fret-ui/app"
+        (r#"scroll_view(w: .fill, h: 1fr, axis: .y) { Story() }"#, "")
     };
     let shell = format!(
         r#"@fret(1)
-import {:?}
-{STORY_CHROME}
-theme showcase_dark {{
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/app/themes/dark.fret" as commands
-    import "@fret-ui/studio/themes/dark.fret" as studio
-    import "{theme_pkg}/themes/dark.fret"
-}}
-theme showcase_light {{
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/app/themes/light.fret" as commands
-    import "@fret-ui/studio/themes/light.fret" as studio
-    import "{theme_pkg}/themes/light.fret"
-}}
-theme showcase_high_contrast {{
-    import "@fret-ui/app/themes/high_contrast.fret" as app
-    import "@fret-ui/app/themes/high_contrast.fret" as commands
-    import "@fret-ui/studio/themes/high_contrast.fret" as studio
-    import "{theme_pkg}/themes/high_contrast.fret"
-}}
-template Showcase {{
-    box &story_shell {{
-        class: "story-shell"
-        direction: $(locale.dir)
-        ShowcaseBar &showcase_chrome(view: "story")
-        box &story_stage {{ key: "story_stage"; class: "story-stage"; {content} }}
-        commands::GalleryCommandPalette &palette()
-        app::ToastViewport &story_toasts()
+import {{ Story }} from {:?}
+import {{ ShowcaseBar, current_theme }} from "./chrome.fret"
+import {{ AppTokens, ToastViewport }} from "@fret_ui/app"
+import {{ GalleryCommandPalette }} from "@fret_ui/stories/app/_command_palette.fret"
+import {{ dark as app_dark, light as app_light, high_contrast as app_high_contrast }} from "@fret_ui/app"
+import {{ studio_dark, studio_light, studio_high_contrast }} from "@fret_ui/studio"
+{row_export}
+
+export component Showcase() {{
+    col(w: 100vw, h: 100vh) @theme(apply: [
+        current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+        current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+    ]) {{
+        ShowcaseBar(view: "story")
+        col(key: "story_stage", w: .fill, h: 1fr, bg: $AppTokens.surface.base) {{ {content} }}
+        GalleryCommandPalette()
+        ToastViewport()
     }}
 }}
 "#,
         story.uri.as_str(),
     );
-    let mut shells = MemoryAssetProvider::default();
-    shells.insert(
-        "gallery_chrome.fret",
-        AssetBytes::Static(GALLERY_CHROME.as_bytes()),
-    )?;
-    shells.insert(
-        "story_showcase.fret",
-        AssetBytes::Shared(shell.into_bytes().into()),
-    )?;
-    let mut assets = CompositeAssetProvider::new(shells, BuiltinAssetProvider::new())?;
-    let document = blueprint(&mut assets, "story_showcase.fret")?;
-    debug_assert!(document.source_snapshots.iter().any(|snapshot| {
-        snapshot.uri() == Some(&story.uri) && snapshot.bytes() == story.source.as_bytes()
-    }));
+    package::compile(
+        "story.fret",
+        &[
+            ("story.fret", &shell),
+            ("chrome.fret", GALLERY_CHROME),
+            ("outliner_row.fret", OUTLINER_ROW),
+        ],
+        REGISTRIES,
+    )
+}
+
+fn story_surface(story: &stories::Story) -> Result<Box<HostedSurface>> {
     let mut store = DataStore::new();
     seed_showcase_chrome(&mut store);
-    if let Some(fixture) = story.header.fixture {
-        fixture.seed(&mut store);
-    }
-    let viewport = fret_core::layout::ViewportMetrics::new(story.header.viewport.map(|n| n as f32));
-    let mut environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
-    environment.color_scheme = Some(ColorScheme::Dark);
-    let (mut ui, mount) = mount_gallery(
-        id,
-        document,
-        &custom_tags(),
-        "Showcase",
-        store,
-        EnvironmentScope::Initial(environment),
+    story.seed(&mut store)?;
+    Ok(new_gallery_surface(store))
+}
+
+fn attach_outliner_rows(ui: &mut HostedSurface, mount: &MountedBlueprint) -> Result<()> {
+    let control = mount
+        .live_nodes()
+        .find(|&node| mount.tag(node) == Some("tree_view"))
+        .and_then(|node| ui.controls.control(node))
+        .ok_or("Studio workspace is missing its TreeView")?;
+    let outline = ui.controls.state(control).unwrap().node();
+    ui.tree
+        .set_key_context(outline, Some(fret_core::ContextTag("Outliner".into())));
+    ui.controls.set_tree_view_rows_by_key(
+        &mut ui.tree,
+        &mut ui.store,
+        control,
+        StoryFixture::outliner_rows(),
     )?;
-    ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
-    if let Some(fixture) = story.header.fixture {
-        mount_outliner(&mut ui, &mount, "TreeOutlinerRow", fixture)?;
-    }
-    Ok((ui, mount))
+    ui.controls.set_tree_view_skin(
+        &mut ui.tree,
+        &mut ui.store,
+        mount,
+        control,
+        TreeViewSkin::new(Arc::clone(mount.module()), "GalleryOutlinerRow", 32).with_overscan(2),
+    )?;
+    Ok(())
 }
 
 fn mount_story_catalog(
     app: &mut GalleryApp,
     showcases: &mut GallerySurfaces,
-    catalog: &StoryCatalog<'_>,
+    catalog: &StoryCatalog,
 ) -> Result<Vec<GallerySurface>> {
     let mut views = Vec::new();
     let mut commands = Vec::new();
@@ -1415,11 +1219,8 @@ fn mount_story_catalog(
         let label = format!("Open story: {}", story.header.title);
         commands.push((action.clone(), label));
         app.story_surfaces.insert(action, id);
-        if let Some(fixture) = story.header.fixture {
-            app.story_fixtures.insert(id, fixture);
-            if fixture == StoryFixture::AppCraft {
-                app.motion.insert(id, StoryMotion::default());
-            }
+        if story.header.fixture == Some(StoryFixture::AppCraft) {
+            app.motion.insert(id, StoryMotion::default());
         }
         if let Some(viewport) = mount
             .live_nodes()
@@ -1443,18 +1244,17 @@ fn mount_story_catalog(
 }
 
 struct HeadlessGallery {
-    app: GalleryApp,
-    text_cache: TextLayoutCache,
+    app: Box<GalleryApp>,
+    text_cache: Box<TextLayoutCache>,
     frame_times: BTreeMap<SurfaceId, Instant>,
 }
 
 impl HeadlessGallery {
     fn new() -> Result<(Self, GallerySurfaces)> {
         let (app, surfaces) = build_all()?;
-        let text_cache = showcase_fonts(true);
         let gallery = Self {
             app,
-            text_cache,
+            text_cache: headless_fonts(),
             frame_times: BTreeMap::new(),
         };
         Ok((gallery, surfaces))
@@ -1468,7 +1268,7 @@ impl HeadlessGallery {
         response: &mut InputResponse,
     ) -> Vec<HostCommand> {
         ui.settle_input_with_app(
-            &mut self.app,
+            self.app.as_mut(),
             &mut ClipboardService::default(),
             (HostWindowId::PRIMARY, id),
             event,
@@ -1476,6 +1276,10 @@ impl HeadlessGallery {
             &mut self.text_cache,
         )
     }
+}
+
+fn headless_fonts() -> Box<TextLayoutCache> {
+    Box::new(showcase_fonts(true))
 }
 
 fn render_png(
@@ -1635,7 +1439,7 @@ fn click_node(
         &press.at(PointerId::Mouse, [0.0; 2]),
         input,
         &mut gallery.text_cache,
-        &mut gallery.app,
+        gallery.app.as_mut(),
     )?;
     let rect = ui
         .tree
@@ -1650,7 +1454,7 @@ fn click_node(
         &release,
         input,
         &mut gallery.text_cache,
-        &mut gallery.app,
+        gallery.app.as_mut(),
     )?;
     commands.extend(dispatch_gallery_event(gallery, id, ui, release).1);
     Ok((commands, gallery.app.status.clone()))
@@ -1741,53 +1545,31 @@ fn step_headless(
                 return Err("Gallery frame failed to publish pending effects".into());
             }
         }
-        ui.step_with_app_at(id, input, now, &mut gallery.text_cache, &mut gallery.app)?;
+        ui.step_with_app_at(
+            id,
+            input,
+            now,
+            &mut gallery.text_cache,
+            gallery.app.as_mut(),
+        )?;
     }
     Ok(())
 }
 
 fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
     let (mut gallery, mut surfaces) = HeadlessGallery::new()?;
-    let provider = BuiltinAssetProvider::new();
-    let catalog = StoryCatalog::discover(provider.story_sources())?;
-    let stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)?;
-    verify_headless(&mut gallery, &mut surfaces, stories, &catalog, dump_dir)
+    verify_headless(&mut gallery, &mut surfaces, dump_dir)
 }
 
 fn verify_headless(
     gallery: &mut HeadlessGallery,
     surfaces: &mut GallerySurfaces,
-    stories: Vec<GallerySurface>,
-    catalog: &StoryCatalog<'_>,
     dump_dir: Option<PathBuf>,
 ) -> Result<()> {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let mut renderer = fret_wgpu::WgpuUiRenderer::new(&device, &adapter)?;
-    for ((id, mut ui), story) in stories.into_iter().zip(catalog.iter()) {
-        let [width, height] = story.header.viewport;
-        let screen = UiSurface::Offscreen {
-            width: width as f32,
-            height: height as f32,
-            scale_factor: 1.0,
-        };
-        step_headless(gallery, id, &mut ui, screen)?;
-        if let Some(directory) = &dump_dir {
-            render_png(
-                &device,
-                &queue,
-                &mut renderer,
-                &ui,
-                &gallery.text_cache,
-                screen,
-                &directory.join(format!(
-                    "story-{}.png",
-                    story.uri.rel_path().replace('/', "-")
-                )),
-            )?;
-        }
-    }
     let screen = UiSurface::Offscreen {
         width: WINDOW_SIZE[0] as f32,
         height: WINDOW_SIZE[1] as f32,
@@ -1843,7 +1625,7 @@ fn verify_headless(
                     &queue,
                     &mut renderer,
                     ui,
-                    &gallery.text_cache,
+                    gallery.text_cache.as_ref(),
                     screen,
                     &path,
                 )?;
@@ -1860,7 +1642,7 @@ fn verify_headless(
                     ui.draw_list(),
                     HEADLESS_TARGET,
                     screen,
-                    &gallery.text_cache,
+                    gallery.text_cache.as_ref(),
                 )?;
                 if stats.draw_calls == 0 {
                     return Err(format!("surface {id:?} rendered zero draw calls").into());
@@ -1868,9 +1650,34 @@ fn verify_headless(
             }
         }
     }
-    // Verify HiDPI 2x rendering on App Dark (matches macOS Retina displays).
     gallery.app.theme = GalleryTheme::Dark;
     gallery.app.rtl = false;
+    let catalog = StoryCatalog::discover()?;
+    let stories = mount_story_catalog(&mut gallery.app, surfaces, &catalog)?;
+    for ((id, mut ui), story) in stories.into_iter().zip(catalog.iter()) {
+        let [width, height] = story.header.viewport;
+        let screen = UiSurface::Offscreen {
+            width: width as f32,
+            height: height as f32,
+            scale_factor: 1.0,
+        };
+        step_headless(gallery, id, &mut ui, screen)?;
+        if let Some(directory) = &dump_dir {
+            render_png(
+                &device,
+                &queue,
+                &mut renderer,
+                &ui,
+                &gallery.text_cache,
+                screen,
+                &directory.join(format!(
+                    "story-{}.png",
+                    story.uri.rel_path().replace('/', "-")
+                )),
+            )?;
+        }
+    }
+    // Verify HiDPI 2x rendering on App Dark (matches macOS Retina displays).
     {
         let (id, ui) = &mut surfaces[0];
         let screen_2x = UiSurface::Offscreen {
@@ -1898,8 +1705,7 @@ fn verify_headless(
         // Reset back to 1x for interactive checks.
         step_headless(gallery, *id, ui, screen)?;
         // 1. Open & close Export Dialog
-        let trigger = find_node_by_key(&ui.tree, ui.root, "dialog_trigger")
-            .ok_or("missing dialog-trigger")?;
+        let trigger = verification::by_label(ui, "Export project…")?;
         click_node(gallery, *id, ui, trigger, screen)?;
         step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
@@ -1916,14 +1722,17 @@ fn verify_headless(
                 &dir.join("app-dialog-open.png"),
             )?;
         }
-        let cancel =
-            find_node_by_key(&ui.tree, ui.root, "dialog_cancel").ok_or("missing dialog-cancel")?;
+        let cancel = verification::descendant_with_label(
+            ui,
+            verification::part(ui, trigger, "content")?,
+            "Cancel",
+        )?;
         click_node(gallery, *id, ui, cancel, screen)?;
         step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 0 {
             return Err("App dialog-cancel did not close modal layer".into());
         }
-        select_page(gallery, ui, screen, "Craft & Overlays")?;
+        select_page(gallery, ui, screen, "Craft")?;
         if let Some(dir) = &dump_dir {
             render_png(
                 &device,
@@ -1956,8 +1765,7 @@ fn verify_headless(
         click_node(gallery, *id, ui, trigger, screen)?;
         step_headless(gallery, *id, ui, screen)?;
         // 3. Open & dismiss Menu (verify dark shadow fix!)
-        let trigger =
-            find_node_by_key(&ui.tree, ui.root, "menu_trigger").ok_or("missing menu-trigger")?;
+        let trigger = verification::by_label(ui, "Actions")?;
         click_node(gallery, *id, ui, trigger, screen)?;
         step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
@@ -1976,10 +1784,9 @@ fn verify_headless(
         }
         click_node(gallery, *id, ui, trigger, screen)?;
         step_headless(gallery, *id, ui, screen)?;
-        select_page(gallery, ui, screen, "Workspace & Settings")?;
+        select_page(gallery, ui, screen, "Workspace")?;
         // 4. Open Select dropdown
-        let trigger = find_node_by_key(&ui.tree, ui.root, "select_trigger")
-            .ok_or("missing select-trigger")?;
+        let trigger = verification::by_role_label(ui, SemanticsRole::ComboBox, "Quality")?;
         click_node(gallery, *id, ui, trigger, screen)?;
         step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
@@ -1998,26 +1805,31 @@ fn verify_headless(
         }
         dispatch_gallery_event(gallery, *id, ui, gallery_key(fret_core::KeyCode::Escape));
         step_headless(gallery, *id, ui, screen)?;
-        select_page(gallery, ui, screen, "Craft & Overlays")?;
-        // 5. Toggle Accordion second section ("Metadata")
-        let toggles = find_nodes_by_key(&ui.tree, ui.root, "accordion_toggle");
-        if toggles.len() < 2 {
-            return Err("expected at least 2 accordion toggles".into());
-        }
-        click_node(gallery, *id, ui, toggles[1], screen)?;
+        select_page(gallery, ui, screen, "Craft")?;
+        // 5. Toggle Accordion second section ("Output")
+        let metadata = verification::by_label(ui, "Output")?;
+        let _ = ui.tree.scroll_into_view(ui.root, metadata);
+        click_node(gallery, *id, ui, metadata, screen)?;
         step_headless(gallery, *id, ui, screen)?;
-        if gallery.app.get_local_str(*id, ui, "accordion_expanded") != Some("metadata") {
-            return Err("App accordion click did not expand 'metadata'".into());
-        }
-        if let Some(dir) = &dump_dir
-            && let Some(scroll) = find_node_by_key(&ui.tree, ui.root, "showcase_scroll")
-        {
+        let expanded = gallery
+            .app
+            .local_path(*id, ui, "expanded")
+            .ok_or("missing accordion state")?;
+        assert_eq!(ui.store.get(expanded), Some(&2u64.into()));
+        let scroll = verification::by_role_label(
+            ui,
+            fret_core::semantics::SemanticsRole::ScrollView,
+            "Component gallery",
+        )?;
+        let _ = ui.tree.set_scroll_offset(scroll, [0.0; 2]);
+        verification::scroll_page(gallery, ui, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
+        if let Some(dir) = &dump_dir {
             for (name, theme) in [
                 ("app-dark-scrolled.png", GalleryTheme::Dark),
                 ("app-light-scrolled.png", GalleryTheme::Light),
             ] {
                 gallery.app.theme = theme;
-                let _ = ui.tree.set_scroll_offset(scroll, [0.0, 620.0]);
                 step_headless(gallery, *id, ui, screen)?;
                 render_png(
                     &device,
@@ -2029,11 +1841,11 @@ fn verify_headless(
                     &dir.join(name),
                 )?;
             }
-            let _ = ui.tree.set_scroll_offset(scroll, [0.0, 0.0]);
-            gallery.app.theme = GalleryTheme::Dark;
-            step_headless(gallery, *id, ui, screen)?;
         }
-        select_page(gallery, ui, screen, "Data & Collections")?;
+        assert!(ui.tree.set_scroll_offset(scroll, [0.0; 2]));
+        gallery.app.theme = GalleryTheme::Dark;
+        step_headless(gallery, *id, ui, screen)?;
+        select_page(gallery, ui, screen, "Collections")?;
         if let Some(dir) = &dump_dir {
             render_png(
                 &device,
@@ -2045,7 +1857,7 @@ fn verify_headless(
                 &dir.join("app-data-dark.png"),
             )?;
         }
-        select_page(gallery, ui, screen, "Workspace & Settings")?;
+        select_page(gallery, ui, screen, "Workspace")?;
         verify_staples(gallery, ui, screen)?;
     }
     {
@@ -2056,15 +1868,14 @@ fn verify_headless(
     {
         let (id, ui) = &mut surfaces[2];
         step_headless(gallery, *id, ui, screen)?;
-        let light_btn = verification::by_test_id(ui, "theme-light")?;
+        let light_btn = verification::by_label(ui, "Light")?;
         click_node(gallery, *id, ui, light_btn, screen)?;
         if gallery.app.theme != GalleryTheme::Light {
             return Err("Dual Coexistence topbar theme-light was blocked".into());
         }
         gallery.app.theme = GalleryTheme::Dark;
         step_headless(gallery, *id, ui, screen)?;
-        let dialog_trigger = find_node_by_key(&ui.tree, ui.root, "dialog_trigger")
-            .ok_or("missing dual dialog-trigger")?;
+        let dialog_trigger = verification::by_label(ui, "Edit project settings")?;
         click_node(gallery, *id, ui, dialog_trigger, screen)?;
         step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
@@ -2096,15 +1907,22 @@ fn verify_studio_asset_selection(
     screen: UiSurface,
 ) -> Result<()> {
     step_headless(gallery, id, ui, screen)?;
-    let tiles = find_nodes_by_key(&ui.tree, ui.root, "tile");
-    let light_tile = *tiles
-        .get(1)
-        .ok_or("expected at least 2 Studio asset tiles")?;
+    let light_tile = find_nodes_by_key(&ui.tree, ui.root, "tile")
+        .into_iter()
+        .find(|&tile| {
+            ui.tree
+                .semantic_node(tile)
+                .is_some_and(|node| node.label.as_deref() == Some("Key light"))
+        })
+        .ok_or("missing Key light tile")?;
+    let path = gallery
+        .app
+        .local_path(id, ui, "studio_selected_asset")
+        .ok_or("missing asset selection")?;
+    assert_eq!(ui.store.get(path), Some(&4u64.into()));
     click_node(gallery, id, ui, light_tile, screen)?;
     step_headless(gallery, id, ui, screen)?;
-    if gallery.app.get_local_str(id, ui, "studio_selected_asset") != Some("light") {
-        return Err("Studio AssetTile click did not select 'light'".into());
-    }
+    assert_eq!(ui.store.get(path), Some(&5u64.into()));
     Ok(())
 }
 
@@ -2133,8 +1951,7 @@ pub(super) fn run() -> Result<()> {
 
 fn run_native() -> Result<()> {
     let (mut app, mut surfaces) = build_all()?;
-    let provider = BuiltinAssetProvider::new();
-    let catalog = StoryCatalog::discover(provider.story_sources())?;
+    let catalog = StoryCatalog::discover()?;
     let stories = mount_story_catalog(&mut app, &mut surfaces, &catalog)?;
     let [(_, app_ui), (studio_id, studio_ui), (dual_id, dual_ui)] = surfaces;
     let mut host = HostSession::new(
@@ -2156,7 +1973,7 @@ fn run_native() -> Result<()> {
             return Err(format!("could not register story surface {id:?}").into());
         }
     }
-    host.run(app)?;
+    host.run(*app)?;
     Ok(())
 }
 
@@ -2164,8 +1981,8 @@ fn run_native() -> Result<()> {
 mod tests {
     use super::*;
     use fret_core::{
-        KeyChord, KeyCode, KeyStroke, NodeKind, PseudoState, observe::SnapshotMode,
-        semantics::SemanticsFlags,
+        KeyChord, KeyCode, KeyStroke, PseudoState, observe::SnapshotMode,
+        semantics::SemanticsFlags, text::TextContent,
     };
 
     const SCREEN: UiSurface = UiSurface::Offscreen {
@@ -2173,6 +1990,189 @@ mod tests {
         height: WINDOW_SIZE[1] as f32,
         scale_factor: 1.0,
     };
+
+    #[test]
+    fn registry_directory_override_applies_to_package_loading_and_story_discovery() -> Result<()> {
+        const CHILD: &str = "FRET_GALLERY_REGISTRIES_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = PathBuf::from(std::env::var_os("FRET_REGISTRIES_DIR").unwrap());
+            let package_error = package::compile(
+                "app_showcase.fret",
+                &[
+                    ("app_showcase.fret", APP_SHOWCASE),
+                    ("chrome.fret", GALLERY_CHROME),
+                ],
+                &[("app", "fret-ui-app")],
+            )
+            .err()
+            .ok_or("package loading ignored the empty registry directory")?;
+            let story_error = StoryCatalog::discover()
+                .err()
+                .ok_or("story discovery ignored the empty registry directory")?;
+            assert!(
+                package_error
+                    .to_string()
+                    .contains(root.join("fret-ui-app").to_string_lossy().as_ref()),
+                "{package_error}"
+            );
+            assert!(
+                story_error
+                    .to_string()
+                    .contains(root.join("stories/src").to_string_lossy().as_ref()),
+                "{story_error}"
+            );
+            return Ok(());
+        }
+
+        let empty = tempfile::tempdir()?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "native::tests::registry_directory_override_applies_to_package_loading_and_story_discovery",
+            ])
+            .env(CHILD, "1")
+            .env("FRET_REGISTRIES_DIR", empty.path())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dual_chrome_switches_the_theme_on_showcases_and_a_catalog_story() -> Result<()> {
+        let (mut gallery, [mut app, mut studio, (id, mut dual)]) = HeadlessGallery::new()?;
+        let module = gallery.app.mounts[&APP_SURFACE].module();
+        let (_, read_only, ty) = module
+            .public_bundle_externs()?
+            .into_iter()
+            .find(|&(name, _, _)| name == RENDER_QUALITY)
+            .ok_or("App showcase is missing its render quality extern")?;
+        let ty = module
+            .bundle_host_type(ty)
+            .ok_or("invalid render quality type")?;
+        assert!(!read_only);
+        assert!(ty.nonnull.is_some());
+        assert_eq!(ty.scalar, Some(fret_data::ValueKind::Str));
+        let path = app
+            .1
+            .store
+            .find_path(RENDER_QUALITY)
+            .ok_or("missing host render quality")?;
+        assert_eq!(app.1.store.public_value(path), Some(&text("Balanced")));
+
+        let catalog = StoryCatalog::discover()?;
+        let story = catalog
+            .iter()
+            .find(|story| story.header.id == "studio.workspace")
+            .ok_or("missing Studio workspace story")?;
+        let story_id = SurfaceId(4);
+        let (mut story_ui, mount) = mount_story(story_id, story)?;
+        gallery.app.mounts.insert(story_id, mount);
+        let mut colors = Vec::new();
+        let mut stage_colors = Vec::new();
+        let mut collection_inks = Vec::new();
+        for (label, expected) in [
+            ("Light", GalleryTheme::Light),
+            ("High contrast", GalleryTheme::HighContrast),
+            ("Dark", GalleryTheme::Dark),
+        ] {
+            step_headless(&mut gallery, id, &mut dual, SCREEN)?;
+            let button = verification::by_label(&dual, label)?;
+            let (commands, _) = click_node(&mut gallery, id, &mut dual, button, SCREEN)?;
+            assert!(matches!(
+                commands.as_slice(),
+                [HostCommand::Redraw(APP_SURFACE), HostCommand::Redraw(STUDIO_SURFACE),
+                 HostCommand::Redraw(DUAL_SURFACE), HostCommand::Redraw(target)] if *target == story_id
+            ));
+            assert_eq!(gallery.app.theme, expected);
+            let mut color = None;
+            for (surface, ui) in [
+                (app.0, &mut app.1),
+                (studio.0, &mut studio.1),
+                (id, &mut dual),
+                (story_id, &mut story_ui),
+            ] {
+                step_headless(&mut gallery, surface, ui, SCREEN)?;
+                let bar = verification::required(ui, "showcase_bar")?;
+                let background = ui.tree.style(bar).ok_or("missing chrome style")?.background;
+                assert_eq!(background.a, 1.0);
+                assert_eq!(background, *color.get_or_insert(background));
+            }
+            let background = color.unwrap();
+            assert!(!colors.contains(&background));
+            colors.push(background);
+
+            let stage = verification::required(&story_ui, "story_stage")?;
+            let stage_color = story_ui
+                .tree
+                .style(stage)
+                .ok_or("missing story stage style")?
+                .background;
+            assert!(!stage_colors.contains(&stage_color));
+            stage_colors.push(stage_color);
+
+            let row_skin = gallery.app.mounts[&app.0]
+                .named_node("collection_row_style")
+                .ok_or("missing collection row style")?;
+            let ink = app
+                .1
+                .tree
+                .style(row_skin)
+                .ok_or("missing collection row color")?
+                .text_color;
+            assert_eq!(ink.a, 1.0);
+            assert!(!collection_inks.contains(&ink));
+            collection_inks.push(ink);
+        }
+        let button = verification::by_label(&dual, "Studio")?;
+        let (commands, _) = click_node(&mut gallery, id, &mut dual, button, SCREEN)?;
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                HostCommand::Show(STUDIO_SURFACE),
+                HostCommand::Redraw(STUDIO_SURFACE)
+            ]
+        ));
+        assert!(gallery.app.errors.is_empty(), "{:?}", gallery.app.errors);
+        Ok(())
+    }
+
+    #[test]
+    fn resident_collection_rows_follow_the_active_theme() -> Result<()> {
+        let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
+        let mount = &gallery.app.mounts[&id];
+        let section = mount
+            .live_nodes()
+            .find_map(|node| mount.state_path(Some(node), "section"))
+            .ok_or("missing App gallery section state")?;
+        assert!(ui.store.set(section, 3u64.into()));
+
+        let mut row = None;
+        let mut inks = Vec::new();
+        for theme in [
+            GalleryTheme::Dark,
+            GalleryTheme::Light,
+            GalleryTheme::HighContrast,
+        ] {
+            gallery.app.theme = theme;
+            step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+            let label = verification::text_node(&ui, "Review.png")?;
+            assert_eq!(label, *row.get_or_insert(label));
+            let ink = ui
+                .tree
+                .style(label)
+                .ok_or("missing pooled row style")?
+                .text_color;
+            assert_eq!(ink.a, 1.0);
+            assert!(!inks.contains(&ink));
+            inks.push(ink);
+        }
+        Ok(())
+    }
 
     #[test]
     fn interleaved_appearance_and_show_requests_redraw_without_errors() -> Result<()> {
@@ -2193,8 +2193,13 @@ mod tests {
                 let mut input = headless_frame_input(ui.root, SCREEN);
                 input.delta_seconds = interval.as_secs_f32();
                 prepare_headless_frame(&mut gallery.app, id, ui, input);
-                let frame =
-                    ui.step_with_app_at(id, input, now, &mut gallery.text_cache, &mut gallery.app)?;
+                let frame = ui.step_with_app_at(
+                    id,
+                    input,
+                    now,
+                    &mut gallery.text_cache,
+                    gallery.app.as_mut(),
+                )?;
                 assert!(frame.repainted, "{id:?}");
                 assert!(!ui.draw_list().commands().is_empty(), "{id:?}");
                 assert_eq!(
@@ -2217,9 +2222,9 @@ mod tests {
         let mut active = APP_SURFACE;
         let dark = redraw(&mut host, &mut gallery, active, now)?;
         for (round, (nav, next)) in [
-            ("nav-studio", STUDIO_SURFACE),
-            ("nav-dual", DUAL_SURFACE),
-            ("nav-app", APP_SURFACE),
+            ("Studio", STUDIO_SURFACE),
+            ("Dual", DUAL_SURFACE),
+            ("App", APP_SURFACE),
         ]
         .into_iter()
         .cycle()
@@ -2227,35 +2232,45 @@ mod tests {
         .enumerate()
         {
             let light = round % 4 < 2;
-            let theme = if light { "theme-light" } else { "theme-dark" };
+            let theme = if light { "Light" } else { "Dark" };
             let ui = host
                 .surface_mut(active)
                 .ok_or("Active Gallery surface missing")?;
-            let mut commands = Vec::new();
-            for test_id in ["dir-toggle", theme, nav] {
-                let button = verification::by_test_id(ui, test_id)?;
-                commands.extend(click_node(&mut gallery, active, ui, button, SCREEN)?.0);
-            }
-            let [
-                HostCommand::Redraw(direction),
-                HostCommand::Redraw(appearance),
-                HostCommand::Show(show),
-                HostCommand::Redraw(target),
-            ] = commands.as_slice()
-            else {
-                panic!("round {round}: unexpected commands {commands:?}");
-            };
-            assert_eq!(
-                (*direction, *appearance, *show, *target),
-                (active, active, next, next)
+            let direction =
+                verification::by_label(ui, if gallery.app.rtl { "RTL" } else { "LTR" })?;
+            let (commands, _) = click_node(&mut gallery, active, ui, direction, SCREEN)?;
+            assert!(
+                matches!(commands.as_slice(), [HostCommand::Redraw(target)] if *target == active),
+                "round {round}: direction commands {commands:?}"
             );
-            assert_eq!(host.prepare_show(&mut gallery.app, *show)?, None);
+
+            let appearance = verification::by_label(ui, theme)?;
+            let (commands, _) = click_node(&mut gallery, active, ui, appearance, SCREEN)?;
+            assert!(
+                matches!(
+                    commands.as_slice(),
+                    [
+                        HostCommand::Redraw(APP_SURFACE),
+                        HostCommand::Redraw(STUDIO_SURFACE),
+                        HostCommand::Redraw(DUAL_SURFACE)
+                    ]
+                ),
+                "round {round}: theme commands {commands:?}"
+            );
+
+            let navigation = verification::by_label(ui, nav)?;
+            let (commands, _) = click_node(&mut gallery, active, ui, navigation, SCREEN)?;
+            assert!(
+                matches!(commands.as_slice(), [HostCommand::Show(show), HostCommand::Redraw(target)] if *show == next && *target == next),
+                "round {round}: navigation commands {commands:?}"
+            );
+            assert_eq!(host.prepare_show(gallery.app.as_mut(), next)?, None);
             assert_eq!(gallery.app.rtl, round % 2 == 0);
             assert_eq!(gallery.app.theme == GalleryTheme::Light, light);
             now += interval;
-            let background = redraw(&mut host, &mut gallery, *target, now)?;
+            let background = redraw(&mut host, &mut gallery, next, now)?;
             assert_eq!(background != dark, light, "round {round}");
-            active = *show;
+            active = next;
         }
         assert!(gallery.app.errors.is_empty(), "{:?}", gallery.app.errors);
         Ok(())
@@ -2268,16 +2283,19 @@ mod tests {
             .spawn(|| {
                 let (mut gallery, mut surfaces) =
                     HeadlessGallery::new().map_err(|error| error.to_string())?;
-                let provider = BuiltinAssetProvider::new();
-                let catalog = StoryCatalog::discover(provider.story_sources())
-                    .map_err(|error| error.to_string())?;
-                let mut stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)
-                    .map_err(|error| error.to_string())?;
                 for (id, ui) in &mut surfaces {
                     step_headless(&mut gallery, *id, ui, SCREEN)
                         .map_err(|error| error.to_string())?;
                     assert!(!ui.draw_list().commands().is_empty());
                 }
+                let (id, studio) = &mut surfaces[1];
+                verify_studio_asset_selection(&mut gallery, *id, studio, SCREEN)
+                    .map_err(|error| error.to_string())?;
+                let catalog = StoryCatalog::discover().map_err(|error| error.to_string())?;
+                let mut stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)
+                    .map_err(|error| {
+                        format!("showcases painted on a 1 MiB stack, catalog mount: {error}")
+                    })?;
                 for ((id, ui), story) in stories.iter_mut().zip(catalog.iter()) {
                     let [width, height] = story.header.viewport;
                     let screen = UiSurface::Offscreen {
@@ -2289,21 +2307,24 @@ mod tests {
                         .map_err(|error| error.to_string())?;
                     assert!(!ui.draw_list().commands().is_empty());
                 }
-                let (id, studio) = &mut surfaces[1];
-                verify_studio_asset_selection(&mut gallery, *id, studio, SCREEN)
-                    .map_err(|error| error.to_string())?;
-                let [(_, primary), (studio_id, studio), (dual_id, dual)] = surfaces;
-                let mut host = HostSession::new(HostConfig::default(), primary);
-                assert!(host.add_tab(studio_id, studio, KeepLifecycle::Keep));
-                assert!(host.add_tab(dual_id, dual, KeepLifecycle::Keep));
-                for (id, ui) in stories {
-                    assert!(host.add_tab(id, ui, KeepLifecycle::Keep));
-                }
+                verify_gallery_tabs(surfaces, stories);
                 Ok::<(), String>(())
             })?
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         Ok(())
+    }
+
+    fn verify_gallery_tabs(
+        [(_, primary), (studio_id, studio), (dual_id, dual)]: GallerySurfaces,
+        stories: Vec<GallerySurface>,
+    ) {
+        let mut host = HostSession::new(HostConfig::default(), primary);
+        assert!(host.add_tab(studio_id, studio, KeepLifecycle::Keep));
+        assert!(host.add_tab(dual_id, dual, KeepLifecycle::Keep));
+        for (id, ui) in stories {
+            assert!(host.add_tab(id, ui, KeepLifecycle::Keep));
+        }
     }
 
     #[test]
@@ -2325,8 +2346,7 @@ mod tests {
     #[test]
     fn catalog_surfaces_keep_their_own_store_and_follow_the_showcase_theme() -> Result<()> {
         let (mut gallery, mut showcases) = HeadlessGallery::new()?;
-        let provider = BuiltinAssetProvider::new();
-        let catalog = StoryCatalog::discover(provider.story_sources())?;
+        let catalog = StoryCatalog::discover()?;
         let mut views = mount_story_catalog(&mut gallery.app, &mut showcases, &catalog)?;
         assert_eq!(views.len(), catalog.iter().count());
         assert_eq!(views.len(), 23);
@@ -2372,7 +2392,11 @@ mod tests {
                     let outline = verification::required(ui, "outline")?;
                     let control = ui.controls.control(outline).ok_or("missing outliner")?;
                     let outliner = ui.controls.tree_view(control).ok_or("missing tree view")?;
-                    assert!(outliner.row_node("camera").is_some());
+                    assert!(
+                        outliner
+                            .row_node_by_key(&fret_base::RowKey::Uint(stories::CAMERA))
+                            .is_some()
+                    );
                 }
 
                 // A parked palette defers paint bindings until it becomes visible.
@@ -2429,27 +2453,82 @@ mod tests {
     }
 
     #[test]
+    fn settings_form_uses_the_mounted_dual_component_state() -> Result<()> {
+        let (mut gallery, [_, _, (id, mut ui)]) = HeadlessGallery::new()?;
+        let mount = &gallery.app.mounts[&id];
+        let form = &mut gallery.app.settings;
+        let store = &mut ui.store;
+        let path = |name| mount.state_path(None, name).expect("missing Dual state");
+
+        form.open(store, mount);
+        assert_eq!(store.get(path("settings_open")), Some(&true.into()));
+        assert_eq!(store.get(path("draft_name")), Some(&text("Atlas")));
+        assert_eq!(store.get(path("draft_samples")), Some(&text("8")));
+
+        assert!(store.set(path("draft_samples"), text("65")));
+        assert!(!form.save(store, mount));
+        form.refresh(store, mount);
+        assert_eq!(store.get(path("settings_dirty")), Some(&true.into()));
+        assert_eq!(
+            store.get(path("settings_error")),
+            Some(&text("Samples must be a whole number from 1 to 64."))
+        );
+        assert!(settings::change_samples_in_host(store, 24));
+        form.refresh(store, mount);
+        assert_eq!(store.get(path("settings_stale")), Some(&true.into()));
+        assert!(!form.save(store, mount));
+
+        form.open(store, mount);
+        form.refresh(store, mount);
+        assert_eq!(store.get(path("draft_samples")), Some(&text("24")));
+        assert_eq!(store.get(path("settings_stale")), Some(&false.into()));
+        assert_eq!(store.get(path("settings_error")), Some(&text("")));
+        assert!(store.set(path("draft_name"), text("Atlas Review")));
+        assert!(store.set(path("draft_samples"), text("32")));
+        assert!(form.save(store, mount));
+        assert_eq!(store.get(path("settings_open")), Some(&false.into()));
+        let committed = store.find_path(settings::SETTINGS_PATH).unwrap();
+        assert_eq!(
+            store.get(committed),
+            Some(&record([
+                ("name", text("Atlas Review")),
+                ("samples", 32.into())
+            ]))
+        );
+        assert!(form.undo(store));
+        assert_eq!(
+            store.get(committed),
+            Some(&record([("name", text("Atlas")), ("samples", 24.into())]))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn headless_click_lays_out_a_moved_target_before_picking() -> Result<()> {
+        use fret_core::layout::Length;
+
         let (mut gallery, _) = HeadlessGallery::new()?;
         let id = DUAL_SURFACE;
-        let (mut ui, mount) = mount_showcase(
+        let mut store = DataStore::new();
+        let x = store.path("test.button_x");
+        assert!(store.set(x, Length::Px(10.0).into()));
+        let (mut ui, mount) = mount_gallery(
             id,
             fret_data::parse_blueprint(
                 r#"
                 @fret(1)
 
-                extern readonly button_x: Int? = "test.button_x"
+                extern readonly button_x: Length = "test.button_x"
                 action theme(String) = "showcase.theme"
-                template Showcase {
-                    box &stage {
-                        button &theme_light {
-                            key: "theme_light"
-                            position: "absolute"
-                            inset-left: button_x ?? 0
-                            inset-top: 10px
-                            width: 48px
-                            height: 28px
-                            label: "Light"
+                export component DualShowcase() {
+                    row(w: .fill, h: .fill, pad_top: 10px) {
+                        frame(key: "spacer", w: button_x, h: 1px)
+                        button(
+                            key: "theme_light",
+                            w: 48dp,
+                            h: 28dp,
+                            a11y_label: "Light",
+                        ) {
                             on click => emit theme("light")
                         }
                     }
@@ -2457,11 +2536,12 @@ mod tests {
                 "#,
             )?,
             &[],
+            "DualShowcase",
+            store,
+            EnvironmentScope::Surface,
         )?;
         ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
         gallery.app.mounts.insert(id, mount);
-        let x = ui.store.path("test.button_x");
-        assert!(ui.store.set(x, 10_i64.into()));
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let button = verification::required(&ui, "theme_light")?;
         let old = ui
@@ -2469,7 +2549,7 @@ mod tests {
             .visual_bounds(button)
             .ok_or("missing Light button bounds")?;
         assert_eq!(old.x, 10.0);
-        assert!(ui.store.set(x, 128_i64.into()));
+        assert!(ui.store.set(x, Length::Px(128.0).into()));
         assert_eq!(ui.tree.visual_bounds(button), Some(old));
 
         click_node(&mut gallery, id, &mut ui, button, SCREEN)?;
@@ -2482,40 +2562,54 @@ mod tests {
     fn app_gallery_disclosure_card_updates_its_bindings() -> Result<()> {
         let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        select_page(&mut gallery, &mut ui, SCREEN, "Craft & Overlays")?;
+        select_page(&mut gallery, &mut ui, SCREEN, "Craft")?;
 
-        for (key, index, path, before, after) in [
-            ("tab", 1, "workspace_tab", text("overview"), text("history")),
+        use fret_core::semantics::SemanticsRole;
+
+        for (role, label, path, before, after) in [
             (
-                "accordion_toggle",
-                1,
-                "accordion_expanded",
-                text("preview"),
-                text("metadata"),
+                SemanticsRole::Tab,
+                "History",
+                "workspace_tab",
+                1u64.into(),
+                2u64.into(),
             ),
             (
-                "collapsible_toggle",
-                0,
+                SemanticsRole::Button,
+                "Output",
+                "expanded",
+                1u64.into(),
+                2u64.into(),
+            ),
+            (
+                SemanticsRole::Button,
+                "Color management",
                 "details_open",
                 false.into(),
                 true.into(),
             ),
-            ("switch", 0, "transfer_active", false.into(), true.into()),
+            (
+                SemanticsRole::Switch,
+                "Show transfer activity",
+                "transfer_active",
+                false.into(),
+                true.into(),
+            ),
         ] {
-            let card = verification::required(&ui, "craft_page")?;
-            let node = find_nodes_by_key(&ui.tree, card, key)[index];
+            let node = verification::by_role_label(&ui, role, label)?;
             let path = gallery.app.local_path(id, &ui, path).unwrap();
-            assert_eq!(ui.store.get(path), Some(&before), "{key}");
+            assert_eq!(ui.store.get(path), Some(&before), "{label}");
             let _ = ui.tree.scroll_into_view(ui.root, node);
             click_node(&mut gallery, id, &mut ui, node, SCREEN)?;
             step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-            assert_eq!(ui.store.get(path), Some(&after), "{key}");
+            assert_eq!(ui.store.get(path), Some(&after), "{label}");
         }
         verification::by_role_label(
             &ui,
             fret_core::semantics::SemanticsRole::Status,
             "Preparing preview",
         )?;
+        verification::scroll_page(&mut gallery, &mut ui, SCREEN)?;
         Ok(())
     }
 
@@ -2525,7 +2619,7 @@ mod tests {
 
         let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        select_page(&mut gallery, &mut ui, SCREEN, "Data & Collections")?;
+        select_page(&mut gallery, &mut ui, SCREEN, "Collections")?;
         let table = verification::required(&ui, "data_table")?;
         let headers = verification::required(&ui, "data_table_columns")?;
         let viewport = verification::required(&ui, "data_table_viewport")?;
@@ -2559,7 +2653,7 @@ mod tests {
         }
         assert_eq!(rows, collections::EXPORTS.len());
 
-        let name = find_node_by_key(&ui.tree, headers, "name").ok_or("missing name header")?;
+        let name = verification::by_role_label(&ui, SemanticsRole::ColumnHeader, "Export")?;
         let _ = ui.tree.scroll_into_view(ui.root, name);
         click_node(&mut gallery, id, &mut ui, name, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
@@ -2620,10 +2714,16 @@ mod tests {
         let _ = ui.tree.scroll_into_view(ui.root, next);
         click_node(&mut gallery, id, &mut ui, next, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        assert!(ui.tree.snapshot(SnapshotMode::Public).nodes.iter().any(|node| {
-            matches!(ui.tree.kind(node.id), Some(NodeKind::Text(label)) if label == "Cover.png")
-        }));
-        let name = find_node_by_key(&ui.tree, headers, "name").ok_or("missing name header")?;
+        assert!(
+            ui.tree
+                .snapshot(SnapshotMode::Public)
+                .nodes
+                .iter()
+                .any(|node| {
+                    ui.tree.text_content(node.id).map(TextContent::as_str) == Some("Cover.png")
+                })
+        );
+        let name = verification::by_role_label(&ui, SemanticsRole::ColumnHeader, "Export")?;
         let paginated = ui
             .tree
             .bounds(name)
@@ -2644,7 +2744,18 @@ mod tests {
         click_node(&mut gallery, id, &mut ui, tile, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(ui.tree.pseudo_state(tile).contains(PseudoState::SELECTED));
-        select_page(&mut gallery, &mut ui, SCREEN, "Workspace & Settings")?;
+
+        let cover = verification::text_node(&ui, "Cover.png")?;
+        let dark = ui.tree.style(cover).unwrap().text_color;
+        let light = verification::by_label(&ui, "Light")?;
+        click_node(&mut gallery, id, &mut ui, light, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        assert_eq!(gallery.app.theme, GalleryTheme::Light);
+        assert_eq!(verification::text_node(&ui, "Cover.png")?, cover);
+        let light = ui.tree.style(cover).unwrap().text_color;
+        assert_eq!([dark.a, light.a], [1.0, 1.0]);
+        assert_ne!(dark, light);
+        select_page(&mut gallery, &mut ui, SCREEN, "Workspace")?;
         verify_staples(&mut gallery, &mut ui, SCREEN)
     }
 
@@ -2674,12 +2785,26 @@ mod tests {
             .unwrap()
             .node
             .unwrap();
-        let dismiss = find_node_by_key(&ui.tree, front, "toast_dismiss")
-            .ok_or("missing front card dismiss button")?;
+        let dismiss = verification::descendant_with_label(&ui, front, "Dismiss notification")?;
+        let bounds = ui
+            .tree
+            .visual_bounds(dismiss)
+            .ok_or("missing dismiss bounds")?;
+        let hit = ui.tree.hit_test(
+            ui.root,
+            [
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            ],
+        );
         click_node(&mut gallery, id, &mut ui, dismiss, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let base = &ui.controls;
-        assert_eq!(base.toast_presentations(viewport).count(), 2);
+        assert_eq!(
+            base.toast_presentations(viewport).count(),
+            2,
+            "toast dismiss {dismiss:?} at {bounds:?}, hit {hit:?}"
+        );
         assert_eq!(
             base.toast_presentations(viewport)
                 .next()
@@ -2703,14 +2828,14 @@ mod tests {
                 .tree_view(ui.controls.control(outline).unwrap())
                 .unwrap();
             let row = view
-                .row_node("key")
+                .row_node_by_key(&fret_base::RowKey::Uint(stories::KEY_LIGHT))
                 .unwrap_or_else(|| panic!("missing Key light row on {id:?}"));
             click_node(&mut gallery, id, &mut ui, row, SCREEN)?;
             step_headless(&mut gallery, id, &mut ui, SCREEN)?;
             let path = ui.store.find_path("gallery.outliner_selection").unwrap();
             assert_eq!(
                 ui.store.get(path).and_then(UiValue::as_list),
-                Some([text("key")].as_slice())
+                Some([stories::KEY_LIGHT.into()].as_slice())
             );
             assert!(ui.tree.pseudo_state(row).contains(PseudoState::SELECTED));
         }
@@ -2723,8 +2848,9 @@ mod tests {
 
         let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        select_page(&mut gallery, &mut ui, SCREEN, "Craft & Overlays")?;
-        let tip = verification::by_label(&ui, "Preview help")?;
+        select_page(&mut gallery, &mut ui, SCREEN, "Craft")?;
+        let tip = verification::by_role_label(&ui, SemanticsRole::Box, "Preview help")?;
+        assert_eq!(verification::part(&ui, tip, "trigger")?, tip);
         let _ = ui.tree.scroll_into_view(ui.root, tip);
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         let bounds = ui
@@ -2755,16 +2881,27 @@ mod tests {
                 .any(|layer| layer.kind == LayerKind::Tooltip)
         );
 
-        let trigger = verification::required(&ui, "menu_trigger")?;
+        let trigger = verification::by_label(&ui, "Actions")?;
         let _ = ui.tree.scroll_into_view(ui.root, trigger);
         click_node(&mut gallery, id, &mut ui, trigger, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        let separator = verification::required(&ui, "menu_separator")?;
+        let separator = ui
+            .tree
+            .snapshot(SnapshotMode::Public)
+            .nodes
+            .into_iter()
+            .find(|node| {
+                node.semantics.role == SemanticsRole::Separator
+                    && ui.tree.eligibility(node.id).is_painted()
+            })
+            .ok_or("missing menu separator")?
+            .id;
         assert_eq!(
             ui.tree.semantic_node(separator).map(|node| node.role),
             Some(fret_core::semantics::SemanticsRole::Separator)
         );
-        let check = verification::required(&ui, "menu_check")?;
+        let check =
+            verification::by_role_label(&ui, SemanticsRole::MenuItemCheckBox, "Include grid")?;
         click_node(&mut gallery, id, &mut ui, check, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert!(
@@ -2773,8 +2910,8 @@ mod tests {
                 .contains(SemanticsFlags::CHECKED)
         );
         assert_eq!(
-            gallery.app.get_local_str(id, &ui, "menu_selection"),
-            Some("grid")
+            ui.store.get(ui.store.find_path(MENU_SELECTION).unwrap()),
+            Some(&3u64.into())
         );
         if ui
             .tree
@@ -2784,18 +2921,23 @@ mod tests {
             click_node(&mut gallery, id, &mut ui, trigger, SCREEN)?;
             step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         }
-        let submenu = verification::required(&ui, "menu_submenu")?;
+        let submenu = verification::by_role_label(&ui, SemanticsRole::MenuItem, "Export")?;
         click_node(&mut gallery, id, &mut ui, submenu, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
-        let child = verification::required(&ui, "menu_submenu_panel")?;
+        let child = ui
+            .tree
+            .surface_layers(ui.root)
+            .rfind(|layer| layer.kind == LayerKind::Menu)
+            .ok_or("missing submenu panel")?
+            .root;
+        assert_ne!(child, verification::part(&ui, trigger, "content")?);
         assert_eq!(ui.tree.layer_surface(child), Some(ui.root));
-        let choice =
-            find_node_by_key(&ui.tree, child, "menu_option").ok_or("missing submenu option")?;
+        let choice = verification::descendant_with_label(&ui, child, "PNG")?;
         click_node(&mut gallery, id, &mut ui, choice, SCREEN)?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
         assert_eq!(
-            gallery.app.get_local_str(id, &ui, "menu_selection"),
-            Some("png")
+            ui.store.get(ui.store.find_path(MENU_SELECTION).unwrap()),
+            Some(&5u64.into())
         );
         Ok(())
     }
@@ -2803,33 +2945,34 @@ mod tests {
     #[test]
     fn packaged_password_input_keeps_plaintext_out_of_actions_inspector_accesskit_and_clipboard()
     -> Result<()> {
-        use accesskit::{Role, TreeId};
+        use accesskit::{Action, ActionRequest, Role, TreeId};
         use fret_a11y::{Accessibility, GraftTarget};
 
         const SENTINEL: &str = "ExampleDraftOnly9";
-        let mut shell = MemoryAssetProvider::default();
-        shell.insert(
-            "password.fret",
-            AssetBytes::Static(
-                br#"
-            @fret(1)
-            import "@fret-ui/app/index.fret"
-            import "@fret-ui/app/themes/light.fret"
+        let source = r#"@fret(1)
+            import { PasswordInput } from "@fret_ui/app"
             action submit() = "audit.submit"
-            template Showcase {
-                PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) {
+            export component PasswordAudit() {
+                state password: Secret<String> = ""
+                PasswordInput(value <=> password, label: "Preview password", error: "Password is required", show_submit: true) {
                     on submit => emit submit()
                 }
             }
-        "#,
-            ),
+        "#;
+        let blueprint = package::compile(
+            "password.fret",
+            &[("password.fret", source)],
+            &[("app", "fret-ui-app")],
         )?;
-        let mut provider = CompositeAssetProvider::new(shell, BuiltinAssetProvider::new())?;
-        let (mut ui, mut mount) = mount_showcase(
+        let (mut ui, mut mount) = mount_gallery(
             APP_SURFACE,
-            blueprint(&mut provider, "password.fret")?,
+            blueprint,
             &custom_tags(),
+            "PasswordAudit",
+            DataStore::new(),
+            EnvironmentScope::Surface,
         )?;
+        ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
         let frame = SurfaceFrameInput::new(
             ui.root,
             fret_core::layout::ViewportMetrics::new([320.0, 160.0]),
@@ -2838,16 +2981,19 @@ mod tests {
         );
         let mut text_cache = showcase_fonts(true);
         ui.step(frame, &mut text_cache, [&mut mount])?;
-        let find_part = |part| {
-            mount
-                .live_nodes()
-                .find(|&node| mount.part(node) == Some(part))
-        };
         let input = mount
             .live_nodes()
             .find(|&node| mount.part(node) == Some("input") && ui.tree.text_edit(node).is_some())
             .ok_or("missing password input part")?;
-        let submit = find_part("submit").ok_or("missing password submit part")?;
+        let submit = mount
+            .live_nodes()
+            .find(|&node| {
+                ui.tree
+                    .authored_semantics(node)
+                    .and_then(|semantics| semantics.label.as_deref())
+                    == Some("Submit")
+            })
+            .ok_or("missing password submit trigger")?;
         assert!(ui.tree.set_focus_in(ui.root, input));
         let response = ui.controls.dispatch(
             &mut ui.tree,
@@ -2894,11 +3040,15 @@ mod tests {
         let [label] = editor.labelled_by() else {
             return Err("expected one password label".into());
         };
-        let [error] = editor.described_by() else {
-            return Err("expected one password error description".into());
+        let [error_text, error_alert] = editor.described_by() else {
+            return Err("expected password error text and its alert container".into());
         };
+        assert_eq!(editor.error_message(), Some(*error_alert));
         let label = published(*label).ok_or("missing public password label")?;
-        let error = published(*error).ok_or("missing public password error")?;
+        let error = published(*error_text).ok_or("missing public password error")?;
+        let alert = published(*error_alert).ok_or("missing password error alert")?;
+        assert_eq!(alert.role(), Role::Alert);
+        assert!(alert.children().contains(error_text));
         assert_eq!(label.label().or(label.value()), Some("Preview password"));
         assert_eq!(
             error.label().or(error.value()),
@@ -2934,7 +3084,21 @@ mod tests {
         );
         assert!(response.consumed);
         assert_submit(&mut ui, input)?;
-        assert!(ui.tree.activate_semantic(ui.root, submit));
+        assert!(
+            ui.accessibility_action(
+                APP_SURFACE,
+                &mut (),
+                &bridge,
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: bridge
+                        .published_id(submit)
+                        .ok_or("missing AccessKit submit")?,
+                    data: None,
+                },
+            )
+        );
         assert_submit(&mut ui, submit)?;
         assert!(
             ui.tree
@@ -2972,34 +3136,36 @@ mod tests {
                 step_headless(gallery, id, ui, screen)
             };
 
-        let clear =
-            find_node_by_key(&ui.tree, root, "clear").ok_or("missing Clear Diagnostics button")?;
+        let clear = verification::by_label(&ui, "Clear")?;
         open_palette(&mut gallery, &mut ui, clear)?;
-        let disabled = find_node_by_key(&ui.tree, root, "showcase_palette_result")
-            .ok_or("missing disabled Rename result")?;
+        let disabled = verification::by_role_label(&ui, SemanticsRole::Option, "Rename")?;
         assert!(
             ui.tree
                 .semantic_flags(disabled)
                 .contains(SemanticsFlags::DISABLED)
         );
-        let close = find_node_by_key(&ui.tree, root, "command_palette_close")
-            .ok_or("missing palette close button")?;
+        let panel = palette_panel(&ui).ok_or("missing open command palette")?;
+        let close = verification::descendant_with_label(&ui, panel, "Close")?;
         click_node(&mut gallery, id, &mut ui, close, screen)?;
         step_headless(&mut gallery, id, &mut ui, screen)?;
+        assert!(palette_panel(&ui).is_none(), "Close left the palette open");
+        assert_eq!(ui.tree.focused(), Some(clear));
 
         let outline = verification::required(&ui, "outline")?;
         let view = ui
             .controls
             .tree_view(ui.controls.control(outline).unwrap())
             .unwrap();
-        let row = view.row_node("camera").ok_or("missing Camera Rig row")?;
+        let row = view
+            .row_node_by_key(&fret_base::RowKey::Uint(stories::CAMERA))
+            .ok_or("missing Camera Rig row")?;
         click_node(&mut gallery, id, &mut ui, row, screen)?;
         open_palette(&mut gallery, &mut ui, outline)?;
         let context = &gallery.app.palette_contexts[&id];
         assert_eq!(context.surface(), root);
         assert_eq!(context.seat(), fret_core::SeatId::PRIMARY);
         assert_eq!(context.focus(), Some(outline));
-        assert_eq!(context.entity(), Some(&text("camera")));
+        assert_eq!(context.entity(), Some(&stories::CAMERA.into()));
         let search = find_node_by_key(&ui.tree, root, "command_palette_search")
             .ok_or("missing palette search")?;
         assert_eq!(ui.tree.focused(), Some(search));
@@ -3015,7 +3181,7 @@ mod tests {
             InputEvent::TextCommit("export".into()),
         );
         step_headless(&mut gallery, id, &mut ui, screen)?;
-        assert!(find_node_by_key(&ui.tree, root, "showcase_palette_result").is_none());
+        assert!(verification::by_role_label(&ui, SemanticsRole::Option, "Rename").is_err());
         assert!(ui.tree.set_text_selection_utf16(search, [0, 6]));
         dispatch_gallery_event(
             &mut gallery,
@@ -3024,10 +3190,22 @@ mod tests {
             InputEvent::TextCommit(" REN ".into()),
         );
         step_headless(&mut gallery, id, &mut ui, screen)?;
-        let shortcut = find_node_by_key(&ui.tree, root, "showcase_palette_shortcut")
+        let result = verification::by_role_label(&ui, SemanticsRole::Option, "Rename")?;
+        let shortcut = ui
+            .tree
+            .find_by_key(result, "showcase_palette_shortcut")
+            .or_else(|| {
+                let mount = &gallery.app.mounts[&id];
+                ui.tree
+                    .children(result)
+                    .iter()
+                    .copied()
+                    .find(|&node| mount.part(node) == Some("shortcut"))
+            })
             .ok_or("missing shortcut label")?;
-        assert!(
-            matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F2")
+        assert_eq!(
+            ui.tree.text_content(shortcut).map(TextContent::as_str),
+            Some("F2")
         );
 
         let rename = ui.store.action_interner_mut().intern(RENAME_ROW);
@@ -3039,11 +3217,11 @@ mod tests {
             )))
         ));
         step_headless(&mut gallery, id, &mut ui, screen)?;
-        assert!(
-            matches!(ui.tree.kind(shortcut), Some(NodeKind::Text(label)) if label.as_str() == "F4")
+        assert_eq!(
+            ui.tree.text_content(shortcut).map(TextContent::as_str),
+            Some("F4")
         );
-        let result = find_node_by_key(&ui.tree, root, "showcase_palette_result")
-            .ok_or("missing Rename result")?;
+        let result = verification::by_role_label(&ui, SemanticsRole::Option, "Rename")?;
         let previous = gallery.app.status.clone();
         click_node(&mut gallery, id, &mut ui, result, screen)?;
         assert_eq!(gallery.app.status, previous);
@@ -3051,7 +3229,7 @@ mod tests {
         step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(
             gallery.app.status,
-            "Rename requested for scene object camera"
+            format!("Rename requested for scene object {}", stories::CAMERA)
         );
         assert_eq!(ui.tree.focused(), Some(outline));
         assert_eq!(ui.tree.surface_layers(root).count(), 0);
@@ -3063,7 +3241,7 @@ mod tests {
         let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
         let screen = SCREEN;
         step_headless(&mut gallery, id, &mut ui, screen)?;
-        select_page(&mut gallery, &mut ui, screen, "Workspace & Settings")?;
+        select_page(&mut gallery, &mut ui, screen, "Workspace")?;
 
         let samples_path = gallery
             .app
@@ -3071,23 +3249,27 @@ mod tests {
             .ok_or("missing gallery samples binding")?;
         assert_eq!(ui.store.get(samples_path), Some(&UiValue::F64(8.0)));
 
-        let trigger = find_node_by_key(&ui.tree, ui.root, "select_trigger")
-            .ok_or("missing Quality select")?;
+        let trigger = verification::by_role_label(&ui, SemanticsRole::ComboBox, "Quality")?;
         click_node(&mut gallery, id, &mut ui, trigger, screen)?;
         step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(
-            ui.tree.layers().paint_order().count(),
+            ui.tree
+                .surface_layers(ui.root)
+                .filter(|layer| layer.kind == fret_core::behaviors::LayerKind::Popover)
+                .count(),
             1,
             "Quality select dropdown must be open before clicking Samples +"
         );
 
-        let increase = find_node_by_key(&ui.tree, ui.root, "number_increase")
-            .ok_or("missing Samples + button")?;
+        let increase = verification::by_label(&ui, "Increase value")?;
         // 1st click outside an open Select closes the dropdown and swallows activation.
         click_node(&mut gallery, id, &mut ui, increase, screen)?;
         step_headless(&mut gallery, id, &mut ui, screen)?;
         assert_eq!(
-            ui.tree.layers().paint_order().count(),
+            ui.tree
+                .surface_layers(ui.root)
+                .filter(|layer| layer.kind == fret_core::behaviors::LayerKind::Popover)
+                .count(),
             0,
             "first outside click on Samples + must close the Quality dropdown"
         );

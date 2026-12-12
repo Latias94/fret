@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     iter::successors,
     sync::{
         Arc,
@@ -6,27 +7,26 @@ use std::{
     },
 };
 
-use fret_base::{
-    BaseRuntime, ControlId, ControlInputSnapshot, PartId, TreeViewSkin, UiSurfaceRuntime,
-};
-use fret_core::input::{DragPayload, DropZone, ShortcutPlatform};
-use fret_core::semantics::SemanticsRole;
+use fret_base::{ControlId, PartId};
+use fret_core::input::{DropTarget, DropZone, ShortcutPlatform};
+use fret_core::semantics::{SemanticActionRequest, SemanticsActions, SemanticsRole};
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    CommandAvailability, CommandContext, CommandDescriptor, EditMode, EditPhase, InputEvent,
-    InputResponse, NodeId, SeatId, UiAction, UiTree, UiValue,
+    ActionId, CommandAvailability, CommandContext, CommandDescriptor, InputResponse, NodeId,
+    SeatId, UiAction, UiTree, UiValue,
 };
 use fret_data::{
-    BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
-    frame::{AuthoredEdit, PublishedAction},
+    DataStore, FieldKind, PathId, UiBlueprint, UiReflect,
+    frame::PublishedAction,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
     reflect::SmolStr,
+    runtime::FretBundle,
 };
 use fret_host::session::{ClipboardService, HostedSurface};
 use fret_inspector::{
     InspectorController,
     asset::{
-        ASSET_DRAG, ASSET_PICK_ACTION, AssetCatalog, AssetId, AssetInfo, AssetPicker,
+        ASSET_DRAG, AssetAssignment, AssetCatalog, AssetId, AssetInfo, AssetPicker,
         AssetPickerConfig,
     },
 };
@@ -46,7 +46,10 @@ pub(super) struct Studio {
     context_panel: NodeId,
     menu_scope: NodeId,
     can_undo: Arc<AtomicBool>,
+    icons: CommandIcons,
 }
+
+pub(super) type CommandIcons = BTreeMap<&'static str, u64>;
 
 #[derive(Clone, Copy)]
 struct Command {
@@ -61,54 +64,35 @@ const FLOAT: Command = Command::new(
     "editor.show_preview",
     "Float Preview",
     "",
-    "M4 4h16v16H4z M12 4v16",
+    "panel_right.svg",
 );
-const UNDO: Command = Command::new(
-    "editor.undo",
-    "Undo",
-    "Primary+Z",
-    "M9 4 4 9l5 5 M4 9h11a5 5 0 0 1 0 10h-3",
-);
-const REDO: Command = Command::new(
-    "editor.redo",
-    "Redo",
-    "Primary+Shift+Z",
-    "m15 4 5 5-5 5 M20 9H9a5 5 0 0 0 0 10h3",
-);
-const CONSOLE: Command = Command::new(
-    "editor.show_console",
-    "Log Console",
-    "",
-    "M5 5h14v14H5z M7 9l3 3-3 3m5 0h4",
-);
-const RESET_CAMERA: Command = Command::new(
-    "editor.reset_camera",
-    "Reset camera",
-    "",
-    "M4 5v5h5 M4 10a8 8 0 1 1 1.4 7.5",
-);
-const INSPECT: Command = Command::new("editor.visual_inspector", "Inspect UI", "", "M4 5h16v14H4z");
+const UNDO: Command = Command::new("editor.undo", "Undo", "Primary+Z", "undo.svg");
+const REDO: Command = Command::new("editor.redo", "Redo", "Primary+Shift+Z", "redo.svg");
+const CONSOLE: Command = Command::new("editor.show_console", "Log Console", "", "terminal.svg");
+const RESET_CAMERA: Command =
+    Command::new("editor.reset_camera", "Reset camera", "", "rotate_ccw.svg");
+const INSPECT: Command = Command::new("editor.visual_inspector", "Inspect UI", "", "inspect.svg");
 const HELP: Command = Command::new("editor.help", "Editor controls", "", "");
-const RENAME: Command = Command::new("editor.rename", "Rename", "F2", "m4 16-1 5 5-1L20 8l-4-4Z");
-const DELETE: Command = Command::new(
-    "editor.delete",
-    "Delete",
-    "Delete",
-    "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
-);
-const COPY_ASSET: Command = Command::new(
-    "editor.copy_asset",
-    "Copy asset name",
-    "",
-    "M8 8h12v12H8z M4 16V4h12",
-);
-const COPY_FIELD: Command = Command::new(
-    "editor.copy_field",
-    "Copy property name",
-    "",
-    "M8 8h12v12H8z M4 16V4h12",
-);
+const RENAME: Command = Command::new("editor.rename", "Rename", "F2", "edit.svg");
+const DELETE: Command = Command::new("editor.delete", "Delete", "Delete", "trash.svg");
+const COPY_ASSET: Command = Command::new("editor.copy_asset", "Copy asset name", "", "copy.svg");
+const COPY_FIELD: Command = Command::new("editor.copy_field", "Copy property name", "", "copy.svg");
 const SNAP: Command = Command::new("editor.toggle_snap", "Snap orbit to 15°", "", "");
+const COMMANDS: [Command; 13] = [
+    SAVE,
+    FLOAT,
+    UNDO,
+    REDO,
+    CONSOLE,
+    RESET_CAMERA,
+    INSPECT,
+    HELP,
+    RENAME,
+    DELETE,
+    COPY_ASSET,
+    COPY_FIELD,
+    SNAP,
+];
 const TOOLBAR_COMMANDS: [(Command, &str); 4] = [
     (UNDO, "editor.undo_disabled"),
     (INSPECT, "editor.inspect_disabled"),
@@ -131,37 +115,65 @@ impl Command {
         }
     }
 
-    fn row(self, disabled: bool, checked: Option<bool>, primary: &str) -> UiValue {
-        record([
-            ("id", self.name.into()),
+    fn fields(
+        self,
+        id: ActionId,
+        disabled: bool,
+        checked: Option<bool>,
+        primary: &str,
+        icons: &CommandIcons,
+    ) -> [(&'static str, UiValue); 6] {
+        [
+            ("id", u64::from(id.0).into()),
             ("label", self.label.into()),
             (
                 "shortcut",
-                self.shortcut.replace("Primary", primary).as_str().into(),
+                if self.shortcut.is_empty() {
+                    UiValue::Null
+                } else {
+                    self.shortcut.replace("Primary", primary).as_str().into()
+                },
             ),
             ("disabled", UiValue::Bool(disabled)),
             ("checked", checked.map_or(UiValue::Null, UiValue::Bool)),
             (
                 "icon",
-                if self.icon.is_empty() {
-                    UiValue::Null
-                } else {
-                    self.icon.into()
-                },
+                icons
+                    .get(self.icon)
+                    .copied()
+                    .map_or(UiValue::Null, UiValue::U64),
             ),
-        ])
+        ]
     }
 }
 
 impl Studio {
-    pub fn seed(store: &mut DataStore) {
+    pub fn seed(store: &mut DataStore, blueprint: &UiBlueprint) -> Result<CommandIcons> {
+        for command in COMMANDS {
+            store.action_interner_mut().intern(command.name);
+        }
+        let module = blueprint.clone().compile(fret_base::CONTROL_TAGS)?;
+        let bundle = FretBundle::from_fretb(
+            module.fretb_bytes().ok_or("Editor package has no bundle")?,
+            &Default::default(),
+        )?;
+        let icons: CommandIcons = (0..bundle.asset_count())
+            .filter_map(|id| {
+                let path = bundle.string(bundle.asset(id)?.path_id)?;
+                let filename = path.rsplit('/').next()?;
+                COMMANDS
+                    .iter()
+                    .find(|command| command.icon == filename)
+                    .map(|command| (command.icon, u64::from(id)))
+            })
+            .collect();
         for (path, value) in [
             ("editor.context_open", UiValue::Bool(false)),
             ("editor.rename_open", UiValue::Bool(false)),
             ("editor.sv_material", UiValue::I64(0)),
-            ("editor.context_point", UiValue::Vec2([0.0; 2])),
+            ("editor.context_point", context_point([0.0; 2])),
             ("editor.context_items", list([])),
-            ("editor.active_asset", "".into()),
+            ("editor.active_asset", UiValue::Null),
             ("editor.grid_selection", list([])),
             ("editor.status", "Scene ready".into()),
             ("editor.asset_kind", UiValue::I64(i64::from(ASSET_DRAG.0))),
@@ -169,37 +181,18 @@ impl Studio {
             set_value(store, path, value);
         }
         set_asset_folder(store, "all");
-        set_value(
-            store,
-            "editor.workbench_tools",
-            toolbar_rows(ShortcutPlatform::default(), |_| false),
-        );
-        set_value(
-            store,
-            "editor.menus",
-            menu_bar(false, ShortcutPlatform::default(), |_| {
-                CommandAvailability::Enabled
-            }),
-        );
+        let tools = toolbar_rows(store, &icons, ShortcutPlatform::default(), |_| false);
+        let menus = menu_bar(store, &icons, false, ShortcutPlatform::default(), |_| {
+            CommandAvailability::Enabled
+        });
+        set_value(store, "editor.workbench_tools", tools);
+        set_value(store, "editor.menus", menus);
+        Ok(icons)
     }
 
-    pub fn new(ui: &mut HostedSurface, document: &Document) -> Result<Self> {
+    pub fn new(ui: &mut HostedSurface, document: &Document, icons: CommandIcons) -> Result<Self> {
         let can_undo = Arc::new(AtomicBool::new(document.history.undo_len() != 0));
-        for command in [
-            SAVE,
-            FLOAT,
-            UNDO,
-            REDO,
-            CONSOLE,
-            RESET_CAMERA,
-            INSPECT,
-            HELP,
-            RENAME,
-            DELETE,
-            COPY_ASSET,
-            COPY_FIELD,
-            SNAP,
-        ] {
+        for command in COMMANDS {
             let action = ui.store.action_interner_mut().intern(command.name);
             let descriptor = CommandDescriptor::new(action, command.label);
             let role = match command.name {
@@ -222,11 +215,11 @@ impl Studio {
                 "editor.rename" | "editor.delete" => {
                     descriptor.with_argument_resolver(move |tree, context| {
                         let row = find_role(tree, context.target(), SemanticsRole::TreeItem)?;
-                        let key = tree.key(row)?;
+                        let key = fret_base::RowKey::from_focus_key(tree.key(row)?)?.to_value();
                         Some(if command.name == DELETE.name {
-                            list([key.into()])
+                            list([key])
                         } else {
-                            key.into()
+                            key
                         })
                     })
                 }
@@ -251,6 +244,7 @@ impl Studio {
             context_panel: find(ui, "context_panel")?,
             menu_scope: find(ui, "menu_bar")?,
             can_undo,
+            icons,
         };
         studio.refresh_menu_bar(ui, false);
         studio.refresh_toolbar(ui);
@@ -273,7 +267,7 @@ impl Studio {
             set_value(&mut ui.store, path, (*disabled).into());
         }
         let mut disabled = disabled.into_iter();
-        let tools = toolbar_rows(ui.tree.shortcut_platform(), |_| {
+        let tools = toolbar_rows(&ui.store, &self.icons, ui.tree.shortcut_platform(), |_| {
             disabled.next().unwrap_or(false)
         });
         set_value(&mut ui.store, "editor.workbench_tools", tools);
@@ -300,20 +294,26 @@ impl Studio {
                     .capture_command_context(ui.root, SeatId::PRIMARY, None)
                     .map(Arc::new)
             });
-        let menus = menu_bar(snap, ui.tree.shortcut_platform(), |command| {
-            let Some(action) = action_id(ui, command.name) else {
-                return CommandAvailability::Hidden;
-            };
-            let Some(context) = opening.as_deref() else {
-                return CommandAvailability::Disabled { reason: None };
-            };
-            if let Some(panel) = panel {
-                ui.tree
-                    .evaluate_overlay_command(panel, action, context, None)
-            } else {
-                ui.tree.evaluate_command(action, context, None)
-            }
-        });
+        let menus = menu_bar(
+            &ui.store,
+            &self.icons,
+            snap,
+            ui.tree.shortcut_platform(),
+            |command| {
+                let Some(action) = action_id(ui, command.name) else {
+                    return CommandAvailability::Hidden;
+                };
+                let Some(context) = opening.as_deref() else {
+                    return CommandAvailability::Disabled { reason: None };
+                };
+                if let Some(panel) = panel {
+                    ui.tree
+                        .evaluate_overlay_command(panel, action, context, None)
+                } else {
+                    ui.tree.evaluate_command(action, context, None)
+                }
+            },
+        );
         set_value(&mut ui.store, "editor.menus", menus);
     }
 
@@ -337,6 +337,8 @@ impl Studio {
             return Ok(false);
         };
         let arg = payload.as_ref().and_then(UiValue::as_str);
+        let key = payload.as_ref().and_then(UiValue::as_u64);
+        let command = key.and_then(|key| u32::try_from(key).ok()).map(ActionId);
         match ui.store.action_interner().resolve(*action) {
             Some("editor.context") => {
                 let Some((context, point)) = command_context.as_ref().zip(*point) else {
@@ -359,13 +361,23 @@ impl Studio {
                         continue;
                     }
                     if !items.is_empty() {
-                        items.push(record([
-                            ("id", "separator".into()),
-                            ("separator", UiValue::Bool(true)),
-                        ]));
+                        items.push(menu_entry(
+                            [
+                                ("id", (u64::MAX - items.len() as u64).into()),
+                                ("label", "".into()),
+                                ("shortcut", UiValue::Null),
+                                ("disabled", false.into()),
+                                ("checked", UiValue::Null),
+                                ("icon", UiValue::Null),
+                            ],
+                            true,
+                        ));
                     }
                     let enabled = availability == CommandAvailability::Enabled;
-                    items.push(command.row(!enabled, None, primary));
+                    items.push(menu_entry(
+                        command.fields(action, !enabled, None, primary, &self.icons),
+                        false,
+                    ));
                 }
                 if !ui
                     .tree
@@ -374,16 +386,14 @@ impl Studio {
                     return Ok(true);
                 }
                 set_value(&mut ui.store, "editor.context_items", list(items));
-                set_value(&mut ui.store, "editor.context_point", UiValue::Vec2(point));
+                set_value(&mut ui.store, "editor.context_point", context_point(point));
                 set_value(&mut ui.store, "editor.context_open", UiValue::Bool(true));
             }
             Some("editor.context_close") => {
                 set_value(&mut ui.store, "editor.context_open", UiValue::Bool(false));
             }
             Some("editor.context_command") => {
-                if let Some((id, context)) = arg
-                    .and_then(|name| action_id(ui, name))
-                    .zip(command_context.as_deref())
+                if let Some((id, context)) = command.zip(command_context.as_deref())
                     && ui.tree.execute_overlay_command(
                         self.context_panel,
                         id,
@@ -397,9 +407,7 @@ impl Studio {
             }
             Some("editor.menu_command") => {
                 // Base closes the menu before delivery, expiring the layer's opening context.
-                if let Some((id, context)) = arg
-                    .and_then(|name| action_id(ui, name))
-                    .zip(command_context.as_deref())
+                if let Some((id, context)) = command.zip(command_context.as_deref())
                     && context.surface_origin() == ui.surface_origin()
                     && let Some(context) =
                         ui.tree
@@ -410,7 +418,7 @@ impl Studio {
             }
             Some("editor.toolbar_command") => {
                 self.update_history_availability(document.history.undo_len());
-                if let Some(id) = arg.and_then(|name| action_id(ui, name))
+                if let Some(id) = command
                     && let Some(context) = toolbar_context(ui, *seat)
                 {
                     let _ = ui.tree.execute_command(id, &context, None, *source_kind);
@@ -435,7 +443,14 @@ impl Studio {
                     clipboard.set_text(name.as_str())?;
                 }
             }
-            Some("editor.asset_folder") => set_asset_folder(&mut ui.store, arg.unwrap_or("all")),
+            Some("editor.asset_folder") => {
+                if let Some(folder) = key
+                    .and_then(|key| usize::try_from(key).ok())
+                    .and_then(|index| ASSET_FOLDERS.get(index))
+                {
+                    set_asset_folder(&mut ui.store, folder);
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -447,8 +462,8 @@ fn toolbar_context(ui: &HostedSurface, seat: SeatId) -> Option<CommandContext> {
         .capture_command_context(ui.root, seat, Some(ui.root))
 }
 
-fn action_id(ui: &mut HostedSurface, name: &str) -> Option<fret_core::ActionId> {
-    let action = ui.store.action_interner_mut().intern(name);
+fn action_id(ui: &HostedSurface, name: &str) -> Option<ActionId> {
+    let action = ui.store.action_interner().lookup(name)?;
     ui.tree.commands().get(action).map(|_| action)
 }
 
@@ -474,6 +489,8 @@ fn primary_shortcut_label(platform: ShortcutPlatform) -> &'static str {
 }
 
 fn menu_bar(
+    store: &DataStore,
+    icons: &CommandIcons,
     snap: bool,
     platform: ShortcutPlatform,
     mut availability: impl FnMut(Command) -> CommandAvailability,
@@ -481,24 +498,36 @@ fn menu_bar(
     let primary = primary_shortcut_label(platform);
     list(
         [
-            ("file", "File", &[SAVE, FLOAT][..]),
-            ("edit", "Edit", &[UNDO, REDO][..]),
-            ("view", "View", &[CONSOLE, RESET_CAMERA, SNAP, INSPECT][..]),
-            ("help", "Help", &[HELP][..]),
+            (1_u64, "File", &[SAVE, FLOAT][..]),
+            (2, "Edit", &[UNDO, REDO][..]),
+            (3, "View", &[CONSOLE, RESET_CAMERA, SNAP, INSPECT][..]),
+            (4, "Help", &[HELP][..]),
         ]
         .map(|(id, label, commands)| {
             record([
                 ("id", id.into()),
                 ("label", label.into()),
+                ("icon", UiValue::Null),
+                ("shortcut", UiValue::Null),
+                ("disabled", false.into()),
+                ("close_on_select", UiValue::Null),
                 (
                     "items",
                     list(commands.iter().filter_map(|&command| {
                         let available = availability(command);
                         (available != CommandAvailability::Hidden).then(|| {
-                            command.row(
-                                available != CommandAvailability::Enabled,
-                                (command.name == SNAP.name).then_some(snap),
-                                primary,
+                            menu_entry(
+                                command.fields(
+                                    store
+                                        .action_interner()
+                                        .lookup(command.name)
+                                        .expect("registered command"),
+                                    available != CommandAvailability::Enabled,
+                                    (command.name == SNAP.name).then_some(snap),
+                                    primary,
+                                    icons,
+                                ),
+                                false,
                             )
                         })
                     })),
@@ -508,26 +537,62 @@ fn menu_bar(
     )
 }
 
-fn toolbar_rows(platform: ShortcutPlatform, mut disabled: impl FnMut(Command) -> bool) -> UiValue {
+fn toolbar_rows(
+    store: &DataStore,
+    icons: &CommandIcons,
+    platform: ShortcutPlatform,
+    mut disabled: impl FnMut(Command) -> bool,
+) -> UiValue {
     let primary = primary_shortcut_label(platform);
-    list(TOOLBAR_COMMANDS.map(|(command, _)| command.row(disabled(command), None, primary)))
+    list(TOOLBAR_COMMANDS.map(|(command, _)| {
+        let id = store
+            .action_interner()
+            .lookup(command.name)
+            .expect("registered command");
+        record(command.fields(id, disabled(command), None, primary, icons))
+    }))
 }
 
+fn menu_entry(fields: [(&str, UiValue); 6], separator: bool) -> UiValue {
+    record(fields.into_iter().chain([
+        ("separator", separator.into()),
+        ("destructive", false.into()),
+        ("kind", 0_u64.into()),
+        ("group", "".into()),
+        ("default_checked", false.into()),
+        ("close_on_select", UiValue::Null),
+        ("items", list([])),
+    ]))
+}
+
+fn context_point(point: [f32; 2]) -> UiValue {
+    list(point.map(|coordinate| UiValue::F64(f64::from(coordinate))))
+}
+
+const ASSET_FOLDERS: [&str; 6] = ["all", "Mesh", "Texture", "Material", "Layout", "Shader"];
+
 fn set_asset_folder(store: &mut DataStore, name: &str) {
-    let mut path = vec![record([("id", "all".into()), ("label", "Project".into())])];
-    if name != "all" {
-        path.push(record([("id", name.into()), ("label", name.into())]));
+    let mut path = vec![record([("id", 0_u64.into()), ("label", "Project".into())])];
+    if let Some(index) = ASSET_FOLDERS
+        .iter()
+        .position(|folder| *folder == name)
+        .filter(|index| *index != 0)
+    {
+        path.push(record([
+            ("id", (index as u64).into()),
+            ("label", name.into()),
+        ]));
     }
     set_value(store, "editor.asset_path", list(path));
     set_value(
         store,
-        "editor.asset_tiles",
+        "editor.asset_inventory",
         list(
             project_assets()
                 .filter(|asset| name == "all" || name == asset.asset_type)
                 .map(|asset| {
                     record([
-                        ("id", asset.id.0.to_string().as_str().into()),
+                        ("id", asset.id.0.into()),
                         ("label", asset.name.as_str().into()),
                         ("kind", asset.asset_type.as_str().into()),
                     ])
@@ -619,7 +684,7 @@ fn project_assets() -> impl Iterator<Item = AssetInfo> {
     })
 }
 
-fn record<const N: usize>(fields: [(&str, UiValue); N]) -> UiValue {
+fn record<'a>(fields: impl IntoIterator<Item = (&'a str, UiValue)>) -> UiValue {
     UiValue::Object(Arc::new(
         fields
             .into_iter()
@@ -637,15 +702,12 @@ pub(super) struct Preview {
     skin: MountedBlueprint,
     inspector: InspectorController,
     picker: AssetPicker,
-    base: BaseRuntime,
     field: FieldKind,
     pub(super) trigger: NodeId,
     panel: NodeId,
     suggestions: NodeId,
     search: ControlId,
-    results: ControlId,
     open: PathId,
-    input: Option<ControlInputSnapshot>,
     reference: SmolStr,
     query: SmolStr,
     revision: u64,
@@ -673,7 +735,7 @@ impl Preview {
         let skin = module.mount(
             &mut ui.tree,
             &mut ui.store,
-            "preview::PreviewInspector",
+            "PreviewInspector",
             MountOptions {
                 track_changes: true,
                 environment: EnvironmentScope::Shared(ui.root),
@@ -681,36 +743,35 @@ impl Preview {
             },
         )?;
         ui.tree.append_child(fields, skin.root())?;
-        let root = find(&ui, "preview-inspector")?;
-        let mut base = BaseRuntime::default();
-        base.attach(&mut ui.tree, &mut ui.store, &skin)?;
+        let panel = find(&ui, "asset-picker-panel")?;
+        let trigger = find(&ui, "preview-mesh")?;
+        ui.tree.set_drop_target(
+            trigger,
+            Some(DropTarget {
+                accepts: [ASSET_DRAG].into_iter().collect(),
+                ..Default::default()
+            }),
+        );
+        ui.controls.attach(&mut ui.tree, &mut ui.store, &skin)?;
         let picker = AssetPicker::attach(
             &mut ui.tree,
             &mut ui.store,
-            &mut base,
+            &mut ui.controls,
             &skin,
-            root,
-            TreeViewSkin::new(module, "preview::PreviewAssetRow", 8),
+            panel,
             AssetPickerConfig::default(),
         )?;
-        let search = base
+        let search = ui
+            .controls
             .control(picker.parts().search)
             .ok_or("Missing asset search control")?;
-        let results = base
-            .control(picker.parts().results)
-            .ok_or("Missing asset results control")?;
-        let suggestions = base
+        let suggestions = ui
+            .controls
             .state(search)
             .and_then(|state| state.part(PartId("content")))
             .ok_or("Missing asset suggestions")?;
-        let trigger = picker
-            .parts()
-            .drop_target
-            .ok_or("Missing Preview Mesh field")?;
-        let panel = find(&ui, "asset-picker-panel")?;
         let open = skin
-            .instance(panel)
-            .and_then(|instance| skin.local_path(instance, "open"))
+            .local_path(skin.root_instance(), "open")
             .ok_or("Missing asset picker open state")?;
         let field = document
             .targets
@@ -726,15 +787,12 @@ impl Preview {
             skin,
             inspector,
             picker,
-            base,
             field,
             trigger,
             panel,
             suggestions,
             search,
-            results,
             open,
-            input: None,
             reference: SmolStr::default(),
             query: SmolStr::default(),
             revision: 0,
@@ -748,77 +806,53 @@ impl Preview {
         [&mut self.mount, &mut self.skin]
     }
 
-    pub fn flush_surface_mounts(
-        &mut self,
-        runtime: &mut UiSurfaceRuntime<'_>,
-    ) -> std::result::Result<(), BlueprintError> {
-        runtime.flush_with_controller_mount([&mut self.mount], (&mut self.skin, &mut self.base))?;
-        let _ = self.base.take_delta();
-        Ok(())
-    }
-
-    pub fn capture_input(&mut self, ui: &HostedSurface, event: &InputEvent) {
-        self.input = Some(self.base.capture_input(&ui.tree, event));
-    }
-
     pub fn route_input(
         &mut self,
         ui: &mut HostedSurface,
         catalog: &AssetCatalog,
-        event: &InputEvent,
         response: &mut InputResponse,
     ) -> Result<()> {
-        let Some(input) = self.input.take() else {
-            return Ok(());
-        };
-        let revision = self.base.state(self.results).map(|state| state.revision());
-        self.base
-            .route_input(&mut ui.tree, &mut ui.store, ui.root, event, input, response);
         for attempt in ui
             .tree
             .take_matching_dismiss_attempts(|attempt| attempt.root == self.suggestions)
         {
             response.consumed |=
-                self.base
+                ui.controls
                     .resolve_collection_dismissal(&mut ui.tree, &ui.store, attempt, true);
         }
-        if let Some(state) = self.base.state(self.results)
-            && Some(state.revision()) != revision
-        {
-            let value = state.accepted_value().clone();
-            let pick = ui.store.action_interner_mut().intern(ASSET_PICK_ACTION);
-            let seat = ui
-                .tree
-                .seat_for_input(event, fret_core::InputDeviceId::DEFAULT);
-            let source = ui.tree.active_input_device_for_seat(seat).source();
-            ui.tree
-                .emit_trigger(self.picker.parts().results, pick, Some(value), source, seat);
-        }
-        if self
-            .base
+        if ui
+            .controls
             .collection(self.search)
             .is_some_and(|state| state.filter_query() != self.query)
         {
             self.refresh_assets(ui, catalog)?;
         }
         if ui.tree.layers().contains(self.panel) {
-            self.picker
-                .refresh_layout(&mut ui.tree, &mut ui.store, &mut self.base)?;
+            self.picker.refresh_layout(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.controls,
+                &mut self.skin,
+            )?;
         }
-        let _ = self.base.take_delta();
         Ok(())
     }
 
-    pub fn allows_drop(
-        &self,
-        ui: &HostedSurface,
+    pub fn semantic(
+        &mut self,
+        ui: &mut HostedSurface,
         catalog: &AssetCatalog,
-        target: NodeId,
-        payload: &DragPayload,
-        zone: DropZone,
+        request: SemanticActionRequest,
     ) -> bool {
-        self.picker
-            .allows_drop(&ui.tree, catalog, target, payload, zone)
+        ui.tree.layers().contains(self.panel)
+            && self.picker.dispatch_semantic(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.controls,
+                catalog,
+                SeatId::PRIMARY,
+                request,
+            )
     }
 
     pub fn prepare(
@@ -831,10 +865,13 @@ impl Preview {
             self.refresh_reference(ui, catalog, document)?;
         }
         if ui.tree.layers().contains(self.panel) {
-            self.picker
-                .refresh_layout(&mut ui.tree, &mut ui.store, &mut self.base)?;
+            self.picker.refresh_layout(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.controls,
+                &mut self.skin,
+            )?;
         }
-        let _ = self.base.take_delta();
         Ok(())
     }
 
@@ -851,13 +888,10 @@ impl Preview {
             if !published.is_deliverable_in(&ui.tree) {
                 continue;
             }
-            let mut action = published.action;
+            let action = published.action;
             if let UiAction::Trigger {
-                source,
-                action: id,
-                payload,
-                ..
-            } = &mut action
+                source, action: id, ..
+            } = &action
             {
                 match ui.store.action_interner().resolve(*id) {
                     Some("editor.preview_asset_open") if *source == self.trigger => {
@@ -875,56 +909,80 @@ impl Preview {
                         self.close_picker(ui);
                         continue;
                     }
-                    Some(ASSET_PICK_ACTION) if *source == self.picker.parts().search => {
-                        let Some(AuthoredEdit {
-                            phase: EditPhase::Commit,
-                            mode: EditMode::Absolute(value),
-                            ..
-                        }) = published.edit
-                        else {
-                            continue;
-                        };
-                        *payload = Some(value);
-                    }
                     _ => {}
                 }
             }
-            if let UiAction::DragDrop {
-                target,
-                payload,
-                zone,
-                ..
-            } = &action
-                && self.picker.parts().drop_target == Some(*target)
-                && !self.allows_drop(ui, catalog, *target, payload, *zone)
-            {
-                self.feedback(ui, "Drop an available Mesh asset");
-                continue;
-            }
-            let Some(request) = self.picker.request(&ui.tree, &self.base, &action) else {
+            let request = self.picker.request(&ui.tree, &ui.controls, &action);
+            let assignment = match &action {
+                UiAction::DragDrop {
+                    target,
+                    payload,
+                    zone: DropZone::Inside,
+                    ..
+                } if *target == self.trigger && payload.kind == ASSET_DRAG => {
+                    let [handle] = payload.handles.as_slice() else {
+                        self.feedback(ui, "Drop one available Mesh asset");
+                        continue;
+                    };
+                    Some(AssetAssignment::Set(AssetId(*handle)))
+                }
+                UiAction::Trigger {
+                    source,
+                    action,
+                    seat,
+                    ..
+                } if ui.store.action_interner().resolve(*action)
+                    == Some("editor.preview_result") =>
+                {
+                    let semantics_id = ui.tree.semantics_id(*source);
+                    self.picker.dispatch_semantic(
+                        &mut ui.tree,
+                        &mut ui.store,
+                        &mut ui.controls,
+                        catalog,
+                        *seat,
+                        SemanticActionRequest {
+                            target: *source,
+                            semantics_id,
+                            action: SemanticsActions::ACTIVATE,
+                            numeric: None,
+                        },
+                    );
+                    continue;
+                }
+                _ => request.map(|request| request.assignment),
+            };
+            let Some(assignment) = assignment else {
                 replays.extend(HistoryDirection::from_action(&ui.store, &action));
                 continue;
             };
             self.inspector.refresh(&document.targets);
-            match document.edit(|sink| {
-                self.inspector
-                    .assign_asset(MESH, catalog, request.assignment, sink)
-            }) {
+            match document.edit(|sink| self.inspector.assign_asset(MESH, catalog, assignment, sink))
+            {
                 Ok(receipt) => {
                     changed |= !receipt.applied.changes.is_empty();
-                    request.acknowledge(
-                        &mut ui.tree,
-                        &mut ui.store,
-                        &mut self.base,
-                        Ok(document.targets.preview.mesh_revision),
-                    );
+                    if let Some(request) = request {
+                        request.acknowledge(
+                            &mut ui.tree,
+                            &mut ui.store,
+                            &mut ui.controls,
+                            Ok(document.targets.preview.mesh_revision),
+                        );
+                    }
                     self.close_picker(ui);
                     self.feedback(ui, "");
                     self.refresh_reference(ui, catalog, document)?;
                 }
                 Err(issue) => {
                     self.feedback(ui, issue.message.as_str());
-                    request.acknowledge(&mut ui.tree, &mut ui.store, &mut self.base, Err(issue));
+                    if let Some(request) = request {
+                        request.acknowledge(
+                            &mut ui.tree,
+                            &mut ui.store,
+                            &mut ui.controls,
+                            Err(issue),
+                        );
+                    }
                 }
             }
         }
@@ -967,14 +1025,14 @@ impl Preview {
         self.picker.refresh(
             &mut ui.tree,
             &mut ui.store,
-            &mut self.base,
+            &mut ui.controls,
             &mut self.skin,
             catalog,
             &self.field,
             &self.reference,
         )?;
-        self.query = self
-            .base
+        self.query = ui
+            .controls
             .collection(self.search)
             .ok_or("Missing asset search state")?
             .filter_query()

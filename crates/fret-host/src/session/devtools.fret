@@ -1,102 +1,130 @@
 @fret(1)
-
 action pick() = "fret.devtools.pick"
+
 action close() = "fret.devtools.close"
+
 action hard_reset_state() = "fret.devtools.hard-reset-state"
+
 action apply_draft() = "fret.devtools.apply-draft"
+
 action pause_events() = "fret.devtools.pause-events"
+
 action toggle_branch() = "fret.devtools.toggle-branch"
+
 action select_element() = "fret.devtools.select-element"
-action view(String) = "fret.devtools.view"
+
+action select_view(String) = "fret.devtools.view"
+
 action toggle_pseudo(String) = "fret.devtools.toggle-pseudo"
+
 action toggle_overlay(String) = "fret.devtools.toggle-overlay"
+
 action select_path(Int) = "fret.devtools.select-path"
+
 action store_page(String) = "fret.devtools.store-page"
+
 action filter_events(String) = "fret.devtools.filter-events"
 
-@tokens {
-    panel: #171c26
-    control: #283242
-    hover: #354660
-    line: #46536a
-    ink: #eff3fa
-    accent: #a7c9ff
-    margin: #ffa761
-    border: #f5dc89
-    padding: #88df99
-    content: #85beff
-    clip: #d8a6ff
-    dirty: #ff8799
+tokens ToolsTokens as tools {
+    panel: Color = #171c26
+    control: Color = #283242
+    hover: Color = #354660
+    pressed: Color = #212c3b
+    line: Color = #46536a
+    ink: Color = #eff3fa
+    accent: Color = #a7c9ff
+    margin: Color = #ffa761
+    border: Color = #f5dc89
+    padding: Color = #88df99
+    content: Color = #85beff
+    clip: Color = #d8a6ff
+    dirty: Color = #ff8799
 }
-style (.host-tools) {
-    position: "absolute"
-    inset-right: 0px
-    inset-top: 0px
-    width: 424px
-    max-width: 100vw
-    height: 494px
-    max-height: 100vh
-    flex-direction: "column"
-    padding: 10px
-    gap: 6px
-    bg: $(panel)
-    border-width: 1
-    border-color: $(line)
-    color: $(ink)
-    font-size: 12px
+
+theme tools_light for ToolsTokens {
+    panel = #ececef
+    control = #e0e4ec
+    hover = #cdd7eb
+    pressed = #b6c4df
+    line = #6a768b
+    ink = #192238
+    accent = #214ba1
 }
-style (.tools-bar) {
-    flex-wrap: "wrap"
-    gap: 4px
-    flex-shrink: 0
+
+theme tools_high_contrast for ToolsTokens {
+    panel = #111114
+    control = #202026
+    hover = #394158
+    pressed = #4c576f
+    line = #a0a7b8
+    ink = #ffffff
+    accent = #b9d4ff
 }
-style (.tools-pane) {
-    gap: 5px
-    flex-grow: 1
-    min-height: 0px
+
+skin PanelSkin {
+    w: clamp(0dp, 100vw, 424dp)
+    h: clamp(0dp, 100vh, 494dp)
+    anchor: .top_end
+    bg: $tools.panel
+    border: { width: 1px, color: $tools.line }
+    color: $tools.ink
+    font_size: 0.75rem
 }
-style (.tools-scroll) {
-    flex-direction: "column"
-    gap: 3px
-    flex-grow: 1
-    min-height: 0px
-    scroll-axis: "vertical"
+
+skin ButtonSkin(selected: Bool = false) {
+    h: clamp(24dp, .fit, 48dp)
+    pad_x: 6dp
+    align_x: .center
+    align_y: .center
+    bg: $tools.control
+    when .hover && !.disabled { bg: $tools.hover }
+    when selected { bg: $tools.hover }
+    when .pressed && !.disabled { bg: $tools.pressed }
+    when .focus_visible { outline: { color: $tools.accent, width: 1px, offset: -1px } }
+    when .disabled { opacity: 0.45 }
 }
-style (.tools-button) {
-    height: 24px
-    padding-start: 6px
-    padding-end: 6px
-    bg: $(control)
-    color: $(ink)
-    cursor: "pointer"
-    flex-shrink: 0
+
+skin InputSkin {
+    w: .fill
+    h: clamp(25dp, .fit, 48dp)
+    pad_x: 6dp
+    bg: $tools.control
+    when .focus_visible { outline: { color: $tools.accent, width: 1px, offset: -1px } }
 }
-style (.tools-button:hover) {
-    bg: $(hover)
+
+skin PaneSkin {
+    w: .fill
+    h: 1fr
+    gap: 5dp
 }
-style (.tools-button:focus-visible) {
-    ring-color: $(accent)
-    ring-width: 1
-    ring-offset: -1
+
+skin ScrollSkin {
+    w: .fill
+    h: 1fr
+    gap: 3dp
 }
-style (.tools-button:disabled) {
-    opacity: 0.45
-    cursor: "auto"
+
+component ToolButton(
+    label: String,
+    selected: Bool = false,
+    disabled: Bool = false,
+    ...root: Props<Layout>,
+) {
+    event activate()
+
+    button(
+        w: .fit,
+        ...root,
+        skin: ButtonSkin(selected: selected),
+        a11y_label: label,
+        disabled: disabled,
+        focus_mode: .all,
+    ) as export part trigger: Skin<Paint, Typography> {
+        on click => emit self::activate()
+        text(label, color: $tools.ink, selectable: false, hit: .none)
+    }
 }
-style (.tools-input) {
-    height: 25px
-    flex-shrink: 0
-    padding-start: 6px
-    padding-end: 6px
-    bg: $(control)
-    color: $(ink)
-}
-style (.tools-line) {
-    color: $(ink)
-    wrap: false
-    text-overflow: "ellipsis"
-    flex-shrink: 0
-}
+
 struct NumericSemantics {
     value: Number
     min: Number
@@ -116,70 +144,67 @@ struct AccessibilityDetails {
 }
 
 struct ElementsModel {
-    count: Int
     selected: String?
     can_reset_state: Bool
     selected_label: String?
-    hover: Bool
-    focus_visible: Bool
-    active: Bool
-    disabled: Bool
     accessibility: AccessibilityDetails?
-    box_model: Bool
-    clips: Bool
-    dirty: Bool
-    batches: Bool
 }
 
-struct CascadeRule {
+struct StyleDependency {
     id: Int
-    property: String
-    selector: String?
-    layer: String?
-    specificity: List<Int>
-    source: Value
-    matches: Bool
-    winner: Bool
-    tokens: List<Value>
+    name: String?
+    redacted: Bool
 }
 
-struct CascadeProperty {
+struct StyleProperty {
     property: String
-    winner: Int?
-    declarations: List<CascadeRule>
+    origin: String
+    dependencies: List<StyleDependency>
 }
 
-struct CascadeModel {
-    selected: String?
+struct StyleModel {
     available: Bool
-    properties: List<CascadeProperty>
+    properties: List<StyleProperty>
+}
+
+struct StorePath {
+    id: Int
+    name: String?
+    selected: Bool
+}
+
+struct StoreSelection {
+    name: String?
+    text_editable: Bool
+}
+
+struct StoreIssue {
+    message: String
+}
+
+struct StoreModel {
+    rows: List<StorePath>
+    page: Int
+    has_previous: Bool
+    has_next: Bool
+    selected: StoreSelection?
+    issue: StoreIssue?
 }
 
 struct EventRow {
     id: Int
     category: String
     kind: String
-    surface: String?
-    detail: Value
 }
 
 struct EventsModel {
     rows: List<EventRow>
     paused: Bool
-    filter: String
-    dropped: Int
-    input_trace: List<Value>
-    layout_blame: Value
 }
 
 struct PerfCounters {
     live_nodes: Int
-    spawned: Int
-    removed: Int
-    invalidations: Int
     layout_passes: Int
-    affine_refreshes: Int
-    input_events: Int
     draw_commands: Int
     glyphs: Int
 }
@@ -192,379 +217,312 @@ struct PerfSample {
 }
 
 struct PerfModel {
-    available: Bool
-    frames: Int
     series: List<PerfSample>
     counters: PerfCounters?
 }
 
-template HostDevTools {
+extern readonly tools_theme: String = "host.devtools.theme"
+
+extern readonly tools_row_height: Length = "host.devtools.row_height"
+
+extern readonly bundle_style: StyleModel? = "host.devtools.bundle_style"
+
+export component HostDevTools() {
     state view: String = "elements"
     state elements: ElementsModel? = null
     state element_query: String = ""
-    state cascade: CascadeModel? = null
-    // The host can include any inspected store value, including textures and colors.
-    state store_model: Value = null
+    state style: StyleModel? = null
+    state store_model: StoreModel? = null
     state store_query: String = ""
     state store_draft: String = ""
     state events: EventsModel? = null
     state perf: PerfModel? = null
-    devtools_panel {
-        class: "host-tools"
-        margin-color: $(margin)
-        box-border-color: $(border)
-        padding-color: $(padding)
-        content-color: $(content)
-        clip-color: $(clip)
-        dirty-color: $(dirty)
-        batch-color: $(accent)
-        cpu-color: $(content)
-        gpu-color: $(padding)
-        row {
-            class: "tools-bar"
-            text {
-                value: "DevTools"
-                color: $(accent)
-                flex-grow: 1
-            }
-            button &pick {
-                key: "pick"
-                value: "Pick"
-                class: "tools-button"
-                on click => emit pick()
-            }
-            button &close {
-                key: "close"
-                value: "Close (F12)"
-                class: "tools-button"
-                on click => emit close()
-            }
-        }
-        row {
-            class: "tools-bar"
-            button &show_elements {
-                key: "show_elements"
-                value: "Elements"
-                class: "tools-button"
-                on click => emit view("elements")
-            }
-            button &show_cascade {
-                key: "show_cascade"
-                value: "Cascade"
-                class: "tools-button"
-                on click => emit view("cascade")
-            }
-            button &show_store {
-                key: "show_store"
-                value: "Store"
-                class: "tools-button"
-                on click => emit view("store")
-            }
-            button &show_events {
-                key: "show_events"
-                value: "Events"
-                class: "tools-button"
-                on click => emit view("events")
-            }
-            button &show_perf {
-                key: "show_perf"
-                value: "Perf"
-                class: "tools-button"
-                on click => emit view("perf")
-            }
-        }
-        col @part(elements) {
-            class: "tools-pane"
-            text_input &element_query {
-                key: "element_query"
-                class: "tools-input"
-                value <=> element_query using change
-                aria-label: "Find elements"
-                placeholder: "Find elements"
-            }
-            text {
-                value: elements.selected_label ?? "Select an element"
-                class: "tools-line"
-            }
-            row {
-                class: "tools-bar"
-                button &preview_hover {
-                    key: "preview_hover"
-                    value: "Hover"
-                    class: "tools-button"
-                    on click => emit toggle_pseudo("hover")
-                    disabled: elements.selected == null
+
+    devtools_panel(
+        skin: PanelSkin,
+        margin_color: $tools.margin,
+        box_border_color: $tools.border,
+        padding_color: $tools.padding,
+        content_color: $tools.content,
+        clip_color: $tools.clip,
+        dirty_color: $tools.dirty,
+        batch_color: $tools.accent,
+        cpu_color: $tools.content,
+        gpu_color: $tools.padding,
+    )
+        @theme(
+            apply: tools_theme == "high-contrast" ? tools_high_contrast : tools_theme == "light" ? tools_light : ToolsTokens,
+        ) {
+        col(w: .fill, h: .fill, pad: 10dp, gap: 6dp) {
+            row(w: .fill, gap: 4dp, align_y: .center) {
+                text("DevTools", w: 1fr, color: $tools.accent, selectable: false)
+                ToolButton &pick(key: "pick", label: "Pick") {
+                    on activate => emit pick()
                 }
-                button &preview_focus {
-                    key: "preview_focus"
-                    value: "Focus"
-                    class: "tools-button"
-                    on click => emit toggle_pseudo("focus-visible")
-                    disabled: elements.selected == null
-                }
-                button &preview_active {
-                    key: "preview_active"
-                    value: "Active"
-                    class: "tools-button"
-                    on click => emit toggle_pseudo("active")
-                    disabled: elements.selected == null
-                }
-                button &preview_disabled {
-                    key: "preview_disabled"
-                    value: "Disabled"
-                    class: "tools-button"
-                    on click => emit toggle_pseudo("disabled")
-                    disabled: elements.selected == null
+                ToolButton &close(key: "close", label: "Close (F12)") {
+                    on activate => emit close()
                 }
             }
-            row {
-                class: "tools-bar"
-                button &box_model {
-                    key: "box_model"
-                    value: "Box model"
-                    class: "tools-button"
-                    on click => emit toggle_overlay("box-model")
+            row(w: .fill, gap: 4dp) {
+                ToolButton &show_elements(
+                    key: "show_elements",
+                    label: "Elements",
+                    selected: view == "elements",
+                ) {
+                    on activate => emit select_view("elements")
                 }
-                button {
-                    value: "Clips"
-                    class: "tools-button"
-                    on click => emit toggle_overlay("clips")
+                ToolButton &show_style(
+                    key: "show_style",
+                    label: "Style",
+                    selected: view == "style",
+                ) {
+                    on activate => emit select_view("style")
                 }
-                button {
-                    value: "Dirty"
-                    class: "tools-button"
-                    on click => emit toggle_overlay("dirty")
+                ToolButton &show_store(
+                    key: "show_store",
+                    label: "Store",
+                    selected: view == "store",
+                ) {
+                    on activate => emit select_view("store")
                 }
-                button &batches {
-                    key: "batches"
-                    value: "Batches"
-                    class: "tools-button"
-                    on click => emit toggle_overlay("batches")
+                ToolButton &show_events(
+                    key: "show_events",
+                    label: "Events",
+                    selected: view == "events",
+                ) {
+                    on activate => emit select_view("events")
                 }
-                button &reset_state {
-                    key: "reset_state"
-                    value: "Hard Reset State"
-                    class: "tools-button"
-                    on click => emit hard_reset_state()
-                    disabled: !(elements.can_reset_state ?? false)
+                ToolButton &show_perf(key: "show_perf", label: "Perf", selected: view == "perf") {
+                    on activate => emit select_view("perf")
                 }
             }
-            host_slot &element_rows @part(element-rows) {
-                key: "element_rows"
-                class: "tools-scroll"
-                scroll-axis: "vertical"
-            }
-            scroll_view &accessibility_details @part(accessibility-details) {
-                key: "accessibility_details"
-                scroll-axis: "vertical"
-                max-height: 45%
-                flex-direction: "column"
-                flex-shrink: 0
-                if (elements.accessibility != null) {
-                    col {
-                        role: "group"
-                        aria-label: "Accessibility"
-                        gap: 3px
-                        text {
-                            value: "Accessibility"
-                            color: $(accent)
+            col(skin: PaneSkin) as part elements {
+                text_input &element_query(
+                    key: "element_query",
+                    skin: InputSkin,
+                    value <=> element_query using .change,
+                    a11y_label: "Find elements",
+                    placeholder: "Find elements",
+                )
+                text(elements?.selected_label ?? "Select an element", truncate: true)
+                row(w: .fill, gap: 4dp) {
+                    ToolButton &preview_hover(
+                        key: "preview_hover",
+                        label: "Hover",
+                        disabled: !(elements?.can_reset_state ?? false),
+                    ) {
+                        on activate => emit toggle_pseudo("hover")
+                    }
+                    ToolButton &preview_focus(
+                        key: "preview_focus",
+                        label: "Focus",
+                        disabled: !(elements?.can_reset_state ?? false),
+                    ) {
+                        on activate => emit toggle_pseudo("focus-visible")
+                    }
+                    ToolButton &preview_active(
+                        key: "preview_active",
+                        label: "Active",
+                        disabled: !(elements?.can_reset_state ?? false),
+                    ) {
+                        on activate => emit toggle_pseudo("active")
+                    }
+                    ToolButton &preview_disabled(
+                        key: "preview_disabled",
+                        label: "Disabled",
+                        disabled: !(elements?.can_reset_state ?? false),
+                    ) {
+                        on activate => emit toggle_pseudo("disabled")
+                    }
+                }
+                row(w: .fill, gap: 4dp) {
+                    ToolButton &box_model(key: "box_model", label: "Box model") {
+                        on activate => emit toggle_overlay("box-model")
+                    }
+                    ToolButton(label: "Clips") {
+                        on activate => emit toggle_overlay("clips")
+                    }
+                    ToolButton(label: "Dirty") {
+                        on activate => emit toggle_overlay("dirty")
+                    }
+                    ToolButton &batches(key: "batches", label: "Batches") {
+                        on activate => emit toggle_overlay("batches")
+                    }
+                    ToolButton &reset_state(
+                        key: "reset_state",
+                        label: "Hard Reset State",
+                        disabled: !(elements?.can_reset_state ?? false),
+                    ) {
+                        on activate => emit hard_reset_state()
+                    }
+                }
+                scroll_view(skin: ScrollSkin, axis: .y) {
+                    host_slot &element_rows(key: "element_rows", w: .fill, h: .fit)
+                        as part element_rows
+                }
+                col &accessibility_details(key: "accessibility_details", w: .fill, gap: 3dp)
+                    as part accessibility_details {
+                    if let semantics = elements?.accessibility {
+                        text("Accessibility", color: $tools.accent, selectable: false)
+                        text(f"Role: {semantics.role}", selectable: true)
+                        text(f"Label: {semantics.label ?? "None"}", selectable: true)
+                        text(f"Description: {semantics.description ?? "None"}", selectable: true)
+                        text(f"Flags: {semantics.flags ?? "None"}", selectable: true)
+                        text(f"Actions: {semantics.actions ?? "None"}", selectable: true)
+                        let value = semantics.redacted ? "Redacted" : semantics.value ?? "None"
+                        text(f"Value: {value}", selectable: true)
+                        if let numeric = semantics.numeric {
+                            text(
+                                f"Numeric: {numeric.value} (min {numeric.min}, max {numeric.max}, step {numeric.step})",
+                                selectable: true,
+                            )
                         }
-                        text {
-                            value: f"Role: {elements.accessibility.role}"
-                        }
-                        text {
-                            value: f"Label: {elements.accessibility.label ?? "None"}"
-                        }
-                        text {
-                            value: f"Description: {elements.accessibility.description ?? "None"}"
-                        }
-                        text {
-                            value: f"Flags: {elements.accessibility.flags ?? "None"}"
-                        }
-                        text {
-                            value: f"Actions: {elements.accessibility.actions ?? "None"}"
-                        }
-                        text {
-                            value: f"Value: {(elements.accessibility.redacted ?? false) ? "Redacted" : elements.accessibility.value ?? "None"}"
-                        }
-                        if (elements.accessibility.numeric != null) {
-                            text {
-                                value: f"Numeric: {elements.accessibility.numeric.value} (min {elements.accessibility.numeric.min}, max {elements.accessibility.numeric.max}, step {elements.accessibility.numeric.step})"
+                    }
+                }
+            }
+            col(skin: PaneSkin) as part style {
+                let resolved = bundle_style ?? style
+                text(
+                    (resolved?.available ?? false) ? "Resolved properties" : "Pick an authored element",
+                    selectable: false,
+                )
+                scroll_view(skin: ScrollSkin, axis: .y) {
+                    for property in (resolved?.properties ?? []) key property.property {
+                        col(w: .fill) {
+                            text(
+                                f"{property.property} / {property.origin}",
+                                color: $tools.accent,
+                                selectable: true,
+                            )
+                            for dependency in property.dependencies key dependency.id {
+                                text(
+                                    dependency.name ?? (
+                                        dependency.redacted ? "Redacted" : "Unknown path"
+                                    ),
+                                    selectable: true,
+                                )
                             }
                         }
                     }
                 }
             }
-        }
-        col @part(cascade) {
-            class: "tools-pane"
-            text {
-                value: (cascade.available ?? false) ? "Matched declarations" : "Pick an authored element"
-                class: "tools-line"
-            }
-            scroll_view {
-                class: "tools-scroll"
-                for property in (cascade.properties) key (property.property) {
-                    col {
-                        text {
-                            value: property.property
-                            color: $(accent)
-                        }
-                        for rule in (property.declarations) key (rule.id) {
-                            text {
-                                value: ((rule.winner ?? false) ? "Winner: " : "") + (rule.selector ?? "Inline") + " / " + (rule.layer ?? "default")
-                                class: "tools-line"
-                            }
+            col(skin: PaneSkin) as part store {
+                text_input &store_query(
+                    key: "store_query",
+                    skin: InputSkin,
+                    value <=> store_query using .change,
+                    a11y_label: "Find store paths",
+                    placeholder: "Find store paths",
+                )
+                scroll_view(skin: ScrollSkin, axis: .y) {
+                    for path in (store_model?.rows ?? []) key path.id {
+                        ToolButton(
+                            label: path.name ?? "Redacted path",
+                            selected: path.selected,
+                            disabled: path.name == null,
+                        ) {
+                            on activate => emit select_path(path.id)
                         }
                     }
                 }
+                row(gap: 4dp, align_y: .center) {
+                    ToolButton(label: "Previous", disabled: !(store_model?.has_previous ?? false)) {
+                        on activate => emit store_page("previous")
+                    }
+                    text(f"Page {store_model?.page ?? 1}", selectable: false)
+                    ToolButton(label: "Next", disabled: !(store_model?.has_next ?? false)) {
+                        on activate => emit store_page("next")
+                    }
+                }
+                text(store_model?.selected?.name ?? "Select a path", truncate: true)
+                text_input &store_draft(
+                    key: "store_draft",
+                    skin: InputSkin,
+                    value <=> store_draft using .change,
+                    a11y_label: "Draft value",
+                    disabled: !(store_model?.selected?.text_editable ?? false),
+                )
+                ToolButton &store_apply(
+                    key: "store_apply",
+                    label: "Apply",
+                    disabled: !(store_model?.selected?.text_editable ?? false),
+                ) {
+                    on activate => emit apply_draft()
+                }
+                text(store_model?.issue?.message ?? "", selectable: true)
             }
-        }
-        col @part(store) {
-            class: "tools-pane"
-            text_input &store_query {
-                key: "store_query"
-                class: "tools-input"
-                value <=> store_query using change
-                aria-label: "Find store paths"
-                placeholder: "Find store paths"
-            }
-            scroll_view {
-                class: "tools-scroll"
-                for path in (store_model.rows) key (path.id) {
-                    button {
-                        value: path.name
-                        class: "tools-button"
-                        on click => emit select_path(path.id)
+            col(skin: PaneSkin) as part events {
+                row(w: .fill, gap: 4dp) {
+                    ToolButton(
+                        key: "pause_events",
+                        label: (events?.paused ?? false) ? "Resume" : "Pause",
+                    ) {
+                        on activate => emit pause_events()
+                    }
+                    ToolButton(label: "All") {
+                        on activate => emit filter_events("all")
+                    }
+                    ToolButton(label: "Input") {
+                        on activate => emit filter_events("input")
+                    }
+                    ToolButton(key: "filter_routing", label: "Routing") {
+                        on activate => emit filter_events("routing")
+                    }
+                    ToolButton(label: "Actions") {
+                        on activate => emit filter_events("action")
+                    }
+                    ToolButton(label: "Edits") {
+                        on activate => emit filter_events("edit")
+                    }
+                }
+                scroll_view(skin: ScrollSkin, axis: .y) {
+                    for event in (events?.rows ?? []) key event.id {
+                        text(f"{event.category} / {event.kind}", key: "event_row", selectable: true)
                     }
                 }
             }
-            row {
-                class: "tools-bar"
-                button {
-                    value: "Previous"
-                    class: "tools-button"
-                    on click => emit store_page("previous")
-                    disabled: !(store_model.has_previous ?? false)
+            col(skin: PaneSkin) as part perf {
+                frame(w: .fill, h: 96dp, a11y: .decorative) as part perf_plot
+                if let counters = perf?.counters {
+                    text(
+                        f"{counters.live_nodes} nodes / {counters.layout_passes} layouts",
+                        selectable: true,
+                    )
+                    text(
+                        f"{counters.draw_commands} draw commands / {counters.glyphs} glyphs",
+                        selectable: true,
+                    )
                 }
-                text {
-                    value: f"Page {store_model.page}"
-                }
-                button {
-                    value: "Next"
-                    class: "tools-button"
-                    on click => emit store_page("next")
-                    disabled: !(store_model.has_next ?? false)
-                }
-            }
-            text {
-                value: store_model.selected.name ?? "Select a path"
-                class: "tools-line"
-            }
-            text_input &store_draft {
-                key: "store_draft"
-                class: "tools-input"
-                value <=> store_draft using change
-                aria-label: "Draft value"
-                disabled: !(store_model.selected.text_editable ?? false)
-            }
-            button &store_apply {
-                key: "store_apply"
-                value: "Apply"
-                class: "tools-button"
-                on click => emit apply_draft()
-                disabled: !(store_model.selected.text_editable ?? false)
-            }
-            text {
-                value: store_model.issue.message ?? ""
-                class: "tools-line"
-            }
-        }
-        col @part(events) {
-            class: "tools-pane"
-            row {
-                class: "tools-bar"
-                button {
-                    value: (events.paused ?? false) ? "Resume" : "Pause"
-                    class: "tools-button"
-                    on click => emit pause_events()
-                }
-                button {
-                    value: "All"
-                    class: "tools-button"
-                    on click => emit filter_events("all")
-                }
-                button {
-                    value: "Input"
-                    class: "tools-button"
-                    on click => emit filter_events("input")
-                }
-                button {
-                    value: "Actions"
-                    class: "tools-button"
-                    on click => emit filter_events("action")
-                }
-                button {
-                    value: "Edits"
-                    class: "tools-button"
-                    on click => emit filter_events("edit")
-                }
-            }
-            scroll_view {
-                class: "tools-scroll"
-                for event in (events.rows) key (event.id) {
-                    text {
-                        value: f"{event.category} / {event.kind}"
-                        class: "tools-line"
-                    }
-                }
-            }
-        }
-        col @part(perf) {
-            class: "tools-pane"
-            col @part(perf-plot) {
-                text {
-                    value: f"{perf.counters.live_nodes} nodes / {perf.counters.layout_passes} layouts"
-                    class: "tools-line"
-                }
-                text {
-                    value: f"{perf.counters.draw_commands} draw commands / {perf.counters.glyphs} glyphs"
-                    class: "tools-line"
-                }
-                for sample in (perf.series) key (sample.id) {
-                    text {
-                        value: f"{sample.stage} ({sample.device}) / {sample.latest_ms} ms"
-                        class: "tools-line"
+                for sample in (perf?.series ?? []) key sample.id {
+                    if let latest_ms = sample.latest_ms {
+                        text(
+                            f"{sample.stage} ({sample.device}) / {latest_ms:.2} ms",
+                            selectable: true,
+                        )
                     }
                 }
             }
         }
     }
 }
-template HostDevToolsRow {
+
+export component HostDevToolsRow() {
     state label: String = ""
     state depth: Int = 0
     state branch: Bool = false
     state expanded: Bool = false
     state selected: Bool = false
-    devtools_element {
-        height: 24px
-        row @part(item) {
-            height: 24px
-            gap: 3px
-            padding-start: min(depth, 12) * 8
-            button {
-                value: expanded ? "−" : "+"
-                class: "tools-button"
-                width: 24px
-                disabled: !branch
-                on click => emit toggle_branch()
+
+    devtools_element(w: .fill, h: tools_row_height)
+        @theme(
+            apply: tools_theme == "high-contrast" ? tools_high_contrast : tools_theme == "light" ? tools_light : ToolsTokens,
+        ) {
+        row(w: .fill, h: tools_row_height, gap: 3dp, pad_start: min(depth, 12) * 8dp) as part item {
+            ToolButton(label: expanded ? "−" : "+", w: 24dp, disabled: !branch) {
+                on activate => emit toggle_branch()
             }
-            button {
-                value: label
-                class: "tools-button"
-                flex-grow: 1
-                on click => emit select_element()
+            ToolButton(key: "inspect_node", label: label, selected: selected, w: 1fr) {
+                on activate => emit select_element()
             }
         }
     }

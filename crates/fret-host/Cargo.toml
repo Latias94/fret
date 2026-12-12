@@ -24,7 +24,7 @@ backend-wgpu = ["fret-driver/backend-wgpu", "dep:fret-wgpu", "dep:wgpu", "dep:po
 bundled-fonts = ["fret-core/bundled-fonts", "dep:ttf-noto-sans"]
 complex-scripts = ["fret-core/complex-scripts"]
 devtools = ["dep:fret-devtools"]
-hot-reload = ["dep:notify"]
+hot-reload = ["dep:kqueue", "dep:notify"]
 system-fonts = ["fret-core/system-fonts", "dep:fontique", "dep:fonttide"]
 vello = ["backend-wgpu", "fret-wgpu/vello", "fret-driver/vello"]
 
@@ -41,6 +41,7 @@ test = true
 [[example]]
 name = "live_hud"
 required-features = ["backend-wgpu", "hot-reload"]
+test = true
 
 [[example]]
 name = "phantom_hud"
@@ -49,6 +50,7 @@ required-features = ["backend-wgpu"]
 [[example]]
 name = "three_kingdoms_menu"
 required-features = ["backend-wgpu"]
+test = true
 
 [[test]]
 name = "phantom_hud"
@@ -97,6 +99,7 @@ web-sys = { version = "0.3", optional = true, features = [
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+kqueue = { version = "1.2.1", optional = true }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSEvent", "NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSValue"] }
@@ -129,9 +132,10 @@ fret-datetime = { path = "../../kits/fret-datetime" }
 fret-devtools = { workspace = true }
 fret-grid = { path = "../../kits/fret-grid" }
 fret-inspector = { workspace = true }
+fret-loader = { workspace = true }
+fret-syntax = { workspace = true }
 fret-table = { path = "../../kits/fret-table" }
-fret-test = { path = "../../kits/fret-test", default-features = false }
-fret-ui-assets = { path = "../../kits/fret-ui-assets" }
+fret-tooling = { path = "../../kits/fret-tooling" }
 png = { workspace = true }
 tempfile = "3"
 wgpu = { workspace = true, features = ["noop"] }

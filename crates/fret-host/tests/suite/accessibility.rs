@@ -8,7 +8,7 @@ use fret_core::{
     ActionId, ChangeSource, CommitPolicy, EditMode, EditPhase, NodeId, NodeKind, NodeStyle, PathId,
     UiAction, UiTree, UiValue, WriteBinding,
     behaviors::{Layer, LayerKind, PlacementTarget},
-    layout::{Length, ViewportMetrics},
+    layout::ViewportMetrics,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsNode, SemanticsNumeric},
     text::{Blob, GenericFamily, TextLayoutCache},
 };
@@ -93,13 +93,8 @@ fn replacement_chrome_preserves_pointer_focus_actions_and_accessibility() {
 @fret(1)
 
 action select() = "select"
-template TabRail {
-    button &tab {
-        key: "tab"
-        value: "Document"
-        class: "rail-tab"
-        width: 80px
-        height: 24px
+export component TabRail() {
+    button &tab(key: "tab", a11y_label: "Document", w: 80dp, h: 24dp) {
         on click => emit select()
     }
 }
@@ -112,18 +107,10 @@ template TabRail {
                 @fret(1)
 
                 action select() = "select"
-                template PanelBar {
-                    box {
-                        class: "panel-bar"
-                        padding: 12px
-                        box {
-                            class: "button-wrap"
-                            button &entry {
-                                key: "entry"
-                                value: "Document"
-                                class: "panel-entry"
-                                width: 120px
-                                height: 36px
+                export component PanelBar() {
+                    frame(pad: 12dp) {
+                        frame {
+                            button &entry(key: "entry", a11y_label: "Document", w: 120dp, h: 36dp) {
                                 on click => emit select()
                             }
                         }
@@ -177,32 +164,26 @@ template TabRail {
 #[test]
 fn property_row_custom_slot_keeps_the_control_labelled() {
     use fret_core::layout::{LayoutPass, ViewportMetrics};
-    use fret_data::asset::{
-        AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        load_blueprint,
-    };
-    use fret_ui_assets::BuiltinAssetProvider;
 
-    let source = br#"
+    let source = r#"
         @fret(1)
-        import "@fret-ui/studio/themes/light.fret"
-        import "@fret-ui/studio/components/property_row.fret"
-        template Inspector {
+        import { PropertyRow } from "@fret_ui/studio/components/property_row.fret"
+
+        export component Inspector() {
             PropertyRow(label: "Exposure") {
-                slot label { text &custom_label { key: "custom_label"; value: "EV" } }
-                slot control(label_ref) { text_input &editor { key: "editor"; labelled-by: label_ref } }
+                fill label { text &custom_label("EV", key: "custom_label") }
+                fill control(_, _, _, _) {
+                    text_input &editor(key: "editor", labelled_by: &custom_label)
+                }
             }
         }
         "#;
-    let entry = AssetUri::new("property-row-test.fret").unwrap();
-    let mut sources = MemoryAssetProvider::default();
-    sources
-        .insert(entry.as_str(), AssetBytes::Static(source))
-        .unwrap();
-    let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new()).unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &entry).unwrap() else {
-        panic!("expected ready property row blueprint");
-    };
+    let blueprint = package::compile(
+        "property-row-test.fret",
+        &[("property-row-test.fret", source)],
+        &[("studio", "fret-ui-studio")],
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = blueprint
@@ -213,7 +194,7 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
     let root = mount.root();
     let column = mount
         .live_nodes()
-        .find(|&node| mount.part(node) == Some("label-column"))
+        .find(|&node| mount.part(node) == Some("label_column"))
         .unwrap();
     let custom = tree.find_by_key(root, "custom_label").unwrap();
     let editor = tree.find_by_key(root, "editor").unwrap();
@@ -225,11 +206,11 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
     let projected = update(&mut bridge, &tree, root, &mut text);
     assert_eq!(
         node(&projected, access_id(&bridge, editor)).labelled_by(),
-        [access_id(&bridge, column)]
+        [access_id(&bridge, custom)]
     );
     assert_eq!(
-        node(&projected, access_id(&bridge, column)).label(),
-        Some("Exposure")
+        node(&projected, access_id(&bridge, custom)).value(),
+        Some("EV")
     );
 }
 
@@ -272,10 +253,14 @@ impl HostedAccessibility {
     }
 
     fn with_actions(actions: &str, body: &str) -> Self {
+        Self::with_store(actions, body, DataStore::new())
+    }
+
+    fn with_store(actions: &str, body: &str, mut store: DataStore) -> Self {
         let mut tree = UiTree::new();
-        let mut store = DataStore::new();
         let mut controls = BaseRuntime::default();
-        let source = format!("@fret(1)\n{actions}\ntemplate Surface {{ col {{ {body} }} }}");
+        let source =
+            format!("@fret(1)\n{actions}\nexport component Surface() {{ col {{ {body} }} }}");
         let mount = controls
             .mount(
                 &mut tree,
@@ -379,10 +364,9 @@ fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
     let mut surface = HostedAccessibility::with_actions(
         "action seal()",
         r#"
-        hold_button {
-            hold-duration: 250ms
+        hold_button(hold_duration: 250ms) {
             on press => emit seal()
-            box &trigger @part(trigger) { key: "trigger"; width: 100px; height: 34px; aria-label: "Seal" }
+            frame &trigger(key: "trigger", w: 100dp, h: 34dp, a11y_label: "Seal") as part trigger
         }
         "#,
     );
@@ -441,13 +425,10 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
         let mut surface = HostedAccessibility::new(&format!(
             r#"
             {kind} {{
-                text_input &editor @part(input) {{ key: "editor"; width: 160px; height: 24px; aria-label: "Tree species" }}
-                box &popup @part(content) {{
-                    key: "popup"
-                    width: 160px
-                    flex-direction: "column"
-                    text &cedar @part(option) {{ key: "cedar"; value: "Cedar"; item-key: "cedar"; height: 24px }}
-                    text &maple @part(option) {{ key: "maple"; value: "Maple"; item-key: "maple"; height: 24px }}
+                text_input &editor(key: "editor", w: 160dp, h: 24dp, a11y_label: "Tree species") as part input
+                col &popup(key: "popup", w: 160dp) as part content {{
+                    text &cedar("Cedar", key: "cedar", item_key: "cedar", h: 24dp) as part option
+                    text &maple("Maple", key: "maple", item_key: "maple", h: 24dp) as part option
                 }}
             }}
             "#,
@@ -544,15 +525,18 @@ fn native_text_replacements_commit_and_invalidate_field_feedback() {
         (Action::SetValue, "Updated", "Updated"),
         (Action::ReplaceSelectedText, " title", "Draft title"),
     ] {
-        let mut surface = HostedAccessibility::new(
+        let mut store = DataStore::new();
+        let path = store.path("title");
+        assert!(store.set(path, UiValue::from("Draft")));
+        let mut surface = HostedAccessibility::with_store(
+            "extern title: String",
             r#"
-            field &title { key: "title"; value <=> title using enter
-                text_input &editor @part(input) { key: "editor"; width: 160px; height: 28px }
+            field &title(key: "title", value <=> title using .enter) {
+                text_input &editor(key: "editor", w: 160dp, h: 28dp) as part input
             }
             "#,
+            store,
         );
-        let path = surface.ui.store.path("title");
-        assert!(surface.ui.store.set(path, UiValue::from("Draft")));
         surface.tick(0.0);
         let field = surface.node("title");
         let control = surface.ui.controls.control(field).unwrap();
@@ -593,13 +577,10 @@ fn native_number_field_set_value_commits_text_and_numeric_requests_as_edits() {
     ] {
         let mut surface = HostedAccessibility::new(
             r#"
-            field &field { key: "field"
-                box @part(input) {
-                    drag_number &number { key: "number"
-                        default-value: 1
-                        min: 0
-                        max: 10
-                        text_input &editor @part(input) { key: "editor"; width: 160px; height: 28px }
+            field &field(key: "field") {
+                frame as part input {
+                    drag_number &number(key: "number", default_value: 1, min: 0, max: 10) {
+                        text_input &editor(key: "editor", w: 160dp, h: 28dp) as part input
                     }
                 }
             }
@@ -680,21 +661,15 @@ fn native_select_click_delivers_the_closing_trigger_and_option_actions_once() {
     let mut surface = HostedAccessibility::with_actions(
         "action toggle_options()\naction pick_two()",
         r#"
-        select &select {
-            key: "select"
-            default-value: "one"
-            button &trigger @part(trigger) {
-                key: "trigger"
-                value: "Options"
-                width: 100px
-                height: 24px
+        select &select(key: "select", default_value: "one") {
+            button &trigger(key: "trigger", a11y_label: "Options", w: 100dp, h: 24dp) as part trigger {
                 on click => emit toggle_options()
             }
-            box @part(content) {
-                width: 100px
-                flex-direction: "column"
-                button @part(option) { value: "One"; item-key: "one"; height: 24px }
-                button &two @part(option) { key: "two"; value: "Two"; item-key: "two"; height: 24px; on click => emit pick_two() }
+            col(w: 100dp) as part content {
+                button(a11y_label: "One", item_key: "one", h: 24dp) as part option
+                button &two(key: "two", a11y_label: "Two", item_key: "two", h: 24dp) as part option {
+                    on click => emit pick_two()
+                }
             }
         }
         "#,
@@ -756,13 +731,12 @@ fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
     let mut surface = HostedAccessibility::with_actions(
         "action pick_two()",
         r#"
-        listbox &list {
-            default-value: "one"
-            box @part(content) {
-                width: 100px
-                flex-direction: "column"
-                button @part(option) { value: "One"; item-key: "one"; height: 24px }
-                button &two @part(option) { key: "two"; value: "Two"; item-key: "two"; height: 24px; on click => emit pick_two() }
+        listbox &list(default_value: "one") {
+            col(w: 100dp) as part content {
+                button(a11y_label: "One", item_key: "one", h: 24dp) as part option
+                button &two(key: "two", a11y_label: "Two", item_key: "two", h: 24dp) as part option {
+                    on click => emit pick_two()
+                }
             }
         }
         "#,
@@ -781,22 +755,15 @@ fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
 #[test]
 fn native_custom_palette_option_click_delivers_the_authored_action_once() {
     let mut surface = HostedAccessibility::with_actions(
-        "action pick_command(String)",
+        "action pick_command(RowKey)",
         r#"
-        command_palette &palette {
-            authored-results: true
-            button &trigger @part(trigger) { key: "trigger"; value: "Commands"; width: 100px; height: 24px }
-            box @part(content) {
-                width: 160px
-                flex-direction: "column"
-                text_input @part(input) { width: 160px; height: 24px }
-                box @part(results) {
-                    button &run @part(option) {
-                        key: "run"
-                        value: "Run"
-                        item-key: "run"
-                        on click => emit pick_command("run")
-                        height: 24px
+        command_palette &palette(authored_results: true) {
+            button &trigger(key: "trigger", a11y_label: "Commands", w: 100dp, h: 24dp) as part trigger
+            col(w: 160dp) as part content {
+                text_input(w: 160dp, h: 24dp) as part input
+                col as part results {
+                    button &run(key: "run", a11y_label: "Run", item_key: 1u64, h: 24dp) as part option {
+                        on click => emit pick_command(1u64)
                     }
                 }
             }
@@ -810,30 +777,41 @@ fn native_custom_palette_option_click_delivers_the_authored_action_once() {
     let snapshot = surface.publish();
     assert!(node(&snapshot, access_id(&surface.bridge, option)).supports_action(Action::Click));
     surface.send(option, Action::Click, None);
-    surface.assert_trigger(option, "pick_command", Some("run"));
+    let batch = surface
+        .ui
+        .publish_with_mount_deltas(&mut surface.text, [&mut surface.mount], |_, _, _, _| {})
+        .unwrap();
+    let actions: Vec<_> = batch.into_actions().collect();
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [UiAction::Trigger { source, action, payload: Some(UiValue::U64(1)), .. }]
+                if *source == option && surface.ui.store.action_interner().resolve(*action) == Some("pick_command")
+        ),
+        "{actions:?}"
+    );
 }
 
 #[test]
 fn native_show_context_menu_opens_and_relocates_the_same_menu() {
-    let mut surface = HostedAccessibility::new(
+    let mut store = DataStore::new();
+    let height = store.path("spacer_height");
+    assert!(store.set(height, 24.into()));
+    let mut surface = HostedAccessibility::with_store(
+        "extern readonly spacer_height: Int",
         r#"
-        box &spacer { key: "spacer"; height: 24px; flex-shrink: 0 }
-        context_menu {
-            width: 180px
-            height: 40px
-            box &trigger @part(trigger) { key: "trigger"; width: 180px; height: 40px; aria-label: "Scene" }
-            box &menu @part(content) {
-                key: "menu"
-                width: 110px
-                height: 32px
-                box @part(entry) { aria-label: "Rename"; width: 110px; height: 32px }
+        frame(h: 1dp * spacer_height)
+        context_menu(w: 180dp, h: 40dp) {
+            frame &trigger(key: "trigger", w: 180dp, h: 40dp, a11y_label: "Scene") as part trigger
+            frame &menu(key: "menu", w: 110dp, h: 32dp) as part content {
+                frame(a11y_label: "Rename", w: 110dp, h: 32dp) as part entry
             }
         }
         "#,
+        store,
     );
     let trigger = surface.node("trigger");
     let menu = surface.node("menu");
-    let spacer = surface.node("spacer");
     let placement = |ui: &HostedSurface| {
         let mut menus = ui
             .tree
@@ -865,13 +843,7 @@ fn native_show_context_menu_opens_and_relocates_the_same_menu() {
     surface.send(trigger, Action::ShowContextMenu, None);
     assert_eq!(placement(&surface.ui), original_anchor);
 
-    surface
-        .ui
-        .tree
-        .node_mut(spacer)
-        .unwrap()
-        .edit_style(|style| style.height = Length::Px(64.0))
-        .unwrap();
+    assert!(surface.ui.store.set(height, 64.into()));
     surface.tick(0.0);
     surface.publish();
     let new_anchor = anchor(&surface.ui);
@@ -1126,37 +1098,17 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
     @fret(1)
 
     action activate_peer() = "peer"
-    template Surface {
-        box {
-            width: 200px
-            height: 140px
-            flex-direction: "column"
-            select {
-                default-value: "One"
-                button &trigger @part(trigger) {
-                    key: "trigger"
-                    value: "Options"
-                    width: 80px
-                    height: 24px
-                }
-                box @part(content) {
-                    flex-direction: "column"
-                    button @part(option) {
-                        value: "One"
-                        item-key: "One"
-                    }
-                    button @part(option) {
-                        value: "Two"
-                        item-key: "Two"
-                    }
+    export component Surface() {
+        col(w: 200dp, h: 140dp) {
+            select(default_value: "One") {
+                button &trigger(key: "trigger", a11y_label: "Options", w: 80dp, h: 24dp) as part trigger
+                col as part content {
+                    button(a11y_label: "One", item_key: "One") as part option
+                    button(a11y_label: "Two", item_key: "Two") as part option
                 }
             }
-            button &peer {
-                key: "peer"
-                value: "Peer"
+            button &peer(key: "peer", a11y_label: "Peer", w: 80dp, h: 24dp) {
                 on click => emit activate_peer()
-                width: 80px
-                height: 24px
             }
         }
     }
@@ -1218,36 +1170,19 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
                 r#"
     @fret(1)
 
-    template Surface {
-        box {
-            scroll_bar &bar {
-                orientation: "vertical"
-                width: 140px
-                height: 100px
-                step: 40
-                scroll_view &viewport @part(viewport) {
-                    key: "viewport"
-                    width: 120px
-                    height: 100px
-                    scroll-axis: "vertical"
-                    flex-direction: "column-reverse"
-                    box {
-                        height: 200px
-                        flex-shrink: 0
-                    }
-                }
-                box @part(track) {
-                    width: 14px
-                    height: 100px
-                    box &thumb @part(thumb) {
-                        key: "thumb"
-                        width: 14px
-                        height: 12px
-                        aria-label: "Scroll"
-                    }
-                }
+    component SignedScrollBar() wraps headless::ScrollBar {
+        col(orientation: "horizontal", w: 100dp, h: 140dp, step: 40, visibility: "always") {
+            scroll_view &viewport(key: "viewport", w: 100dp, h: 120dp, axis: .x, direction: .rtl) as part viewport {
+                frame(w: 200dp, h: 100%)
+            }
+            frame(w: 100dp, h: 14dp) as part track {
+                frame &thumb(key: "thumb", w: 12dp, h: 14dp, a11y_label: "Scroll") as part thumb
             }
         }
+    }
+
+    export component Surface() {
+        SignedScrollBar()
     }
     "#,
             )
@@ -1271,13 +1206,13 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
     );
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
+    assert_eq!(ui.tree.scroll_limit(viewport), [-100.0, 0.0]);
     let first = update(&mut bridge, &ui.tree, root, &mut text);
     assert_eq!(
         node(&first, access_id(&bridge, bar)).numeric_value(),
         Some(0.0)
     );
-    assert_eq!(ui.tree.scroll_limit(viewport), [0.0, -100.0]);
-    assert!(ui.tree.set_scroll_offset(viewport, [0.0, -80.0]));
+    assert!(ui.tree.set_scroll_offset(viewport, [-80.0, 0.0]));
 
     let mut app = SemanticHost {
         claim: true,
@@ -1297,9 +1232,9 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
             request(&bridge, bar, action, None)
         ));
         assert_eq!(app.requests.pop().unwrap().numeric, Some(proposed));
-        assert_eq!(ui.tree.scroll_offset(viewport), [0.0, offset]);
+        assert_eq!(ui.tree.scroll_offset(viewport), [offset, 0.0]);
     }
-    app.scroll_before_fallback = Some((viewport, [0.0, -60.0]));
+    app.scroll_before_fallback = Some((viewport, [-60.0, 0.0]));
     assert!(ui.accessibility_action(
         SurfaceId(1),
         &mut app,
@@ -1307,7 +1242,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
         request(&bridge, bar, Action::Increment, None),
     ));
     assert_eq!(app.requests.pop().unwrap().numeric, Some(-40.0));
-    assert_eq!(ui.tree.scroll_offset(viewport), [0.0, -20.0]);
+    assert_eq!(ui.tree.scroll_offset(viewport), [-20.0, 0.0]);
 }
 
 #[test]
@@ -1398,3 +1333,5 @@ fn modal_and_focus_scope_block_every_background_semantic_request() {
     }
 }
 use super::common::test_text;
+#[path = "../../examples/support/package.rs"]
+mod package;

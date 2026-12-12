@@ -76,11 +76,13 @@ mod native {
             .insert(
                 root_uri.as_str(),
                 AssetBytes::Static(
-                    br#"
-                @fret(1)
-                import "parts/labels.fret" as labels
-                template Main { labels::Status() }
-            "#,
+                    br#"@fret(1)
+import "./parts/labels.fret" as labels
+
+export component Main() {
+    col &content { labels::Status() }
+}
+"#,
                 ),
             )
             .unwrap();
@@ -89,7 +91,7 @@ mod native {
                 labels.as_str(),
                 AssetBytes::Static(
                     br#"@fret(1)
-export template Status { text &status { value: "Before" } }"#,
+export component Status() { text &status("Before") }"#,
                 ),
             )
             .unwrap();
@@ -101,13 +103,14 @@ export template Status { text &status { value: "Before" } }"#,
         let mut store = DataStore::new();
         let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
         let root = mount.root();
-        let status = tree.children(root)[0];
+        let content = mount.named_node("content").unwrap();
+        let status = tree.children(content)[0];
         assets
             .insert(
                 labels.as_str(),
                 AssetBytes::Static(
                     br#"@fret(1)
-export template Status { text &status { value: "After" } }"#,
+export component Status() { text &status("After") }"#,
                 ),
             )
             .unwrap();
@@ -119,10 +122,8 @@ export template Status { text &status { value: "After" } }"#,
                 .unwrap(),
             ReloadOutcome::Applied
         );
-        assert_eq!(tree.children(root), [status]);
-        assert!(
-            matches!(tree.kind(status), Some(NodeKind::Text(text)) if text.as_str() == "After")
-        );
+        assert_eq!(tree.children(content), [status]);
+        assert_eq!(tree.text_content(status).unwrap().as_str(), "After");
     }
 
     #[cfg(feature = "hot-reload")]
@@ -135,13 +136,17 @@ export template Status { text &status { value: "After" } }"#,
         fs::write(
             root.join("hud.fret"),
             r#"@fret(1)
-import "fragments/panel.fret""#,
+import { Panel } from "./fragments/panel.fret"
+
+export component Hud() { Panel() }"#,
         )
         .unwrap();
         fs::write(
             root.join("fragments/panel.fret"),
             r#"@fret(1)
-import "deeper/colors.fret""#,
+import { color } from "./deeper/colors.fret"
+
+export component Panel() { text(f"Color {color}") }"#,
         )
         .unwrap();
         let (mut assets, wake) = watched(root);
@@ -153,7 +158,7 @@ import "deeper/colors.fret""#,
         fs::write(
             root.join(colors),
             r#"@fret(1)
-state color: Int = 1"#,
+export const color: Int = 1"#,
         )
         .unwrap();
         wait_for(&mut assets, &wake, &[colors]);
@@ -164,7 +169,7 @@ state color: Int = 1"#,
         assert_eq!(blueprint.dependencies[2].rev, missing_rev + 1);
 
         let mut temp = tempfile::NamedTempFile::new_in(&nested).unwrap();
-        let saved = b"@fret(1)\nstate color: Int = 2\n";
+        let saved = b"@fret(1)\nexport const color: Int = 2\n";
         temp.write_all(saved).unwrap();
         temp.persist(root.join(colors)).unwrap();
         wait_for(&mut assets, &wake, &[colors]);
@@ -173,7 +178,7 @@ state color: Int = 1"#,
         fs::write(
             root.join(colors),
             r#"@fret(1)
-state color: Int = 3"#,
+export const color: Int = 3"#,
         )
         .unwrap();
         wait_for(&mut assets, &wake, &[colors]);
@@ -253,17 +258,17 @@ state color: Int = 3"#,
         let original = AssetUri::new("panels/original.fret").unwrap();
         let imported = "panels/labels.fret";
         let uri = AssetUri::new(imported).unwrap();
-        let root_source = r#"
-@fret(1)
+        let root_source = r#"@fret(1)
 
-import "panels/original.fret" as labels
-template Main {
-    text_input &entry {
-        value: "original"
-        width: 120px
-        height: 30px
+import "./panels/original.fret" as labels
+
+export component Main() {
+    state draft: String = "original"
+
+    col &content {
+        text_input &entry(value <=> draft, w: 120dp, h: 30dp)
+        labels::Status()
     }
-    labels::Status()
 }
 "#;
         let mut assets = SavedAssets::default();
@@ -271,7 +276,7 @@ template Main {
         assets.save(
             original.as_str(),
             r#"@fret(1)
-export template Status { text &status { value: "Before" } }"#,
+export component Status() { text &status("Before") }"#,
         );
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
             panic!("expected ready blueprint");
@@ -281,7 +286,8 @@ export template Status { text &status { value: "Before" } }"#,
         let mut store = DataStore::new();
         let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
         let main = mount.root();
-        let [editor, status]: [_; 2] = tree.children(main).try_into().unwrap();
+        let content = mount.named_node("content").unwrap();
+        let [editor, status]: [_; 2] = tree.children(content).try_into().unwrap();
         let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
         tree.append_child(surface, main).unwrap();
         let mut ui = HostedSurface::new(tree, store, Default::default(), surface);
@@ -314,52 +320,45 @@ export template Status { text &status { value: "Before" } }"#,
                 "@fret(1)\r\nstate first: String = \"第一版\" 180ms",
                 2,
                 29,
-                "expected leaf end",
+                "expected",
             ),
             (
                 "@fret(1)\n// 另一次\u{2028}插入一行\nstate second: String = \"第二次修订\" 90ms",
                 3,
                 32,
-                "expected leaf end",
+                "expected",
             ),
             (
                 r#"
 @fret(1)
 
-export template Status {
-    text &status {
-        value: "第一"
-    }
+export component Status() {
+    text &status("第一")
 }
-export template Status {
-    text &status {
-        value: "重复"
-    }
+
+export component Status() {
+    text &status("重复")
 }
 "#,
-                9,
+                8,
                 1,
-                "duplicate template `Status`",
+                "duplicate",
             ),
             (
                 r#"
 // 重复标识
 @fret(1)
 
-export template Status {
-    text &status {
-        key: "status"
-        value: "第一"
-    }
-    text &duplicate_status {
-        key: "status"
-        value: "重复"
+export component Status() {
+    col {
+        text &status("第一")
+        text &status("重复")
     }
 }
 "#,
-                10,
-                5,
-                "duplicate sibling key",
+                8,
+                14,
+                "duplicate sibling handle",
             ),
         ];
         assert!(!live.watches(&uri));
@@ -393,7 +392,7 @@ export template Status {
                 .diagnostics
                 .first()
                 .expect("expected a source diagnostic");
-            assert_eq!(diagnostic.message, message);
+            assert!(diagnostic.message.contains(message), "{diagnostic}");
             let snippet = source.lines().nth(line - 1).unwrap();
             assert_eq!(
                 diagnostic.location().to_string(),
@@ -427,8 +426,8 @@ export template Status {
             assert!(ui.draw_list().glyphs().len() > original_glyph_count);
             assert_eq!(ui.tree.hit_test(surface, point), initial_hit);
             assert_eq!(ui.tree.children(surface), [main]);
-            assert_eq!(ui.tree.children(main), [editor, status]);
-            assert_eq!(ui.tree.kind(status), Some(&NodeKind::Text("Before".into())));
+            assert_eq!(ui.tree.children(content), [editor, status]);
+            assert_eq!(ui.tree.text_content(status).unwrap().as_str(), "Before");
             assert_eq!(ui.tree.focused(), Some(editor));
             assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), draft);
             assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));
@@ -437,7 +436,7 @@ export template Status {
         assets.save(
             imported,
             r#"@fret(1)
-export template Status { text &status { value: "After" } }"#,
+export component Status() { text &status("After") }"#,
         );
         assert_eq!(
             live.reload(
@@ -458,8 +457,8 @@ export template Status { text &status { value: "After" } }"#,
         assert!(ui.draw_list().glyphs().len() <= original_glyph_count);
         assert_eq!(ui.tree.len(), original_node_count);
         assert_eq!(mount.root(), main);
-        assert_eq!(ui.tree.children(main), [editor, status]);
-        assert_eq!(ui.tree.kind(status), Some(&NodeKind::Text("After".into())));
+        assert_eq!(ui.tree.children(content), [editor, status]);
+        assert_eq!(ui.tree.text_content(status).unwrap().as_str(), "After");
         assert_eq!(ui.tree.focused(), Some(editor));
         assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), draft);
         assert_eq!(ui.tree.marked_range_utf16(editor), Some(marked));

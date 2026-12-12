@@ -1333,12 +1333,14 @@ dependencies = [
  "fret-driver",
  "fret-grid",
  "fret-inspector",
+ "fret-loader",
  "fret-render",
+ "fret-syntax",
  "fret-table",
- "fret-test",
- "fret-ui-assets",
+ "fret-tooling",
  "fret-wgpu",
  "gilrs",
+ "kqueue",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1412,19 +1414,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fret-test"
-version = "0.2.0"
-dependencies = [
- "fret-base",
- "fret-core",
- "fret-data",
- "fret-render",
- "fret-tooling",
- "thiserror 2.0.21",
- "ttf-noto-sans",
-]
-
-[[package]]
 name = "fret-tooling"
 version = "0.2.0"
 dependencies = [
@@ -1444,16 +1433,6 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "toml",
-]
-
-[[package]]
-name = "fret-ui-assets"
-version = "0.2.0"
-dependencies = [
- "fret-data",
- "fret-syntax",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -274,23 +274,13 @@ fn scrollbar_gesture_is_scroll_motion_while_it_holds_the_viewport_lease() {
             fret_data::parse_blueprint(
                 r#"
                 @fret(1)
-                template Main {
-                    scroll_bar {
-                        width: 120px
-                        height: 80px
-                        orientation: "vertical"
-                        visibility: "always"
-                        scroll_view @part(viewport) {
-                            key: "viewport"
-                            width: 100px
-                            height: 80px
-                            scroll-axis: "vertical"
-                            box { width: 100px; height: 300px; flex-shrink: 0 }
+                export component Main() {
+                    scroll_bar(w: 120dp, h: 80dp, orientation: .vertical, visibility: .always) {
+                        scroll_view(key: "viewport", w: 100dp, h: 80dp) as part viewport {
+                            frame(w: 100dp, h: 300dp)
                         }
-                        box @part(track) {
-                            width: 12px
-                            height: 80px
-                            box @part(thumb) { key: "thumb"; width: 12px; height: 12px }
+                        frame(w: 12dp, h: 80dp) as part track {
+                            frame(key: "thumb", w: 12dp, h: 12dp) as part thumb
                         }
                     }
                 }

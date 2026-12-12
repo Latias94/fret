@@ -1,0 +1,23 @@
+@fret(1)
+import { AssetTile } from "@fret_ui/studio"
+
+export { studio_dark, studio_light, studio_high_contrast } from "@fret_ui/studio"
+
+extern readonly drag_kind: Int = "editor.asset_kind"
+
+export component EditorAssetTile() {
+    state asset_key: u64 = 0u64
+    state label: String = ""
+    state kind: String = ""
+
+    AssetTile(
+        asset_key: asset_key,
+        label: label,
+        kind_label: kind,
+        draggable: true,
+        drag_kind: drag_kind,
+        drag_handle: asset_key,
+        drag_effect: .link,
+        drag_preview: "self",
+    )
+}

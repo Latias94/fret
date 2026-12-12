@@ -1,6 +1,10 @@
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton, PointerId,
-    PseudoState, UiValue, behaviors::LayerKind, observe::SnapshotMode, semantics::SemanticsRole,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton, PointerId, PseudoState,
+    UiValue,
+    behaviors::LayerKind,
+    input::PointerPhase,
+    observe::SnapshotMode,
+    semantics::{SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_host::session::HostedSurface;
@@ -8,7 +12,7 @@ use fret_render::UiSurface;
 
 use super::{
     APP_SURFACE, DUAL_SURFACE, HeadlessGallery, Result, click_node, dispatch_gallery_event,
-    find_node_by_key, find_nodes_by_key, settings, step_headless,
+    find_node_by_key, settings, step_headless,
 };
 
 pub(super) fn gallery_key(key: KeyCode) -> InputEvent {
@@ -22,33 +26,103 @@ pub(super) fn required(ui: &HostedSurface, key: &str) -> Result<NodeId> {
     find_node_by_key(&ui.tree, ui.root, key).ok_or_else(|| format!("missing {key}").into())
 }
 
-pub(super) fn by_test_id(ui: &HostedSurface, key: &str) -> Result<NodeId> {
-    ui.tree
-        .snapshot(SnapshotMode::Public)
-        .nodes
-        .into_iter()
-        .find(|node| node.semantics.test_id.as_deref() == Some(key))
-        .map(|node| node.id)
-        .ok_or_else(|| format!("missing test-id {key}").into())
-}
-
 pub(super) fn select_page(
     gallery: &mut HeadlessGallery,
     ui: &mut HostedSurface,
     screen: UiSurface,
     label: &str,
 ) -> Result<()> {
-    let toolbar = required(ui, "gallery_toolbar")?;
-    let segment = find_nodes_by_key(&ui.tree, toolbar, "segment")
-        .into_iter()
-        .find(|&segment| {
-            find_node_by_key(&ui.tree, segment, "segment_caption").is_some_and(|caption| {
-                matches!(ui.tree.kind(caption), Some(NodeKind::Text(value)) if value == label)
+    let heading = match label {
+        "Workspace" => "Project workspace",
+        "Craft" => "Control craft and overlays",
+        "Collections" => "Exports and preview assets",
+        _ => return Err(format!("unknown Gallery section {label}").into()),
+    };
+    let group = by_role_label(ui, SemanticsRole::RadioGroup, "Gallery section")?;
+    let segment = ui
+        .tree
+        .children(group)
+        .iter()
+        .copied()
+        .find(|&node| {
+            ui.tree.semantic_node(node).is_some_and(|entry| {
+                entry.role == SemanticsRole::RadioButton && entry.label.as_deref() == Some(label)
             })
         })
-        .ok_or_else(|| format!("missing gallery section {label}"))?;
+        .ok_or_else(|| format!("missing {label} in Gallery section navigation"))?;
     click_node(gallery, APP_SURFACE, ui, segment, screen)?;
-    step_headless(gallery, APP_SURFACE, ui, screen)
+    step_headless(gallery, APP_SURFACE, ui, screen)?;
+    assert!(
+        ui.tree
+            .semantic_flags(segment)
+            .contains(SemanticsFlags::CHECKED),
+        "Gallery did not select {label}, open layers: {:?}",
+        ui.tree
+            .surface_layers(ui.root)
+            .map(|layer| (
+                layer.kind,
+                ui.tree
+                    .semantic_node(layer.root)
+                    .and_then(|node| node.label)
+            ))
+            .collect::<Vec<_>>()
+    );
+    let viewport = by_role_label(ui, SemanticsRole::ScrollView, "Component gallery")?;
+    let title = by_heading(ui, heading)?;
+    assert!(
+        std::iter::successors(ui.tree.parent(title), |&node| ui.tree.parent(node))
+            .any(|node| node == viewport),
+        "{heading} must be in the Gallery viewport"
+    );
+    Ok(())
+}
+
+pub(super) fn by_heading(ui: &HostedSurface, text: &str) -> Result<NodeId> {
+    ui.tree
+        .snapshot(SnapshotMode::Public)
+        .nodes
+        .into_iter()
+        .find(|node| {
+            node.semantics.role == SemanticsRole::Heading
+                && ui.tree.eligibility(node.id).is_painted()
+                && ui
+                    .tree
+                    .text_content(node.id)
+                    .is_some_and(|content| content.as_str() == text)
+        })
+        .map(|node| node.id)
+        .ok_or_else(|| format!("missing heading {text}").into())
+}
+
+pub(super) fn scroll_page(
+    gallery: &mut HeadlessGallery,
+    ui: &mut HostedSurface,
+    screen: UiSurface,
+) -> Result<()> {
+    let scroll = by_role_label(ui, SemanticsRole::ScrollView, "Component gallery")?;
+    let [_, before] = ui.tree.scroll_offset(scroll);
+    let [_, limit] = ui.tree.scroll_limit(scroll);
+    assert!(limit > 0.0, "Gallery section has no scrollable content");
+    let bounds = ui
+        .tree
+        .visual_bounds(scroll)
+        .ok_or("missing Gallery scroll bounds")?;
+    // Use the page margin so a nested scroller or value field cannot claim the wheel.
+    let point = [bounds.x + 4.0, bounds.y + bounds.height / 2.0];
+    let delta = if before < limit { 620.0 } else { -620.0 };
+    let event = PointerPhase::Wheel([0.0, delta], Default::default()).at(PointerId::Mouse, point);
+    let (response, _) = dispatch_gallery_event(gallery, APP_SURFACE, ui, event);
+    assert!(
+        response.consumed,
+        "Gallery viewport did not handle the wheel event"
+    );
+    step_headless(gallery, APP_SURFACE, ui, screen)?;
+    assert_ne!(
+        ui.tree.scroll_offset(scroll)[1],
+        before,
+        "Gallery viewport did not scroll after a wheel event"
+    );
+    Ok(())
 }
 
 pub(super) fn by_label(ui: &HostedSurface, label: &str) -> Result<NodeId> {
@@ -60,13 +134,81 @@ pub(super) fn by_role_label(
     role: SemanticsRole,
     label: &str,
 ) -> Result<NodeId> {
+    let snapshot = ui.tree.snapshot(SnapshotMode::Public);
+    snapshot
+        .nodes
+        .iter()
+        .find(|node| node.semantics.role == role && node.semantics.label.as_deref() == Some(label))
+        .map(|node| node.id)
+        .ok_or_else(|| {
+            let matches: Vec<_> = snapshot
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.semantics.label.as_deref() == Some(label)
+                        || ui
+                            .tree
+                            .text_content(node.id)
+                            .is_some_and(|text| text.as_str() == label)
+                })
+                .map(|node| {
+                    (
+                        node.id,
+                        &node.key,
+                        node.semantics.role,
+                        &node.semantics.label,
+                    )
+                })
+                .collect();
+            format!("missing {role:?} {label}, matches {matches:?}").into()
+        })
+}
+
+// Use controller ownership for parts that may still be parked in a closed layer.
+pub(super) fn part(ui: &HostedSurface, owner: NodeId, role: &'static str) -> Result<NodeId> {
+    let control = ui
+        .controls
+        .control(owner)
+        .or_else(|| ui.controls.part_owner(owner).map(|owner| owner.control))
+        .and_then(|id| ui.controls.state(id))
+        .ok_or_else(|| format!("missing controller for {owner:?}"))?;
+    control
+        .part(fret_base::PartId(role))
+        .ok_or_else(|| format!("missing {} {role} part", control.spec().tag).into())
+}
+
+pub(super) fn text_node(ui: &HostedSurface, text: &str) -> Result<NodeId> {
     ui.tree
         .snapshot(SnapshotMode::Public)
         .nodes
         .into_iter()
-        .find(|node| node.semantics.role == role && node.semantics.label.as_deref() == Some(label))
+        .find(|node| {
+            ui.tree
+                .text_content(node.id)
+                .is_some_and(|content| content.as_str() == text)
+                && ui.tree.eligibility(node.id).is_painted()
+        })
         .map(|node| node.id)
-        .ok_or_else(|| format!("missing {role:?} {label}").into())
+        .ok_or_else(|| format!("missing visible text {text:?}").into())
+}
+
+pub(super) fn descendant_with_label(
+    ui: &HostedSurface,
+    root: NodeId,
+    label: &str,
+) -> Result<NodeId> {
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if ui
+            .tree
+            .semantic_node(node)
+            .is_some_and(|entry| entry.label.as_deref() == Some(label))
+        {
+            return Ok(node);
+        }
+        nodes.extend(ui.tree.children(node).iter().rev().copied());
+    }
+    Err(format!("missing {label:?} under {root:?}").into())
 }
 
 fn modal(ui: &HostedSurface) -> Option<NodeId> {
@@ -80,6 +222,21 @@ fn modal(ui: &HostedSurface) -> Option<NodeId> {
                     .contains(PseudoState::EXITING)
         })
         .map(|layer| layer.root)
+}
+
+fn settings_editor(ui: &HostedSurface, panel: NodeId, label: &str) -> Result<NodeId> {
+    let mut nodes = vec![panel];
+    while let Some(node) = nodes.pop() {
+        if ui.tree.text_edit(node).is_some()
+            && ui.tree.semantic_node(node).is_some_and(|entry| {
+                entry.role == SemanticsRole::TextInput && entry.label.as_deref() == Some(label)
+            })
+        {
+            return Ok(node);
+        }
+        nodes.extend(ui.tree.children(node));
+    }
+    Err(format!("missing {label} settings editor").into())
 }
 
 fn check_settings_error(
@@ -132,7 +289,7 @@ fn check_settings_error(
 fn check_settings_summary(ui: &HostedSurface, project: &str, samples: &str) -> Result<()> {
     for (key, expected) in [("committed_name", project), ("committed_samples", samples)] {
         let node = required(ui, key)?;
-        let Some(NodeKind::Text(actual)) = ui.tree.kind(node) else {
+        let Some(actual) = ui.tree.text_content(node) else {
             return Err(format!("expected text at {key}").into());
         };
         assert_eq!(actual.as_str(), expected, "{key}");
@@ -161,12 +318,11 @@ pub(super) fn verify_settings(
         .store
         .find_path("showcase.settings_can_undo")
         .ok_or("missing Undo state")?;
-    let panel = required(ui, "dialog_panel")?;
-    let [name, samples]: [NodeId; 2] = find_nodes_by_key(&ui.tree, panel, "input")
-        .try_into()
-        .map_err(|_| "expected Project name and Samples")?;
-    let save = required(ui, "dialog_confirm")?;
-    let trigger = required(ui, "dialog_trigger")?;
+    let trigger = by_label(ui, "Edit project settings")?;
+    let panel = part(ui, trigger, "content")?;
+    let name = settings_editor(ui, panel, "Project name")?;
+    let samples = settings_editor(ui, panel, "Samples")?;
+    let save = descendant_with_label(ui, panel, "Save")?;
     let edit =
         |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, field, value: &str| -> Result<()> {
             click_node(gallery, surface, ui, field, screen)?;
@@ -228,7 +384,7 @@ pub(super) fn verify_settings(
     assert_eq!(edited.get("samples").and_then(UiValue::as_i64), Some(16));
     assert_eq!(ui.store.revision(path), Some(revision + 1));
     check_settings_summary(ui, "Project: Atlas Review", "Samples: 16")?;
-    let undo = by_test_id(ui, "settings-undo")?;
+    let undo = by_label(ui, "Undo settings change")?;
     click_node(gallery, surface, ui, undo, screen)?;
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.store.get(path), Some(&initial));
@@ -245,7 +401,7 @@ pub(super) fn verify_settings(
         edit(gallery, ui, samples, "32")?;
         match dismissal {
             "cancel" => {
-                let button = required(ui, "dialog_cancel")?;
+                let button = descendant_with_label(ui, panel, "Cancel")?;
                 click_node(gallery, surface, ui, button, screen)?;
             }
             "escape" => {
@@ -281,7 +437,9 @@ pub(super) fn verify_settings(
     step_headless(gallery, surface, ui, screen)?;
     let warning = required(ui, "settings_conflict")?;
     assert!(
-        matches!(ui.tree.kind(warning), Some(NodeKind::Text(message)) if message.contains("changed elsewhere"))
+        ui.tree
+            .text_content(warning)
+            .is_some_and(|message| message.as_str().contains("changed elsewhere"))
     );
     let revision = ui.store.revision(path);
     click_node(gallery, surface, ui, save, screen)?;
@@ -290,7 +448,7 @@ pub(super) fn verify_settings(
     assert_eq!(ui.store.get(path), external.as_ref());
     assert_eq!(ui.store.revision(path), revision);
     assert_eq!(ui.store.get(undo_path), Some(&false.into()));
-    let reload = by_test_id(ui, "settings-reload")?;
+    let reload = descendant_with_label(ui, panel, "Reload settings")?;
     click_node(gallery, surface, ui, reload, screen)?;
     step_headless(gallery, surface, ui, screen)?;
     assert!(required(ui, "settings_conflict").is_err());
@@ -298,7 +456,7 @@ pub(super) fn verify_settings(
         ui.tree.text_edit(samples).map(|edit| edit.draft()),
         Some("24")
     );
-    let cancel = required(ui, "dialog_cancel")?;
+    let cancel = descendant_with_label(ui, panel, "Cancel")?;
     click_node(gallery, surface, ui, cancel, screen)?;
     step_headless(gallery, surface, ui, screen)?;
 
@@ -308,7 +466,35 @@ pub(super) fn verify_settings(
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), None);
     assert_eq!(ui.store.get(undo_path), Some(&true.into()));
-    assert!(ui.tree.activate_semantic(ui.root, undo));
+    use accesskit::{Action, ActionRequest, TreeId};
+    use fret_a11y::{Accessibility, GraftTarget};
+
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let _ = bridge.update(
+        &ui.tree,
+        ui.root,
+        &mut gallery.text_cache,
+        GraftTarget {
+            tree_id: TreeId::ROOT,
+            scale: 1.0,
+        },
+    );
+    assert!(
+        ui.accessibility_action(
+            surface,
+            &mut *gallery.app,
+            &bridge,
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: bridge
+                    .published_id(undo)
+                    .ok_or("missing AccessKit Undo button")?,
+                data: None,
+            },
+        )
+    );
     // The host changes the record while the user's Undo action is still queued.
     assert!(settings::change_samples_in_host(&mut ui.store, 48));
     let external = ui.store.get(path).cloned();
@@ -330,11 +516,21 @@ fn verify_radios(
     use accesskit::{Role, Toggled, TreeId};
     use fret_a11y::{Accessibility, GraftTarget};
 
-    let group = required(ui, "radio_options")?;
-    let [draft, balanced, high, ultra]: [NodeId; 4] =
-        find_nodes_by_key(&ui.tree, group, "radio_option")
-            .try_into()
-            .map_err(|_| "expected four render quality choices")?;
+    let group = by_role_label(ui, SemanticsRole::RadioGroup, "Render quality")?;
+    let [draft, balanced, high] =
+        ["Draft", "Balanced", "High"].map(|label| descendant_with_label(ui, group, label).unwrap());
+    assert_eq!(
+        ui.tree
+            .children(group)
+            .iter()
+            .filter(|&&node| {
+                ui.tree
+                    .semantic_node(node)
+                    .is_some_and(|semantics| semantics.role == SemanticsRole::RadioButton)
+            })
+            .count(),
+        3
+    );
     let path = ui
         .store
         .find_path("gallery.render_quality")
@@ -403,7 +599,7 @@ fn verify_radios(
             .iter()
             .any(|update| Some(update.focus) == bridge.published_id(high))
     );
-    for radio in [draft, balanced, high, ultra] {
+    for radio in [draft, balanced, high] {
         let entry = published(radio).ok_or("AccessKit did not publish a radio option")?;
         assert_eq!(entry.role(), Role::RadioButton);
         assert_eq!(
@@ -424,35 +620,64 @@ pub(super) fn verify_staples(
     screen: UiSurface,
 ) -> Result<()> {
     let surface = APP_SURFACE;
-    for key in [
-        "form",
-        "text_area",
-        "separator",
-        "password_input",
-        "segment_track",
-        "radio_options",
+    for (role, label) in [
+        (SemanticsRole::Form, "Project settings"),
+        (SemanticsRole::MultilineTextInput, "Review notes"),
+        (SemanticsRole::RadioGroup, "Preview view"),
+        (SemanticsRole::RadioGroup, "Render quality"),
     ] {
-        required(ui, key)?;
+        by_role_label(ui, role, label)?;
     }
+    assert!(
+        ui.tree
+            .snapshot(SnapshotMode::Public)
+            .nodes
+            .iter()
+            .any(|node| {
+                node.semantics.role == SemanticsRole::TextInput
+                    && node.semantics.flags.contains(SemanticsFlags::SECRET)
+                    && node.semantics.labelled_by_targets().any(|label| {
+                        ui.tree
+                            .text_content(label)
+                            .is_some_and(|text| text.as_str() == "Preview password")
+                    })
+            })
+    );
+    assert!(
+        ui.tree
+            .snapshot(SnapshotMode::Public)
+            .nodes
+            .iter()
+            .any(|node| node.semantics.role == SemanticsRole::Separator)
+    );
     let click = |gallery: &mut HeadlessGallery, ui: &mut HostedSurface, node| -> Result<()> {
         let _ = ui.tree.scroll_into_view(ui.root, node);
         step_headless(gallery, surface, ui, screen)?;
         click_node(gallery, surface, ui, node, screen)?;
         step_headless(gallery, surface, ui, screen)
     };
-    let search = required(ui, "search_input")?;
+    let search = by_role_label(ui, SemanticsRole::TextInput, "Find exports")?;
+    assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
+    click(gallery, ui, search)?;
+    assert!(
+        dispatch_gallery_event(gallery, surface, ui, InputEvent::TextCommit("png".into()))
+            .0
+            .consumed
+    );
+    step_headless(gallery, surface, ui, screen)?;
     assert_eq!(
         ui.tree.text_edit(search).map(|edit| edit.draft()),
         Some("png")
     );
-    let clear = required(ui, "search_clear")?;
+    text_node(ui, "Review.png")?;
+    assert!(text_node(ui, "Draft.jpeg").is_err());
+    let clear = by_label(ui, "Clear search")?;
     click(gallery, ui, clear)?;
     assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
     assert_eq!(ui.tree.focused(), Some(search));
-    assert!(required(ui, "search_clear").is_err());
-    assert!(
-        matches!(ui.tree.kind(required(ui, "search_match_count")?), Some(NodeKind::Text(count)) if count.as_str() == "2")
-    );
+    assert!(by_label(ui, "Clear search").is_err());
+    text_node(ui, "Review.png")?;
+    text_node(ui, "Draft.jpeg")?;
     assert!(
         dispatch_gallery_event(gallery, surface, ui, InputEvent::TextCommit("jpeg".into()))
             .0
@@ -471,9 +696,8 @@ pub(super) fn verify_staples(
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(ui.tree.text_edit(search).map(|edit| edit.draft()), Some(""));
 
-    let page = required(ui, "workspace_page")?;
-    let segments = find_nodes_by_key(&ui.tree, page, "segment");
-    let overview = *segments.first().ok_or("missing segment")?;
+    let group = by_role_label(ui, SemanticsRole::RadioGroup, "Preview view")?;
+    let overview = descendant_with_label(ui, group, "Overview")?;
     click(gallery, ui, overview)?;
     assert!(ui.tree.set_focus_in(ui.root, overview));
     dispatch_gallery_event(
@@ -483,15 +707,16 @@ pub(super) fn verify_staples(
         gallery_key(KeyCode::Arrow(NavDirection::Right)),
     );
     step_headless(gallery, surface, ui, screen)?;
-    assert_eq!(
-        gallery.app.get_local_str(surface, ui, "preview_mode"),
-        Some("history")
-    );
+    let preview_mode = gallery
+        .app
+        .local_path(surface, ui, "preview_mode")
+        .ok_or("missing preview mode")?;
+    assert_eq!(ui.store.get(preview_mode), Some(&2u64.into()));
 
-    let combo = required(ui, "combobox_trigger")?;
+    let combo = by_role_label(ui, SemanticsRole::ComboBox, "Preview quality")?;
     verify_radios(gallery, ui, screen, combo)?;
     click(gallery, ui, combo)?;
-    let query = required(ui, "combobox_search")?;
+    let query = part(ui, combo, "input")?;
     assert_eq!(ui.tree.focused(), Some(query));
     dispatch_gallery_event(
         gallery,
@@ -500,7 +725,7 @@ pub(super) fn verify_staples(
         InputEvent::TextCommit("unavailable".into()),
     );
     step_headless(gallery, surface, ui, screen)?;
-    let empty = required(ui, "combobox_empty")?;
+    let empty = part(ui, combo, "empty")?;
     assert!(
         ui.tree
             .snapshot(SnapshotMode::Public)
@@ -526,15 +751,8 @@ pub(super) fn verify_staples(
             .iter()
             .any(|node| node.id == empty)
     );
-    let popup = required(ui, "combobox_popup")?;
-    let high = find_nodes_by_key(&ui.tree, popup, "combobox_option")
-        .into_iter()
-        .find(|&option| {
-            ui.tree
-                .semantic_node(option)
-                .is_some_and(|node| node.label.as_deref() == Some("High"))
-        })
-        .ok_or("missing High combobox option")?;
+    let popup = part(ui, combo, "content")?;
+    let high = descendant_with_label(ui, popup, "High")?;
     assert!(
         dispatch_gallery_event(
             gallery,
@@ -554,10 +772,11 @@ pub(super) fn verify_staples(
     );
     dispatch_gallery_event(gallery, surface, ui, gallery_key(KeyCode::Enter));
     step_headless(gallery, surface, ui, screen)?;
-    assert_eq!(
-        gallery.app.get_local_str(surface, ui, "asset_choice"),
-        Some("High")
-    );
+    let asset_choice = gallery
+        .app
+        .local_path(surface, ui, "asset_choice")
+        .ok_or("missing asset choice")?;
+    assert_eq!(ui.store.get(asset_choice), Some(&3u64.into()));
     assert_eq!(ui.tree.layer_surface(popup), None);
 
     let trigger = by_label(ui, "Clear notes")?;
@@ -572,7 +791,11 @@ pub(super) fn verify_staples(
     );
     click(gallery, ui, trigger)?;
     assert!(modal(ui).is_some());
-    let confirm = required(ui, "confirm_dialog_confirm")?;
+    let confirm = descendant_with_label(
+        ui,
+        modal(ui).ok_or("missing confirmation dialog")?,
+        "Clear notes",
+    )?;
     click(gallery, ui, confirm)?;
     assert_eq!(modal(ui), None);
     assert_eq!(
@@ -580,19 +803,9 @@ pub(super) fn verify_staples(
         Some("")
     );
 
-    select_page(gallery, ui, screen, "Craft & Overlays")?;
-    let craft = required(ui, "craft_page")?;
-    let transfer = find_nodes_by_key(&ui.tree, craft, "switch")
-        .into_iter()
-        .find(|&node| {
-            ui.tree
-                .find_by_key(node, "switch_label")
-                .and_then(|label| ui.tree.kind(label))
-                .is_some_and(
-                    |kind| matches!(kind, NodeKind::Text(text) if text == "Show transfer activity"),
-                )
-        })
-        .ok_or("missing transfer activity switch trigger")?;
+    select_page(gallery, ui, screen, "Craft")?;
+    let transfer = by_role_label(ui, SemanticsRole::Switch, "Show transfer activity")?;
+    assert_eq!(part(ui, transfer, "trigger")?, transfer);
     click(gallery, ui, transfer)?;
     by_role_label(ui, SemanticsRole::Status, "Preparing preview")?;
     click(gallery, ui, transfer)?;

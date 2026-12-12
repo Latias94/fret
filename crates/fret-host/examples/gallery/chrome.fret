@@ -1,80 +1,137 @@
 @fret(1)
+import { AppDensityTokens, AppTokens } from "@fret_ui/app"
 
-import { Button, ButtonVariant } from "@fret-ui/app/components/button.fret"
-import "@fret-ui/app/themes/light.fret" as app
 extern readonly status: String? = "showcase.status"
-extern readonly current_theme: String? = "showcase.theme"
+
+export(package) extern readonly current_theme: String? = "showcase.theme"
+
 action change_view(String) = "showcase.view"
+
 action change_direction() = "showcase.dir"
+
 action change_theme(String) = "showcase.theme"
-style (.showcase-bar) {
-    width: 100%
-    min-height: 48px
-    flex-shrink: 0
-    align-items: "center"
-    justify-content: "space-between"
-    gap: $(app::space.sm)
-    padding: $(app::space.sm)
-    padding-start: $(app::space.lg)
-    padding-end: $(app::space.lg)
-    bg: $(app::surface.raised)
-    border-bottom-width: 1
-    border-color: $(app::border.subtle)
+
+skin ShowcaseButtonSkin(selected: Bool, highlighted: Bool) {
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.sm
+    text_style: $AppTokens.font.body
+    font_size: $AppTokens.font.size_sm
+    font_weight: 500
+    color: $AppTokens.text.primary
+    bg: highlighted ? $AppTokens.surface.elevated : #00000000
+    border: {
+        width: 1px,
+        color: selected ? $AppTokens.accent.selection : highlighted ? $AppTokens.border.default : #00000000,
+    }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover { bg: $AppTokens.surface.hover }
+    when .pressed {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .focus_visible { outline: { width: 2px, offset: 2px, color: $AppTokens.border.focus } }
 }
-style (.showcase-group) {
-    align-items: "center"
-    gap: $(app::space.xs)
+
+component ShowcaseButton(
+    label: String,
+    test_id: String,
+    selected: Bool = false,
+    highlighted: Bool = false,
+) wraps headless::Button {
+    event activate()
+    row(
+        w: .fit,
+        align_x: .center,
+        align_y: .center,
+        skin: ShowcaseButtonSkin(selected: selected, highlighted: highlighted),
+        a11y_label: label,
+        selected: selected,
+        test_id: test_id,
+    ) as export part trigger: Skin<Paint, Typography> {
+        on press => emit self::activate()
+        text(label, selectable: false)
+    }
 }
-style (.showcase-status) {
-    width: 0px
-    min-width: 0px
-    flex-grow: 1
-    color: $(app::text.muted)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-sm)
-    wrap: false
-    text-overflow: "ellipsis"
-    text-align: "end"
-}
-export template ShowcaseBar {
-    param view: "app" | "studio" | "dual" | "story"
-    row &showcase_bar {
-        key: "showcase_bar"
-        class: "showcase-bar"
-        row {
-            class: "showcase-group"
-            role: "navigation"
-            aria-label: "Registry view"
-            Button &nav_app(test_id: "nav-app", size: Sm, label: "App", selected: view == "app", variant: view == "app" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
+
+export component ShowcaseBar(view: String) {
+    row &showcase_bar(
+        key: "showcase_bar",
+        w: .fill,
+        h: clamp(48dp, .fit, .unbounded),
+        align_y: .center,
+        gap: $AppTokens.space.sm,
+        pad_y: $AppTokens.space.sm,
+        pad_x: $AppTokens.space.lg,
+        bg: $AppTokens.surface.raised,
+        border_bottom: { width: 1dp, color: $AppTokens.border.subtle },
+    ) {
+        row(
+            align_y: .center,
+            gap: $AppTokens.space.xs,
+            role: .navigation,
+            a11y_label: "Registry view",
+        ) {
+            ShowcaseButton(
+                test_id: "nav-app",
+                label: "App",
+                selected: view == "app",
+                highlighted: view == "app",
+            ) {
                 on activate => emit change_view("app")
             }
-            Button &nav_studio(test_id: "nav-studio", size: Sm, label: "Studio", selected: view == "studio", variant: view == "studio" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
+            ShowcaseButton(
+                test_id: "nav-studio",
+                label: "Studio",
+                selected: view == "studio",
+                highlighted: view == "studio",
+            ) {
                 on activate => emit change_view("studio")
             }
-            Button &nav_dual(test_id: "nav-dual", size: Sm, label: "Dual", selected: view == "dual", variant: view == "dual" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
+            ShowcaseButton(
+                test_id: "nav-dual",
+                label: "Dual",
+                selected: view == "dual",
+                highlighted: view == "dual",
+            ) {
                 on activate => emit change_view("dual")
             }
         }
-        text &showcase_status {
-            class: "showcase-status"
-            value: status ?? ""
-            role: "status"
-            aria-live: "polite"
-        }
-        row {
-            class: "showcase-group"
-            role: "group"
-            aria-label: "Appearance"
-            Button &dir_toggle(test_id: "dir-toggle", size: Sm, label: $(locale.dir) == "rtl" ? "RTL" : "LTR", variant: Ghost) {
+        text &showcase_status(
+            status ?? "",
+            w: 1fr,
+            text_align: .end,
+            font_size: $AppTokens.font.size_sm,
+            color: $AppTokens.text.muted,
+            truncate: true,
+            selectable: false,
+            role: .status,
+            aria_live: .polite,
+        )
+        row(align_y: .center, gap: $AppTokens.space.xs, role: .group, a11y_label: "Appearance") {
+            ShowcaseButton(test_id: "dir-toggle", label: $view.is_rtl ? "RTL" : "LTR") {
                 on activate => emit change_direction()
             }
-            Button &theme_dark(test_id: "theme-dark", size: Sm, label: "Dark", variant: current_theme == "dark" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
+            ShowcaseButton(
+                test_id: "theme-dark",
+                label: "Dark",
+                highlighted: current_theme == "dark",
+            ) {
                 on activate => emit change_theme("dark")
             }
-            Button &theme_light(test_id: "theme-light", size: Sm, label: "Light", variant: current_theme == "light" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
+            ShowcaseButton(
+                test_id: "theme-light",
+                label: "Light",
+                highlighted: current_theme == "light",
+            ) {
                 on activate => emit change_theme("light")
             }
-            Button &theme_hc(test_id: "theme-hc", size: Sm, label: "High contrast", variant: current_theme == "high-contrast" ? ButtonVariant::Secondary : ButtonVariant::Ghost) {
+            ShowcaseButton(
+                test_id: "theme-hc",
+                label: "High contrast",
+                highlighted: current_theme == "high-contrast",
+            ) {
                 on activate => emit change_theme("high-contrast")
             }
         }

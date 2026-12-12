@@ -1,22 +1,57 @@
 mod acceptance;
 mod gpu;
 mod hud;
+mod sources;
 mod window;
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fret_data::asset::{
-    AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
-};
-use fret_data::{BlueprintError, UiBlueprint};
+use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, PackageRoots};
 use fret_host::hot_reload::FsAssetProvider;
 
 use gpu::{Gpu, ShaderChange};
-use hud::{BLUEPRINT, FONT_FILES, Hud, RESOURCE_DIR, SHADER};
+use hud::{FONT_FILES, Hud, RESOURCE_DIR, SHADER};
+use sources::{BlueprintSources, HudBlueprint};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const THEMED_HUD: &str = "themed_hud.fret";
+
+struct HudAssets<'a>(&'a mut dyn AssetProvider);
+
+impl AssetProvider for HudAssets<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        self.0.package_roots()
+    }
+
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.0.supports_scheme(scheme)
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if uri == THEMED_HUD {
+            return AssetStatus::Ready {
+                bytes: AssetBytes::Static(include_bytes!("themed_hud.fret")),
+                rev: 1,
+            };
+        }
+        self.0.fetch(uri)
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        if uri == THEMED_HUD {
+            return Some(1);
+        }
+        self.0.revision(uri)
+    }
+
+    fn release(&mut self, uri: &AssetUri) {
+        if uri.as_str() != THEMED_HUD {
+            self.0.release(uri);
+        }
+    }
+}
 
 fn examples_dir() -> PathBuf {
     std::env::var_os("FRET_EXAMPLES_DIR").map_or_else(
@@ -36,86 +71,21 @@ struct Changes {
 #[derive(Debug)]
 struct Reload {
     elapsed: Duration,
+    source_time: Duration,
+    mount_time: Duration,
     shader: Option<ShaderChange>,
 }
 
-struct BlueprintSources {
-    root: AssetUri,
-    mounted: BTreeSet<AssetUri>,
-    candidate: BTreeSet<AssetUri>,
-}
-
-impl BlueprintSources {
-    fn new(root: AssetUri, blueprint: &UiBlueprint) -> Self {
-        Self {
-            root,
-            mounted: blueprint
-                .dependencies
-                .iter()
-                .map(|dep| dep.uri.clone())
-                .collect(),
-            candidate: BTreeSet::new(),
-        }
-    }
-
-    fn load(
-        &mut self,
-        assets: &mut dyn AssetProvider,
-    ) -> std::result::Result<LoadOutcome, BlueprintError> {
-        let mut attempt = WatchAttempt {
-            assets,
-            uris: BTreeSet::new(),
-        };
-        let result = load_blueprint(&mut attempt, &self.root);
-        for uri in self.candidate.difference(&attempt.uris) {
-            if !self.mounted.contains(uri) {
-                attempt.assets.release(uri);
-            }
-        }
-        self.candidate = attempt.uris;
-        result
-    }
-
-    fn contains(&self, uri: &AssetUri) -> bool {
-        self.mounted.contains(uri) || self.candidate.contains(uri)
-    }
-
-    fn commit(&mut self, assets: &mut dyn AssetProvider) {
-        for uri in self.mounted.difference(&self.candidate) {
-            assets.release(uri);
-        }
-        self.mounted = std::mem::take(&mut self.candidate);
-    }
-}
-
-// Track attempted fetches even when a source error stops the graph walk.
-struct WatchAttempt<'a> {
-    assets: &'a mut dyn AssetProvider,
-    uris: BTreeSet<AssetUri>,
-}
-
-impl AssetProvider for WatchAttempt<'_> {
-    fn package_roots(&self) -> &PackageRoots {
-        self.assets.package_roots()
-    }
-
-    fn supports_scheme(&self, scheme: &str) -> bool {
-        self.assets.supports_scheme(scheme)
-    }
-
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if let Ok(uri) = self.package_roots().resolve(uri) {
-            self.uris.insert(uri);
-        }
-        match self.assets.fetch(uri) {
-            AssetStatus::NotFound => AssetStatus::Pending,
-            status => status,
-        }
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        self.assets.revision(uri)
-    }
+fn initial_blueprint(
+    assets: &mut dyn AssetProvider,
+    atlas: &AssetBytes,
+) -> Result<(BlueprintSources, HudBlueprint)> {
+    let mut sources = BlueprintSources::new(AssetUri::new(THEMED_HUD)?);
+    let blueprint = sources
+        .load(&mut HudAssets(assets), Some(atlas))?
+        .ok_or("HUD source imports are pending")?;
+    sources.commit(assets);
+    Ok((sources, blueprint))
 }
 
 struct Live {
@@ -123,27 +93,29 @@ struct Live {
     gpu: Gpu,
     assets: FsAssetProvider,
     sources: BlueprintSources,
+    atlas_bytes: AssetBytes,
     pending: Changes,
 }
 
 impl Live {
     fn new(mut gpu: Gpu, root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self> {
-        let mut assets = FsAssetProvider::with_wakeup(root, wake)?;
-        let blueprint = hud::blueprint(&mut assets)?;
-        let sources = BlueprintSources::new(AssetUri::new(BLUEPRINT)?, &blueprint);
+        let mut assets = FsAssetProvider::with_atomic_save_wakeup(root, wake)?;
         let text = hud::fonts(&mut assets)?;
         let (sprite, page) = hud::atlas(&mut assets)?;
+        let atlas_bytes = hud::read_asset(&mut assets, page.image.as_str())?;
+        let (sources, blueprint) = initial_blueprint(&mut assets, &atlas_bytes)?;
         let shader = gpu.prepare_shader(&mut assets)?;
-        let view = gpu.load_page(&mut assets, page)?;
+        let view = gpu.prepare_page(page, atlas_bytes.clone(), sprite.frame)?;
         let (material, glow) = gpu.install_shader(shader);
         gpu.install_page(sprite.texture, view)?;
         let mut hud = Hud::new(blueprint, text, material, sprite)?;
-        hud.set_glow(glow);
+        hud.set_material(material, glow);
         Ok(Self {
             hud,
             gpu,
             assets,
             sources,
+            atlas_bytes,
             pending: Changes::default(),
         })
     }
@@ -176,17 +148,30 @@ impl Live {
             return Ok(None);
         }
 
-        let blueprint = if self.pending.blueprint {
-            match self.sources.load(&mut self.assets)? {
-                LoadOutcome::Ready(blueprint) => {
-                    hud::validate_blueprint(&blueprint)?;
-                    Some(blueprint)
-                }
-                LoadOutcome::Pending { .. } => return Ok(None),
-            }
+        let atlas = if self.pending.atlas {
+            let (sprite, page) = hud::atlas(&mut self.assets)?;
+            let bytes = hud::read_asset(&mut self.assets, page.image.as_str())?;
+            let view = self.gpu.prepare_page(page, bytes.clone(), sprite.frame)?;
+            Some((sprite, view, bytes))
         } else {
             None
         };
+        let source_start = Instant::now();
+        let blueprint = if self.pending.blueprint {
+            let atlas_bytes = atlas
+                .as_ref()
+                .map_or(&self.atlas_bytes, |(_, _, bytes)| bytes);
+            let Some(blueprint) = self
+                .sources
+                .load(&mut HudAssets(&mut self.assets), Some(atlas_bytes))?
+            else {
+                return Ok(None);
+            };
+            Some(blueprint)
+        } else {
+            None
+        };
+        let source_time = source_start.elapsed();
         let shader = self
             .pending
             .shader
@@ -197,35 +182,33 @@ impl Live {
             .fonts
             .then(|| hud::fonts(&mut self.assets))
             .transpose()?;
-        let atlas = if self.pending.atlas {
-            let (sprite, page) = hud::atlas(&mut self.assets)?;
-            let view = self.gpu.load_page(&mut self.assets, page)?;
-            Some((sprite, view))
-        } else {
-            None
-        };
 
         // Patch validates before touching the tree. Publish prepared resources only after it succeeds.
+        let mount_start = Instant::now();
         if let Some(blueprint) = blueprint {
             self.hud.patch(blueprint)?;
             self.sources.commit(&mut self.assets);
         }
+        let mount_time = mount_start.elapsed();
         let shader = shader.map(|shader| {
             let change = shader.change();
-            let (_, glow) = self.gpu.install_shader(shader);
-            self.hud.set_glow(glow);
+            let (material, glow) = self.gpu.install_shader(shader);
+            self.hud.set_material(material, glow);
             change
         });
         if let Some(fonts) = fonts {
             self.hud.set_fonts(fonts);
         }
-        if let Some((sprite, view)) = atlas {
+        if let Some((sprite, view, bytes)) = atlas {
             self.gpu.install_page(sprite.texture, view)?;
             self.hud.set_sprite(sprite);
+            self.atlas_bytes = bytes;
         }
         self.pending = Changes::default();
         Ok(Some(Reload {
             elapsed: start.elapsed(),
+            source_time,
+            mount_time,
             shader,
         }))
     }
@@ -250,15 +233,22 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn authored_hud_routes_gamepad_and_devtools_without_a_window() -> Result<()> {
+        acceptance::input_only(&examples_dir())
+    }
+
     #[derive(Default)]
     struct Sources {
-        content: BTreeMap<&'static str, &'static str>,
+        content: BTreeMap<&'static str, (&'static str, u64)>,
+        revision: u64,
         released: Vec<AssetUri>,
     }
 
     impl Sources {
         fn set(&mut self, uri: &'static str, source: &'static str) {
-            self.content.insert(uri, source);
+            self.revision += 1;
+            self.content.insert(uri, (source, self.revision));
         }
     }
 
@@ -266,9 +256,9 @@ mod tests {
         fn fetch(&mut self, uri: &str) -> AssetStatus {
             self.content
                 .get(uri)
-                .map_or(AssetStatus::NotFound, |source| AssetStatus::Ready {
+                .map_or(AssetStatus::NotFound, |&(source, rev)| AssetStatus::Ready {
                     bytes: AssetBytes::Static(source.as_bytes()),
-                    rev: 1,
+                    rev,
                 })
         }
 
@@ -289,32 +279,35 @@ mod tests {
         let replacement = AssetUri::new("lib/current.fret").unwrap();
         let leaf = AssetUri::new("lib/nested.fret").unwrap();
         let mut assets = Sources::default();
-        assets.content.extend([
+        for (uri, source) in [
             (
                 "hud.fret",
                 r#"@fret(1)
-import "old.fret" as one; import "old.fret" as two"#,
+import "./old.fret" as one
+import "./old.fret" as two
+
+export component PlayerHud() { text(f"{one::size} {two::size}") }"#,
             ),
             (
                 "old.fret",
                 r#"@fret(1)
-@tokens { size: 5 }"#,
+export const size: Int = 5"#,
             ),
-        ]);
-        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root).unwrap() else {
-            panic!("expected the original blueprint");
-        };
-        let mut sources = BlueprintSources::new(root, &blueprint);
+        ] {
+            assets.set(uri, source);
+        }
+        let mut sources = BlueprintSources::new(root);
+        assert!(sources.load(&mut assets, None).unwrap().is_some());
+        sources.commit(&mut assets);
 
         assets.set(
             "hud.fret",
             r#"@fret(1)
-import "abandoned.fret""#,
+import { HudPanel } from "./abandoned.fret"
+
+export component PlayerHud() { HudPanel() }"#,
         );
-        assert!(matches!(
-            sources.load(&mut assets).unwrap(),
-            LoadOutcome::Pending { uris, .. } if uris == std::slice::from_ref(&abandoned)
-        ));
+        assert!(sources.load(&mut assets, None).unwrap().is_none());
         assert!(sources.contains(&abandoned));
         assert!(sources.contains(&old));
         assert!(assets.released.is_empty());
@@ -322,10 +315,12 @@ import "abandoned.fret""#,
         assets.set(
             "hud.fret",
             r#"@fret(1)
-import "lib/current.fret""#,
+import { HudPanel } from "./lib/current.fret"
+
+export component PlayerHud() { HudPanel() }"#,
         );
-        assets.set("lib/current.fret", "@fret(1)\ntemplate Broken {");
-        assert!(sources.load(&mut assets).is_err());
+        assets.set("lib/current.fret", "@fret(1)\nexport component Broken() {");
+        assert!(sources.load(&mut assets, None).is_err());
         assert!(sources.contains(&replacement));
         assert!(!sources.contains(&abandoned));
         assert!(sources.contains(&old));
@@ -334,26 +329,19 @@ import "lib/current.fret""#,
         assets.set(
             "lib/current.fret",
             r#"@fret(1)
-import "nested.fret""#,
+export import { HudPanel } from "./nested.fret""#,
         );
-        assert!(matches!(
-            sources.load(&mut assets).unwrap(),
-            LoadOutcome::Pending { uris, dependencies }
-                if uris == std::slice::from_ref(&leaf)
-                    && dependencies.iter().any(|dep| dep.uri == replacement)
-        ));
+        assert!(sources.load(&mut assets, None).unwrap().is_none());
+        assert!(sources.contains(&replacement));
         assert!(sources.contains(&leaf));
         assert!(sources.contains(&old));
 
         assets.set(
             "lib/nested.fret",
             r#"@fret(1)
-template PlayerHud { }"#,
+export component HudPanel() { frame }"#,
         );
-        assert!(matches!(
-            sources.load(&mut assets).unwrap(),
-            LoadOutcome::Ready(_)
-        ));
+        assert!(sources.load(&mut assets, None).unwrap().is_some());
         assert_eq!(assets.released, std::slice::from_ref(&abandoned));
         sources.commit(&mut assets);
         assert!(!sources.contains(&old));

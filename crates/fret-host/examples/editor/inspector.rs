@@ -11,6 +11,8 @@ use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, UiBlueprint, WriterAuthority,
     frame::PublishedAction,
     patch::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint},
+    runtime::BundleMaterialBinding,
+    schema::{UniformDescriptor, UniformType},
 };
 use fret_host::session::HostedSurface;
 use fret_inspector::{
@@ -19,31 +21,23 @@ use fret_inspector::{
     asset::ASSET_PICKER_TAG,
     color::{
         ColorEdit, ColorEditKind, ColorPicker, ColorPickerController, ColorPickerEvent,
-        ColorPickerParts, EyedropperRequest,
+        EyedropperRequest,
     },
 };
-use fret_render::Color;
+use fret_render::{Color, MaterialId};
 
 use super::{
     Result,
     model::{DOCUMENT, Document, SIZE, SIZE_SOFT_LIMITS},
 };
 
-const COLOR_TAG: &str = "hdr_color_picker";
 const NUMBER_INPUT: PartId = PartId("input");
+const COLOR_MATERIAL_PATH: &str = "editor.color_plane_material";
 
 pub(super) fn compile_skin(
     skin: UiBlueprint,
 ) -> std::result::Result<Arc<CompiledModule>, BlueprintError> {
-    let tags = [
-        CONTROL_TAGS,
-        &[
-            InspectorParts::TAG_SPEC,
-            ColorPickerParts::tag(COLOR_TAG),
-            ASSET_PICKER_TAG,
-        ],
-    ]
-    .concat();
+    let tags = [CONTROL_TAGS, &[InspectorParts::TAG_SPEC, ASSET_PICKER_TAG]].concat();
     skin.compile(&tags)
 }
 
@@ -55,6 +49,7 @@ pub(super) struct WorkbenchInspector {
     color: Option<ColorBinding>,
     previous_picker: Option<ColorPicker>,
     sampling_press: Option<(PointerId, EyedropperRequest)>,
+    material: BundleMaterialBinding,
 }
 
 struct ColorBinding {
@@ -76,16 +71,32 @@ impl WorkbenchInspector {
         document: &Document,
         selected: &[TargetId],
     ) -> Result<Self> {
-        let mount = compile_skin(skin)?.mount(
-            &mut ui.tree,
-            &mut ui.store,
-            "studio::PropertyInspector",
-            MountOptions {
-                track_changes: true,
-                environment: EnvironmentScope::Shared(ui.root),
-                ..Default::default()
-            },
-        )?;
+        let material_path = ui.store.path(COLOR_MATERIAL_PATH);
+        let _ = ui.store.set(material_path, 0.into());
+        let uniforms = [
+            ("mode", UniformType::Float, 0),
+            ("hue", UniformType::Float, 4),
+            ("linear", UniformType::Vec4, 16),
+        ]
+        .map(|(name, kind, offset)| UniformDescriptor {
+            name: name.into(),
+            kind,
+            offset,
+            required: true,
+            semantic: None,
+            default: None,
+        });
+        let material = BundleMaterialBinding::new("editor.color_plane", material_path, &uniforms)?;
+        let rows = ui.store.path("editor.inspector_rows");
+        let _ = ui.store.set(rows, UiValue::List(Default::default()));
+        let module = compile_skin(skin)?;
+        let mount = MountOptions {
+            track_changes: true,
+            environment: EnvironmentScope::Shared(ui.root),
+            ..Default::default()
+        }
+        .with_materials(vec![material.clone()])
+        .mount(&module, &mut ui.tree, &mut ui.store, "PropertyInspector")?;
         let mount_root = mount.root();
         ui.tree.node_mut(mount_root)?.edit_style(|style| {
             style.width = Length::Percent(100.0);
@@ -116,6 +127,7 @@ impl WorkbenchInspector {
             color: None,
             previous_picker: None,
             sampling_press: None,
+            material,
         };
         inspector.set_selection(ui, document, selected)?;
         Ok(inspector)
@@ -123,6 +135,17 @@ impl WorkbenchInspector {
 
     pub fn skin_mount(&mut self) -> &mut MountedBlueprint {
         &mut self.mount
+    }
+
+    pub fn publish_material(&self, store: &mut DataStore, id: MaterialId) -> Result<()> {
+        let path = store.path(COLOR_MATERIAL_PATH);
+        if store.get(path).and_then(UiValue::as_i64) != Some(i64::from(id.0)) {
+            let generation = store
+                .material_registry_mut()
+                .register(id, self.material.layout().clone())?;
+            store.set_registered_material(path, id, generation)?;
+        }
+        Ok(())
     }
 
     pub fn retire_closed_color(&mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -155,7 +178,7 @@ impl WorkbenchInspector {
 
     pub fn refresh(&mut self, ui: &mut HostedSurface, document: &Document) -> Result<()> {
         self.import_targets(ui, document)?;
-        self.publish(ui)?;
+        self.publish(ui, document)?;
         self.flush(ui)
     }
 
@@ -299,7 +322,10 @@ impl WorkbenchInspector {
             && control.accepted_value() == &UiValue::Null
             && control.draft_phase() == Some(DraftPhase::Editing)
             && let Some(input) = control.part(NUMBER_INPUT)
-            && matches!(ui.tree.kind(input), Some(NodeKind::Text(text)) if !text.is_empty())
+            && ui
+                .tree
+                .text_content(input)
+                .is_some_and(|text| !text.as_str().is_empty())
         {
             ui.tree.node_mut(input)?.set_text("")?;
         }
@@ -398,7 +424,7 @@ impl WorkbenchInspector {
                     false
                 }
             };
-            self.publish(ui)?;
+            self.publish(ui, document)?;
             if applied
                 && let Some((key, path)) = receipt
                 && let (Some(canonical), Some(revision)) = (
@@ -451,20 +477,7 @@ impl WorkbenchInspector {
         self.controller.refresh(&document.targets);
         self.controller
             .sync_command_context(&mut ui.tree, self.parts.root(), &document.targets);
-        let caps = self
-            .controller
-            .view()
-            .sections
-            .iter()
-            .flat_map(|section| &section.fields)
-            .fold(BTreeMap::new(), |mut caps, field| {
-                add_numeric_caps(&mut caps, field, &self.controller, document);
-                caps
-            });
         let instance = self.mount.root_instance();
-        let _ = self
-            .mount
-            .set_local(&mut ui.store, instance, "numeric", UiValue::from(caps));
         let _ = self.mount.set_local(
             &mut ui.store,
             instance,
@@ -494,13 +507,44 @@ impl WorkbenchInspector {
         Ok(())
     }
 
-    fn publish(&mut self, ui: &mut HostedSurface) -> Result<()> {
+    fn publish(&mut self, ui: &mut HostedSurface, document: &Document) -> Result<()> {
         self.parts.publish(
             &mut self.controller,
             &mut ui.tree,
             &mut ui.store,
             &mut self.mount,
         )?;
+        let caps = self
+            .controller
+            .view()
+            .sections
+            .iter()
+            .flat_map(|section| &section.fields)
+            .fold(BTreeMap::new(), |mut caps, field| {
+                add_numeric_caps(&mut caps, field, &self.controller, document);
+                caps
+            });
+        let numeric = ui
+            .store
+            .get(self.parts.rows)
+            .and_then(UiValue::as_list)
+            .unwrap_or_default()
+            .iter()
+            .map(|row| {
+                row.as_object()
+                    .and_then(|row| row.get("path"))
+                    .and_then(UiValue::as_str)
+                    .and_then(|path| caps.get(path))
+                    .cloned()
+                    .unwrap_or(UiValue::Null)
+            })
+            .collect();
+        let _ = self.mount.set_local(
+            &mut ui.store,
+            self.mount.root_instance(),
+            "numeric",
+            UiValue::List(numeric),
+        );
         if self.color.is_some() && !self.color_is_current(&ui.tree, &ui.store) {
             self.cancel_color(ui)?;
         }
@@ -508,8 +552,22 @@ impl WorkbenchInspector {
     }
 
     fn flush(&mut self, ui: &mut HostedSurface) -> Result<()> {
-        ui.controls
-            .flush(&mut ui.tree, &mut ui.store, &mut self.mount)?;
+        ui.controls.flush_with_mount_deltas(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut self.mount,
+            |tree, store, mount, delta| {
+                for &node in delta.spawned.iter().chain(&delta.props_changed) {
+                    if mount.tag(node) == Some("text_input") {
+                        let hint = mount.active_prop(store, node, "placeholder");
+                        let _ = tree.set_text_placeholder(
+                            node,
+                            hint.as_ref().and_then(UiValue::as_str).map(Into::into),
+                        );
+                    }
+                }
+            },
+        )?;
         self.retire_closed_color(&mut ui.tree, &mut ui.store);
         Ok(())
     }
@@ -550,7 +608,7 @@ impl WorkbenchInspector {
                     if self
                         .color
                         .as_ref()
-                        .is_some_and(|color| color.controller.parts().root() == *source)
+                        .is_some_and(|color| color.popup == *source)
                     {
                         self.cancel_color(ui)?;
                     }
@@ -589,7 +647,7 @@ impl WorkbenchInspector {
         if self
             .color
             .as_ref()
-            .is_some_and(|color| color.controller.parts().root() == panel)
+            .is_some_and(|color| color.popup == panel)
         {
             return self.cancel_color(ui);
         }
@@ -605,7 +663,7 @@ impl WorkbenchInspector {
         self.cancel_color(ui)?;
         let open = self
             .mount
-            .instance(panel)
+            .instance(scope)
             .and_then(|instance| self.mount.local_path(instance, "popup_open"))
             .ok_or("Missing color popup_open state")?;
         let picker = if let Some(mut picker) = self.previous_picker.take() {
@@ -615,7 +673,7 @@ impl WorkbenchInspector {
             ColorPicker::new(tint)?
         };
         let mut controller =
-            ColorPickerController::attach(&mut ui.tree, &mut ui.store, &self.mount, panel, picker)?;
+            ColorPickerController::attach(&mut ui.tree, &mut ui.store, &self.mount, scope, picker)?;
         controller.open(&mut ui.tree, &mut ui.store)?;
         let _ = ui.store.set(open, true.into());
         self.color = Some(ColorBinding {
@@ -751,7 +809,7 @@ impl WorkbenchInspector {
             self.refresh(ui, document)?;
         } else {
             if refresh || closed {
-                self.publish(ui)?;
+                self.publish(ui, document)?;
             }
             if settled_text {
                 self.flush(ui)?;
@@ -862,8 +920,7 @@ fn add_numeric_caps(
         caps.insert(
             field.meta.path.clone(),
             UiValue::from(BTreeMap::from([
-                ("min".into(), min.map_or(UiValue::Null, Into::into)),
-                ("max".into(), max.map_or(UiValue::Null, Into::into)),
+                ("path".into(), field.meta.path.as_str().into()),
                 (
                     "soft_min".into(),
                     soft_min.map_or(UiValue::Null, Into::into),
@@ -900,15 +957,16 @@ mod tests {
     use fret_data::UiReflect;
 
     impl WorkbenchInspector {
-        fn drain_actions(
+        fn drain_actions<const N: usize>(
             &mut self,
             ui: &mut HostedSurface,
             document: &mut Document,
+            mut peers: [&mut MountedBlueprint; N],
         ) -> Result<(bool, Vec<UiAction>)> {
             self.capture_color_text_commits(&ui.tree, &ui.store);
             let batch = ui.publish_with_mount_deltas(
                 &mut Default::default(),
-                [&mut self.mount],
+                std::iter::once(&mut self.mount).chain(peers.iter_mut().map(|peer| &mut **peer)),
                 |_, _, _, _| {},
             )?;
             self.apply_actions(ui, document, batch.actions)
@@ -940,7 +998,7 @@ mod tests {
             &mut inspector,
             InputEvent::PointerUp { id, button, point },
         );
-        inspector.drain_actions(&mut ui, &mut document).unwrap();
+        inspector.drain_actions(&mut ui, &mut document, []).unwrap();
         ui.layout(super::super::screen(super::super::SIZE), &mut text);
         assert!(
             inspector.color_is_current(&ui.tree, &ui.store),
@@ -1090,27 +1148,50 @@ mod tests {
                 );
                 let commit = ui.tree.pending_actions().iter()
                     .find(|action| matches!(action, UiAction::SetPath { phase: EditPhase::Commit, path: candidate, .. } if *candidate == path))
-                    .expect("an admitted projected write").clone();
+                    .cloned();
                 if invalid_publication {
-                    let mut rows = ui
-                        .store
-                        .get(inspector.parts.rows)
-                        .and_then(UiValue::as_list)
-                        .unwrap()
-                        .to_vec();
-                    rows.push(rows[0].clone());
-                    assert!(
-                        ui.store
-                            .set(inspector.parts.rows, UiValue::List(rows.into()))
+                    assert!(commit.is_some());
+                    let module = fret_data::parse_blueprint(
+                        r#"
+@fret(1)
+extern readonly items: List<Int>
+export component Bounded() {
+    col {
+        for group in [0] key group {
+            for item in items key item @bounded(max: 1) {
+                text(f"{item}")
+            }
+        }
+    }
+}
+"#,
+                    )?
+                    .compile(fret_base::CONTROL_TAGS)?;
+                    let items = ui.store.path("items");
+                    assert!(ui.store.set(items, UiValue::List([1.into()].into())));
+                    let mut bounded =
+                        module.mount(&mut ui.tree, &mut ui.store, "Bounded", Default::default())?;
+                    ui.store
+                        .enable_ingress()
+                        .submit(items, UiValue::List([1.into(), 2.into()].into()));
+                    let error = inspector
+                        .drain_actions(&mut ui, &mut document, [&mut bounded])
+                        .unwrap_err();
+                    assert!(error.to_string().contains("loop exceeds"), "{error}");
+                    assert_eq!(
+                        ui.store.get(items).and_then(UiValue::as_list),
+                        Some([1.into()].as_slice())
                     );
-                    assert!(inspector.drain_actions(&mut ui, &mut document).is_err());
+                    assert!(ui.take_published_actions().is_empty());
                     assert_eq!(values(&document), [10.0, 30.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else if external_change {
-                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert!(commit.is_none(), "A superseded scrub emitted a commit");
+                    assert!(!inspector.drain_actions(&mut ui, &mut document, [])?.0);
                     assert_eq!(values(&document), [10.0, 40.0]);
                     assert_eq!(document.history.undo_len(), 0);
                 } else {
+                    let commit = commit.expect("admitted projected write");
                     assert!(settle_scrub(
                         &mut inspector,
                         &mut ui,
@@ -1120,7 +1201,7 @@ mod tests {
                     assert_eq!(values(&document), [15.0, 35.0]);
                     assert_eq!(document.history.undo_len(), 1);
                     ui.tree.emit_action(commit);
-                    assert!(!inspector.drain_actions(&mut ui, &mut document)?.0);
+                    assert!(!inspector.drain_actions(&mut ui, &mut document, [])?.0);
                     assert_eq!(values(&document), [15.0, 35.0]);
                     assert_eq!(document.history.undo_len(), 1);
                 }
@@ -1219,7 +1300,12 @@ mod tests {
                 ui.tree
                     .trigger(eyedropper, &EventKind::Click, ChangeSource::Mouse)
             );
-            assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+            assert!(
+                !inspector
+                    .drain_actions(&mut ui, &mut document, [])
+                    .unwrap()
+                    .0
+            );
             assert!(inspector.color.as_ref().unwrap().sample.is_some());
             assert!(inspector.controller.draft(TINT, None).is_some());
             let id = PointerId::Mouse;
@@ -1233,7 +1319,12 @@ mod tests {
             assert!(inspector.sampling_press.is_some());
             if unmount {
                 assert!(ui.tree.remove_subtree(popup));
-                assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+                assert!(
+                    !inspector
+                        .drain_actions(&mut ui, &mut document, [])
+                        .unwrap()
+                        .0
+                );
             } else {
                 assert!(ui.tree.close_layer(popup));
                 inspector.flush(&mut ui).unwrap();
@@ -1247,7 +1338,12 @@ mod tests {
                 &mut inspector,
                 InputEvent::PointerUp { id, button, point },
             );
-            assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+            assert!(
+                !inspector
+                    .drain_actions(&mut ui, &mut document, [])
+                    .unwrap()
+                    .0
+            );
             assert_eq!(document.targets.objects[0].tint, baseline);
             assert_eq!(document.history.undo_len(), 0);
         }
@@ -1267,7 +1363,7 @@ mod tests {
             ui.tree
                 .trigger(swatch, &EventKind::Click, ChangeSource::Mouse)
         );
-        inspector.drain_actions(&mut ui, &mut document).unwrap();
+        inspector.drain_actions(&mut ui, &mut document, []).unwrap();
         let saved = inspector
             .color
             .as_ref()
@@ -1285,13 +1381,23 @@ mod tests {
             &mut inspector,
             InputEvent::PointerDown { id, button, point },
         );
-        assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+        assert!(
+            !inspector
+                .drain_actions(&mut ui, &mut document, [])
+                .unwrap()
+                .0
+        );
         assert!(inspector.color.as_ref().unwrap().active);
         let external = Color::from_linear(0.11, 0.28, 0.49, 0.84);
         document.targets.objects[0].tint = external;
         inspector.refresh(&mut ui, &document).unwrap();
         pointer(&mut ui, &mut inspector, InputEvent::PointerCancel { id });
-        assert!(!inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+        assert!(
+            !inspector
+                .drain_actions(&mut ui, &mut document, [])
+                .unwrap()
+                .0
+        );
         let picker = inspector.color.as_ref().unwrap().controller.picker();
         assert_eq!(picker.linear(), external);
         assert_eq!(picker.saved_swatches(), saved);
@@ -1304,13 +1410,18 @@ mod tests {
             &mut inspector,
             InputEvent::PointerDown { id, button, point },
         );
-        inspector.drain_actions(&mut ui, &mut document).unwrap();
+        inspector.drain_actions(&mut ui, &mut document, []).unwrap();
         pointer(
             &mut ui,
             &mut inspector,
             InputEvent::PointerUp { id, button, point },
         );
-        assert!(inspector.drain_actions(&mut ui, &mut document).unwrap().0);
+        assert!(
+            inspector
+                .drain_actions(&mut ui, &mut document, [])
+                .unwrap()
+                .0
+        );
         let applied = document.targets.objects[0].tint;
         assert_ne!(applied.a, external.a);
         assert_eq!(

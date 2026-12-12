@@ -125,16 +125,6 @@ fn workbench_color(item: FretMaterialInstance, params: vec4f, uv: vec2f) -> vec3
     let coverage = fret_clip_coverage(input, item.clip) * fret_material_opacity(item);
     let params = fret_material_payload_vec4(item, 0u);
     let uv = clamp(input.unit, vec2f(0.0), vec2f(1.0));
-    var linear: vec3f;
-    if params.z == 1.0 {
-        linear = workbench_color(item, params, uv);
-    } else {
-        var srgb = (1.0 - uv.y) * mix(vec3f(1.0), hue_srgb(params.x / 360.0), uv.x);
-        if params.y == 1.0 {
-            srgb = hue_srgb(uv.x);
-        }
-        // Round half-bytes up as in the gallery's legacy hex model.
-        linear = fret_srgb_to_linear(floor(srgb * 255.0 + 0.501) / 255.0);
-    }
+    let linear = workbench_color(item, params, uv);
     return fret_target_color(vec4f(linear * coverage, coverage));
 }

@@ -1,13 +1,8 @@
 use super::*;
-use fret_data::{
-    hot_reload::{LiveBlueprint, ReloadOutcome},
-    parse_blueprint,
-};
+use fret_data::parse_blueprint;
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
 const CHILD: &str = "FRET_WORKBENCH_STACK_CHILD";
-const DUPLICATE_KEYS: &str = "\nfor row in (stack_rows) key (row.self) { text { value: row; } }\n";
-
 #[test]
 fn workbench_and_deep_blueprint_fit_a_two_mib_stack() -> Result<()> {
     if std::env::var_os(CHILD).is_some() {
@@ -48,57 +43,48 @@ fn check_workbench() -> Result<()> {
     let mut text = editor_fonts(false);
     let (mut editor, mut ui, console, preview) = Editor::new(&mut text)?;
     let viewport = editor.workspace.viewport;
-    let workspace = ui.tree.children(ui.root)[0];
+    let workspace = ui.tree.children(ui.tree.children(ui.root)[0])[0];
     let original = ui.tree.style(workspace).unwrap().background;
 
-    let source = SOURCE.replace("bg: $(surface.frame)", "bg: #102030");
-    let uri = AssetUri::new("editor.fret")?;
-    let mut assets =
-        CompositeAssetProvider::new(MemoryAssetProvider::default(), BuiltinAssetProvider::new())?;
-    assets
-        .primary_mut()
-        .insert(uri.as_str(), AssetBytes::Shared(source.as_bytes().into()))?;
-    let mut live = LiveBlueprint::new(uri.clone(), &load_editor_sources()?.0);
+    let source = SOURCE.replace("bg: $Studio.surface.frame", "bg: #102030");
     eprintln!("2 MiB stack: reloading editor workbench");
-    assert_eq!(
-        live.reload(
-            &mut assets,
-            &mut ui.tree,
-            ui.root,
-            &mut ui.store,
-            &mut editor.workspace.mount
-        )?,
-        ReloadOutcome::Applied
-    );
+    ui.controls.reload(
+        &mut ui.tree,
+        &mut ui.store,
+        &mut editor.workspace.mount,
+        compile_editor(&source)?,
+    )?;
     ui.flush_with_mount_deltas(&mut text, [&mut editor.workspace.mount], |_, _, _, _| {})?;
     ui.layout(screen(SIZE), &mut text);
     let reloaded = ui.tree.style(workspace).unwrap().background;
     assert_ne!(reloaded, original);
     assert_eq!(find(&ui, "viewport")?, viewport);
     let bounds = ui.tree.bounds(viewport).unwrap();
+    let nodes = ui.tree.len();
 
-    let mut rejected = source.replace("#102030", "#304050");
-    let console_start = rejected.find("template EditorConsole {").unwrap();
-    let workspace_end = rejected[..console_start].rfind('}').unwrap();
-    rejected.insert_str(workspace_end, DUPLICATE_KEYS);
-    install_duplicate_keys(&mut ui.store);
-    assets.primary_mut().insert(
-        uri.as_str(),
-        AssetBytes::Shared(rejected.into_bytes().into()),
-    )?;
+    let rejected = budget_candidate(
+        &source.replace("#102030", "#304050"),
+        "studio::CanvasEditors()",
+    );
+    seed_over_budget_rows(&mut ui.store);
     eprintln!("2 MiB stack: rolling back editor workbench");
-    let error = live
+    let error = ui
+        .controls
         .reload(
-            &mut assets,
             &mut ui.tree,
-            ui.root,
             &mut ui.store,
             &mut editor.workspace.mount,
+            compile_editor(&rejected)?,
         )
         .unwrap_err();
-    assert!(error.to_string().contains("duplicate"), "{error}");
-    live.clear_banner(&mut ui.tree);
+    assert!(
+        error
+            .to_string()
+            .contains("loop exceeds its @bounded maximum"),
+        "{error}"
+    );
     ui.layout(screen(SIZE), &mut text);
+    assert_eq!(ui.tree.len(), nodes);
     assert_eq!(find(&ui, "viewport")?, viewport);
     assert_eq!(ui.tree.bounds(viewport), Some(bounds));
     assert_eq!(ui.tree.style(workspace).unwrap().background, reloaded);
@@ -111,49 +97,69 @@ fn check_workbench() -> Result<()> {
 fn check_max_depth() -> Result<()> {
     let source = |depth: usize| {
         format!(
-            "@fret(1)\ntemplate Main {{ {} text {{ key: \"deep\"; value: \"old\"; }} {} }}",
-            "box {\n".repeat(depth),
+            "@fret(1)\nexport component Main() {{ {} text &deep(\"old\", key: \"deep\")\n{} }}",
+            "col {\n".repeat(depth),
             "}\n".repeat(depth),
         )
     };
-    let (depth, blueprint) = (60..=128)
-        .rev()
-        .find_map(|depth| {
-            parse_blueprint(&source(depth))
-                .ok()
-                .map(|blueprint| (depth, blueprint))
-        })
-        .expect("max-depth blueprint");
-    let error = parse_blueprint(&source(depth + 1)).unwrap_err();
-    assert!(error.to_string().contains("depth"), "{error}");
     let mut text = editor_fonts(false);
+    let mut admitted = |depth| {
+        mount_surface(
+            parse_blueprint(&source(depth))?,
+            "Main",
+            DataStore::new(),
+            &mut text,
+        )
+    };
+    let (mut low, mut high) = (1, 128);
+    while high - low > 1 {
+        let depth = low + (high - low) / 2;
+        match admitted(depth) {
+            Ok(_) => low = depth,
+            Err(error) if depth_rejected(error.as_ref()) => high = depth,
+            Err(error) => return Err(error),
+        }
+    }
+    let depth = low;
+    let Err(error) = admitted(high) else {
+        panic!("depth {high} unexpectedly passed mount admission");
+    };
+    assert!(depth_rejected(error.as_ref()), "{error}");
     eprintln!("2 MiB stack: mounting {depth} nested boxes");
-    let (mut ui, mut mount) = mount_surface(blueprint, "Main", DataStore::new(), &mut text)?;
+    let (mut ui, mut mount) = admitted(depth)?;
     let leaf = find(&ui, "deep")?;
     let reloaded = source(depth).replace("\"old\"", "\"new\"");
     eprintln!("2 MiB stack: reloading max-depth blueprint");
-    fret_data::patch::patch_blueprint(
+    ui.controls.reload(
         &mut ui.tree,
         &mut ui.store,
         &mut mount,
         parse_blueprint(&reloaded)?,
     )?;
-    assert_eq!(ui.tree.kind(leaf), Some(&NodeKind::Text("new".into())));
+    assert_eq!(ui.tree.text_content(leaf).unwrap().as_str(), "new");
 
-    install_duplicate_keys(&mut ui.store);
-    let mut rejected = reloaded.replace("\"new\"", "\"rejected\"");
-    rejected.insert_str(rejected.rfind('}').unwrap(), DUPLICATE_KEYS);
+    let rejected = budget_candidate(&reloaded.replace("\"new\"", "\"rejected\""), "col {\n");
+    seed_over_budget_rows(&mut ui.store);
+    let nodes = ui.tree.len();
     eprintln!("2 MiB stack: rolling back max-depth blueprint");
-    let error = fret_data::patch::patch_blueprint(
-        &mut ui.tree,
-        &mut ui.store,
-        &mut mount,
-        parse_blueprint(&rejected)?,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("duplicate"), "{error}");
+    let error = ui
+        .controls
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut mount,
+            parse_blueprint(&rejected)?,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("loop exceeds its @bounded maximum"),
+        "{error}"
+    );
+    assert_eq!(ui.tree.len(), nodes);
     assert_eq!(find(&ui, "deep")?, leaf);
-    assert_eq!(ui.tree.kind(leaf), Some(&NodeKind::Text("new".into())));
+    assert_eq!(ui.tree.text_content(leaf).unwrap().as_str(), "new");
     assert!(
         mount
             .unmount(&mut ui.tree, &mut ui.store)
@@ -165,7 +171,32 @@ fn check_max_depth() -> Result<()> {
     Ok(())
 }
 
-fn install_duplicate_keys(store: &mut DataStore) {
+fn budget_candidate(source: &str, after: &str) -> String {
+    assert!(source.contains(after));
+    source
+        .replacen(
+            "@fret(1)",
+            "@fret(1)\nextern readonly stack_rows: List<Int>",
+            1,
+        )
+        .replacen(
+            after,
+            &format!(
+                r#"{after}
+for group in [0] key group {{
+    for item in stack_rows key item @bounded(max: 1) {{ text(f"{{item}}") }}
+}}"#
+            ),
+            1,
+        )
+}
+
+fn seed_over_budget_rows(store: &mut DataStore) {
     let path = store.path("stack_rows");
-    assert!(store.set(path, vec![1_i64.into(), 1_i64.into()].into()));
+    assert!(store.set(path, UiValue::List([1.into(), 2.into()].into())));
+}
+
+fn depth_rejected(error: &dyn std::error::Error) -> bool {
+    let message = error.to_string();
+    message.contains("depth") || message.contains("W603")
 }

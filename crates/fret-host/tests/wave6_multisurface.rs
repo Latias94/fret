@@ -8,11 +8,12 @@ use std::{
 
 use fret_base::{BaseRuntime, CONTROL_TAGS, UiSurfaceRuntime, WriteOutcome, WriteRejection};
 use fret_core::{
-    FrameClockSample, InputResponse, NodeId, PointerButton, PointerId, PseudoState, UiAction,
-    UiTree, input::PointerPhase, layout::ViewportMetrics, paint::PaintCache, text::TextLayoutCache,
+    EditMode, EditPhase, FrameClockSample, InputResponse, NodeId, PointerButton, PointerId,
+    PseudoState, UiAction, UiTree, input::PointerPhase, layout::ViewportMetrics, paint::PaintCache,
+    text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, TextureResolution, UiValue,
+    DataStore, UiValue,
     asset::AssetUri,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
@@ -44,49 +45,34 @@ const SURFACES: &str = r#"
 @fret(1)
 
 extern readonly tint: Color = "game.tint"
-extern readonly save_open: Bool = "app.save_open"
+extern save_open: Bool = "app.save_open"
 action fire() = "hud.fire"
-action save(Bool) = "app.save"
 action background() = "app.background"
 
-template Hud {
-    box {
-        width: 50vw; height: 40px; clip-children: true
-        button {
-            key: "fire"; aria-label: "Fire"; focus-mode: "all"
-            width: 144px; height: 32px; flex-shrink: 0; bg: tint
+export component Hud() {
+    row(w: 50vw, h: 40dp, overflow: .clip) {
+        button(key: "fire", a11y_label: "Fire", focus_mode: .all, w: 144dp, h: 32dp, bg: tint) {
             on click => emit fire()
         }
     }
 }
 
-template Studio {
-    box {
-        flex-direction: "column"
-        viewport {
-            key: "scene"; width: 96px; height: 64px
-            texture: "rt://studio/scene"; interactive: true
-        }
-        box { width: 96px; height: 16px; bg: tint }
+export component Studio() {
+    col {
+        viewport(key: "scene", w: 96dp, h: 64dp, interactive: true)
+        frame(w: 96dp, h: 16dp, bg: tint)
     }
 }
 
-template App {
-    box {
-        button {
-            key: "background"; aria-label: "Document"; focus-mode: "all"
-            width: 72px; height: 24px; bg: tint
+export component App() {
+    row {
+        button(key: "background", a11y_label: "Document", focus_mode: .all, w: 72dp, h: 24dp, bg: tint) {
             on click => emit background()
         }
-        dialog {
-            open: save_open; dismiss-on-backdrop: false
-            on open_change(open) => emit save(open)
-            box @part(content) {
-                key: "save-panel"; width: 100px; height: 64px; bg: tint
-                button @part(close) {
-                    key: "save"; aria-label: "Save"; autofocus: true
-                    width: 64px; height: 24px
-                }
+        dialog(open <=> save_open, dismiss_on_backdrop: false) {
+            frame(key: "save-panel", w: 100dp, h: 64dp, bg: tint) as part content {
+                button(key: "save", a11y_label: "Save", autofocus: true, w: 64dp, h: 24dp)
+                    as part close
             }
         }
     }
@@ -101,16 +87,33 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
     let save_open = store.path("app.save_open");
     assert!(store.set(tint, UiValue::Color(TINTS[0])));
     assert!(store.set(save_open, UiValue::Bool(false)));
-    let scene = AssetUri::new("rt://studio/scene").unwrap();
     let mut gpu = Gpu::try_new();
     if let Some(gpu) = &mut gpu {
         gpu.register_scene();
     }
-    assert!(store.set_texture_resolution(&scene, TextureResolution::Ready(SCENE_TEXTURE)));
 
     let mut narrow = MountedSurface::new(&program, &mut store, "Hud", screen(NARROW));
     let mut wide = MountedSurface::new(&program, &mut store, "Hud", screen(WIDE));
     let mut studio = MountedSurface::new(&program, &mut store, "Studio", studio_surface());
+    let viewport = studio.node("scene");
+    let scene = AssetUri::new("scene://studio").unwrap();
+    assert_eq!(
+        store.set_render_target_resolution(
+            &scene,
+            fret_core::TextureResolution::Ready(SCENE_TEXTURE)
+        ),
+        Some(true),
+    );
+    let texture_path = store.find_path("$asset::scene://studio").unwrap();
+    assert_eq!(
+        store.origin(texture_path),
+        Some(fret_data::PathOrigin::Asset)
+    );
+    store.replace_bindings(
+        &studio.tree,
+        viewport,
+        [("texture".into(), texture_path, None)],
+    );
     let mut app = MountedSurface::new(&program, &mut store, "App", screen(APP));
     let mut lists: [DrawList; 4] = Default::default();
     for (surface, list) in [&mut narrow, &mut wide, &mut studio, &mut app]
@@ -120,6 +123,11 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
         surface.frame(&mut store, list, 1);
         assert_tint(list, TINTS[0]);
     }
+    let viewport_bounds = studio.tree.bounds(viewport).unwrap();
+    assert!(lists[2].commands().iter().any(|draw| matches!(
+        draw,
+        DrawCmd::ExternalTexture { texture: SCENE_TEXTURE, bounds, .. } if *bounds == viewport_bounds
+    )));
 
     let narrow_button = narrow.node("fire");
     let wide_button = wide.node("fire");
@@ -168,7 +176,6 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
     );
     narrow.trigger(&mut store, "hud.fire", None);
 
-    let viewport = studio.node("scene");
     let hit = studio.pointer(&mut store, [36.0, 24.0], PointerPhase::Move([0.0; 2]));
     assert_eq!(hit.viewport_hit, Some((viewport, [36.0, 24.0])));
     assert!(studio.actions(&mut store).is_empty());
@@ -180,7 +187,25 @@ fn shared_renderer_preserves_surface_focus_input_and_clips() {
         bounds.y + bounds.height * 0.5,
     ];
     assert_eq!(app.click(&mut store, save_point).target, Some(save));
-    let request = app.trigger(&mut store, "app.save", Some(UiValue::Bool(false)));
+    let [begin, request]: [_; 2] = app
+        .actions(&mut store)
+        .try_into()
+        .expect("the dialog close begins and commits one controlled presence edit");
+    assert!(matches!(
+        (&begin, &request),
+        (
+            UiAction::SetPath {
+                path: original_path, phase: EditPhase::Begin, tx: original_tx,
+                mode: EditMode::Absolute(UiValue::Bool(true)), ..
+            },
+            UiAction::SetPath {
+                path, phase: EditPhase::Commit, tx,
+                mode: EditMode::Absolute(UiValue::Bool(false)), ..
+            }
+        ) if *original_path == save_open && *path == save_open && original_tx == tx
+    ));
+    assert_eq!(request.surface().tree, app.tree.id());
+    assert_eq!(request.surface().root, app.mount.root());
     assert_eq!(app.tree.layer_open_generation(panel), Some(opening));
     let edit = app.base.edit_key_for_action(&request).unwrap();
     assert!(app.base.acknowledge_write(
@@ -419,14 +444,17 @@ impl MountedSurface {
 
     fn actions(&mut self, store: &mut DataStore) -> Vec<UiAction> {
         store
-            .publish_frame(&mut self.tree, [])
+            .publish_frame(&mut self.tree, [&mut self.mount])
             .unwrap()
             .into_actions()
             .collect()
     }
 
     fn trigger(&mut self, store: &mut DataStore, name: &str, payload: Option<UiValue>) -> UiAction {
-        let [trigger]: [_; 1] = self.actions(store).try_into().expect("one host action");
+        let [trigger]: [_; 1] = self
+            .actions(store)
+            .try_into()
+            .unwrap_or_else(|actions| panic!("expected {name}, got {actions:?}"));
         assert!(
             matches!(&trigger, UiAction::Trigger { action, payload: actual, .. }
             if store.action_interner().resolve(*action) == Some(name) && *actual == payload),

@@ -351,7 +351,7 @@ impl HostedSurface {
         &mut self,
         surface: SurfaceId,
         event: &InputEvent,
-        input: SurfaceFrameInput,
+        mut input: SurfaceFrameInput,
         text: &mut fret_core::text::TextLayoutCache,
         app: &mut impl HostApp,
     ) -> Result<(), HostError> {
@@ -373,7 +373,8 @@ impl HostedSurface {
                 delta, ..
             } if *delta != [0.0; 2])
         {
-            self.flush_mounts_with_app(surface, text, app)?;
+            input.root = self.root;
+            self.flush_mounts_with_app(surface, Some(input), text, app)?;
             let focused_editor = self
                 .tree
                 .focused()
@@ -458,7 +459,11 @@ pub(super) fn dispatch_surface_input(
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> InputResponse {
     ui.sample_control_clock(Instant::now());
-    crate::driver_core::dispatch_input(
+    #[cfg(feature = "devtools")]
+    let inspector = (origin != InputOrigin::TouchEmulated)
+        .then(|| ui.capture_inspector_input(event))
+        .flatten();
+    let response = crate::driver_core::dispatch_input(
         crate::driver_core::InputTarget {
             tree: &mut ui.tree,
             store: &mut ui.store,
@@ -473,7 +478,12 @@ pub(super) fn dispatch_surface_input(
             pointer,
         },
         clipboard,
-    )
+    );
+    #[cfg(feature = "devtools")]
+    if let Some(snapshot) = inspector {
+        return ui.route_inspector_input(event, snapshot, response);
+    }
+    response
 }
 
 pub(super) fn intercept_skips_input(
@@ -644,7 +654,7 @@ fn input_layout_tracks_pending_geometry_independent_of_paint_invalidation() {
 #[cfg(test)]
 #[test]
 fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
-    use fret_base::{BaseRuntime, TreeRow, TreeViewSkin};
+    use fret_base::{BaseRuntime, RowKey, TreeRow};
     use fret_core::{NodeKind, NodeStyle, UiTree};
     use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
 
@@ -666,24 +676,27 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
                 r#"
         @fret(1)
 
-        template Outline {
-            tree_view &outline {
-                key: "outline"
-                row-height: 20
-                width: 120px
-                height: 100px
-                scroll_view &viewport {
-                    key: "viewport"
-                    scroll-axis: "vertical"
-                    width: 120px
-                    height: 100px
-                    flex-direction: "column"
-                    host_slot &rows @part(content) {
-                        key: "rows"
-                        width: 120px
-                        flex-shrink: 0
-                    }
+        export component Outline() {
+            tree_view &outline(
+                key: "outline",
+                row_height: 20dp,
+                row_template: "Row",
+                row_capacity: 16,
+                w: 120dp,
+                h: 100dp,
+            ) {
+                scroll_view &viewport(key: "viewport", axis: .y, w: 120dp, h: 100dp) {
+                    host_slot &rows(key: "rows", w: 120dp, h: .fit) as part content
                 }
+            }
+        }
+
+        export component Row() {
+            state row_key: RowKey = 0u64
+            state label: String = ""
+
+            row(w: 120dp, h: 20dp) as part item {
+                text(label, selectable: false)
             }
         }
     "#,
@@ -693,48 +706,16 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
             Default::default(),
         )
         .unwrap();
-    let row_skin = parse_blueprint(
-        r#"
-        @fret(1)
-
-        template Row {
-            state row_key: String = ""
-            state label: String = ""
-            box @part(item) {
-                width: 120px
-                height: 20px
-                text {
-                    value: label
-                }
-            }
-        }
-    "#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
     let outline = tree.find_by_key(mount.root(), "outline").unwrap();
     tree.append_child(root, mount.root()).unwrap();
     let id = controls.control(outline).unwrap();
     controls
-        .set_tree_view_skin(
-            &mut tree,
-            &mut store,
-            &mount,
-            id,
-            TreeViewSkin::new(row_skin, "Row", 16),
-        )
-        .unwrap();
-    controls
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut tree,
             &mut store,
             id,
-            (0..100).map(|index| {
-                let key = format!("row-{index}");
-                TreeRow::new(key.as_str(), key.as_str())
-            }),
+            (0..100).map(|index| TreeRow::new_typed(RowKey::Uint(index), format!("row-{index}"))),
         )
         .unwrap();
     let mut ui = HostedSurface::new(tree, store, controls, root);
@@ -753,10 +734,16 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
         ui.controls
             .tree_view(id)
             .unwrap()
-            .row_node("row-0")
+            .row_node_by_key(&RowKey::Uint(0))
             .is_some()
     );
-    assert_eq!(ui.controls.tree_view(id).unwrap().row_node("row-99"), None);
+    assert_eq!(
+        ui.controls
+            .tree_view(id)
+            .unwrap()
+            .row_node_by_key(&RowKey::Uint(99)),
+        None
+    );
 
     let wheel = InputEvent::Wheel {
         id: PointerId::Mouse,
@@ -782,8 +769,8 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
         .unwrap();
     assert_eq!(ui.controls.frame_counter(), frame);
     let view = ui.controls.tree_view(id).unwrap();
-    assert_eq!(view.row_node("row-0"), None);
-    let last = view.row_node("row-99").unwrap();
+    assert_eq!(view.row_node_by_key(&RowKey::Uint(0)), None);
+    let last = view.row_node_by_key(&RowKey::Uint(99)).unwrap();
     assert!(ui.tree.bounds(last).unwrap().height > 0.0);
 }
 

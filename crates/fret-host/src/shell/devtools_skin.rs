@@ -1,23 +1,13 @@
-use fret_base::CONTROL_TAGS;
 use fret_core::{
     NodeId, UiTree,
     paint::{PaintOverlay, PaintOverlayContext},
 };
-use fret_data::{BlueprintError, parse_blueprint};
-use fret_devtools::{DevToolsParts, DevToolsSkin, OverlayDescriptor};
+use fret_devtools::OverlayDescriptor;
 use fret_render::{BorderWidths, ClipShape, Color, DrawCmd, DrawList, QuadPaint, Rect};
 
-pub(crate) fn skin() -> Result<DevToolsSkin, BlueprintError> {
-    let tags = [DevToolsParts::TAGS, CONTROL_TAGS].concat();
-    let module = parse_blueprint(include_str!("../session/devtools.fret"))?.compile(&tags)?;
-    Ok(DevToolsSkin::new(
-        module,
-        "HostDevTools",
-        "HostDevToolsRow",
-        24.0,
-        32,
-    ))
-}
+#[path = "../session/devtools_skin.rs"]
+mod skin;
+pub(crate) use skin::Appearance;
 
 pub(crate) struct DiagnosticOverlay<'a> {
     pub root: NodeId,

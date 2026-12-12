@@ -4,22 +4,25 @@ use std::{sync::Arc, time::Duration};
 
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime};
 use fret_core::{
-    ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PathId, PointerButton,
-    PointerId, SeatId, UiAction, UiTree,
+    ActiveInputDevice, ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, PathId,
+    PointerButton, PointerId, SeatId, UiAction, UiTree,
     input::{CueTrigger, DispatchOptions, GamepadAxis},
-    layout::ViewportMetrics,
+    layout::{Length, ViewportMetrics},
     paint::PaintCache,
     text::{Blob, TextLayoutCache},
 };
 use fret_data::{
-    DataStore, UiValue,
+    DataStore, SurfaceEnvironment, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
-    parse_blueprint,
-    patch::MountedBlueprint,
+    runtime::{BundleMountOptions, MountedBundle},
 };
 use fret_render::{AlphaHitMask, DrawList, SpriteRadialFill, UiSurface};
 
 use super::art::{self, SpriteArt};
+
+#[path = "../support/sprite_bundle.rs"]
+mod sprite_bundle;
+use sprite_bundle::{SpriteBundle, encode_png};
 
 pub const SIZE: [u32; 2] = [1152, 704];
 pub const SLOT: u32 = 8;
@@ -43,7 +46,7 @@ pub struct Hud {
     pub ultimates: u32,
     pub last_skill: Option<UiValue>,
     store: DataStore,
-    mount: MountedBlueprint,
+    mount: MountedBundle,
     base: BaseRuntime,
     paint: PaintCache,
     crest: NodeId,
@@ -51,7 +54,12 @@ pub struct Hud {
     cooldown: NodeId,
     crest_mask: AlphaHitMask,
     paths: Paths,
+    prompt_device: Option<ActiveInputDevice>,
     frame: u64,
+    environment: Option<SurfaceEnvironment>,
+    published_revision: u64,
+    published_input: u64,
+    published_motion_preference: u64,
     charge: f32,
     hp: u32,
     dialogue_chars: Option<f32>,
@@ -75,6 +83,8 @@ struct Paths {
     cutin: PathId,
     paused: PathId,
     wheel: PathId,
+    input_prompt: PathId,
+    charge_prompt: PathId,
 }
 
 fn set(store: &mut DataStore, path: &str, value: impl Into<UiValue>) -> PathId {
@@ -93,21 +103,49 @@ impl Hud {
         let crest = &sprites[0];
         let crest_mask = AlphaHitMask::from_rgba8(crest.size[0], crest.size[1], &crest.rgba, 128)
             .ok_or("invalid crest art")?;
-        for (path, id) in [
+        let pngs = sprites
+            .iter()
+            .map(|sprite| Ok((sprite.id, encode_png(sprite.size, &sprite.rgba)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let assets = SpriteBundle::compile_with_cues(
+            "phantom_hud",
+            SOURCE,
+            pngs,
+            [("assets/phantom/ultimate.wav", sprite_bundle::minimal_wav())],
+        )?;
+        let mut extern_paths = Vec::new();
+        for (path, texture) in [
             ("hud.crest", art::CREST),
             ("hud.ring", art::RING),
             ("hud.frame", art::FRAME),
             ("hud.portrait", art::PORTRAIT),
             ("hud.mask", art::MASK),
         ] {
-            set(&mut store, path, UiValue::Texture(id));
+            extern_paths.push(set(&mut store, path, assets.image(texture)?));
         }
-        set(&mut store, "hud.frame_insets", UiValue::Vec4([7.0; 4]));
-        set(&mut store, "hud.line", LINE);
+        extern_paths.push(set(
+            &mut store,
+            "hud.ultimate_cue",
+            assets.cue("assets/phantom/ultimate.wav")?,
+        ));
+        extern_paths.push(set(
+            &mut store,
+            "hud.frame_insets",
+            UiValue::List(vec![UiValue::Length(Length::Px(7.0)); 4].into()),
+        ));
+        extern_paths.push(set(&mut store, "hud.line", LINE));
         let paths = Paths {
-            hp_bar: set(&mut store, "hud.hp_bar", "87%"),
+            hp_bar: set(
+                &mut store,
+                "hud.hp_bar",
+                UiValue::Length(Length::Percent(87.0)),
+            ),
             hp_label: set(&mut store, "hud.hp_label", "087"),
-            sentinel_bar: set(&mut store, "hud.sentinel_bar", "74%"),
+            sentinel_bar: set(
+                &mut store,
+                "hud.sentinel_bar",
+                UiValue::Length(Length::Percent(74.0)),
+            ),
             filter: set(&mut store, "hud.filter", "none"),
             cooldown_label: set(&mut store, "hud.cooldown_label", "Recharging"),
             skill_label: set(&mut store, "hud.skill_label", "RIFT / EDGE"),
@@ -116,14 +154,47 @@ impl Hud {
             cutin: set(&mut store, "hud.cutin", UiValue::Bool(false)),
             paused: set(&mut store, "hud.paused", UiValue::Bool(false)),
             wheel: set(&mut store, "hud.wheel", UiValue::Bool(false)),
+            input_prompt: set(
+                &mut store,
+                "hud.input_prompt",
+                "ARROWS MOVE   /   ENTER SELECT   /   R RELAY",
+            ),
+            charge_prompt: set(&mut store, "hud.charge_prompt", "HOLD  SPACE  /  ULTIMATE"),
         };
-        let mount = base.mount(
+        extern_paths.extend([
+            paths.hp_bar,
+            paths.hp_label,
+            paths.sentinel_bar,
+            paths.filter,
+            paths.cooldown_label,
+            paths.skill_label,
+            paths.hold_bar,
+            paths.dialogue,
+            paths.cutin,
+            paths.paused,
+            paths.wheel,
+            paths.input_prompt,
+            paths.charge_prompt,
+        ]);
+        let mount = assets.bundle.mount(
+            "PhantomHud",
             &mut tree,
             &mut store,
-            parse_blueprint(SOURCE)?,
-            "PhantomHud",
-            Default::default(),
+            BundleMountOptions {
+                extern_paths: &extern_paths,
+                actions: &[
+                    "phantom.strike",
+                    "phantom.relay",
+                    "phantom.wheel",
+                    "phantom.pause",
+                    "phantom.ultimate",
+                ],
+                tags: fret_base::CONTROL_TAGS,
+                textures: &assets.textures,
+                ..Default::default()
+            },
         )?;
+        base.attach_bundle(&mut tree, &mut store, &mount)?;
         let mut text = TextLayoutCache::new();
         for font in [
             ttf_noto_sans::REGULAR,
@@ -137,6 +208,9 @@ impl Hud {
         let cooldown = find("cooldown").ok_or("HUD cooldown missing")?;
         let arena = find("arena").ok_or("HUD arena slot missing")?;
         let ultimate = find("ult-trigger").ok_or("HUD hold trigger missing")?;
+        let published_revision = store.value_revision();
+        let published_input = tree.input_activity();
+        let published_motion_preference = tree.motion_preference_revision();
         Ok(Self {
             tree,
             text,
@@ -150,6 +224,7 @@ impl Hud {
             cooldown,
             crest_mask,
             paths,
+            prompt_device: None,
             list: DrawList::with_capacity(160, 1024),
             paint: PaintCache::new(),
             yaw: -0.18,
@@ -157,6 +232,10 @@ impl Hud {
             ultimates: 0,
             last_skill: None,
             frame: 0,
+            environment: None,
+            published_revision,
+            published_input,
+            published_motion_preference,
             charge: 0.72,
             hp: 87,
             dialogue_chars: None,
@@ -203,6 +282,16 @@ impl Hud {
 
     pub fn advance(&mut self, surface: UiSurface, dt: Duration) -> Result<()> {
         self.frame += 1;
+        let environment = SurfaceEnvironment::new(
+            ViewportMetrics::new(surface.logical_size().into()),
+            surface.scale_factor(),
+            1.0,
+        );
+        let resized = self.environment != Some(environment);
+        if resized {
+            self.environment = Some(environment);
+            self.mount.set_surface_environment(environment);
+        }
         self.base
             .advance(&mut self.tree, &mut self.store, self.frame, dt);
         let seconds = dt.as_secs_f32();
@@ -210,23 +299,17 @@ impl Hud {
         let _ = self.tree.tick_animations_for_frame(self.frame, seconds);
         self.drain_actions()?;
         let reduced = self.tree.reduced_motion();
+        let mut update_charge = false;
         if !self.paused {
             if !reduced {
                 self.yaw = (self.yaw + 0.35 * seconds).rem_euclid(std::f32::consts::TAU);
             }
             if self.charge < 1.0 {
                 self.charge = (self.charge + seconds / COOLDOWN).min(1.0);
+                update_charge = true;
                 if self.charge == 1.0 {
                     let _ = self.store.set(self.paths.cooldown_label, "Ready".into());
                 }
-                self.tree.set_sprite_radial_fill(
-                    self.cooldown,
-                    Some(SpriteRadialFill {
-                        amount: self.charge,
-                        start_angle: 0.0,
-                        clockwise: true,
-                    }),
-                )?;
             }
         }
         let reveal = self.dialogue_chars.as_mut().map(|visible| {
@@ -253,7 +336,42 @@ impl Hud {
         let _ = self
             .store
             .set(self.paths.hold_bar, UiValue::F64(232.0 * hold_progress));
-        self.flush()?;
+        let device = self.tree.active_input_device();
+        if self.prompt_device != Some(device) {
+            let (input, charge) = match device {
+                ActiveInputDevice::Gamepad => (
+                    "LS MOVE   /   RS AIM   /   A SELECT",
+                    "HOLD  A  /  ULTIMATE",
+                ),
+                _ => (
+                    "ARROWS MOVE   /   ENTER SELECT   /   R RELAY",
+                    "HOLD  SPACE  /  ULTIMATE",
+                ),
+            };
+            let _ = self.store.set(self.paths.input_prompt, input.into());
+            let _ = self.store.set(self.paths.charge_prompt, charge.into());
+            self.prompt_device = Some(device);
+        }
+        // Cooldown and typewriter updates affect paint only. Re-evaluate the
+        // authored bindings when their host inputs or projected UI state change.
+        if resized
+            || self.store.value_revision() != self.published_revision
+            || self.tree.input_activity() != self.published_input
+            || self.tree.motion_preference_revision() != self.published_motion_preference
+            || self.tree.has_pending_selector_changes(|_| true)
+        {
+            self.flush()?;
+        }
+        if update_charge {
+            self.tree.set_sprite_radial_fill(
+                self.cooldown,
+                Some(SpriteRadialFill {
+                    amount: self.charge,
+                    start_angle: 0.0,
+                    clockwise: true,
+                }),
+            )?;
+        }
         if let Some(count) = reveal {
             // The authored mode keeps shaping intact. Advance this paint-only value directly
             // on the retained text node, using the frame clock rather than a store transaction.
@@ -275,7 +393,7 @@ impl Hud {
         )
         .for_surface(surface)
         .with_frame_epoch(self.frame);
-        let (runtime, _) = self.surface_runtime();
+        let runtime = self.surface_runtime();
         runtime.finish(input, |input, tree, text| {
             input.layout(tree, text);
             None
@@ -450,7 +568,7 @@ impl Hud {
         Ok(())
     }
 
-    fn surface_runtime(&mut self) -> (UiSurfaceRuntime<'_>, &mut MountedBlueprint) {
+    fn surface_runtime(&mut self) -> UiSurfaceRuntime<'_> {
         let frame = SurfaceFrame {
             tree: &mut self.tree,
             store: &mut self.store,
@@ -458,68 +576,14 @@ impl Hud {
             paint_cache: &mut self.paint,
             draw_list: &mut self.list,
         };
-        (
-            UiSurfaceRuntime::new(frame, &mut self.base),
-            &mut self.mount,
-        )
+        UiSurfaceRuntime::new(frame, &mut self.base)
     }
 
     fn drain_actions(&mut self) -> Result<()> {
-        let (mut runtime, mount) = self.surface_runtime();
-        let batch = runtime.publish([mount], |_, _, _, _| {})?;
-        for request in batch.confirmations {
-            self.store.resolve_confirmation(&self.tree, request, false);
+        if self.store.has_pending_publication(&self.tree) {
+            self.publish_actions()?;
         }
-        for item in batch.actions {
-            let UiAction::Trigger {
-                action,
-                source,
-                source_kind,
-                seat,
-                ..
-            } = item.action
-            else {
-                continue;
-            };
-            match self.store.action_interner().resolve(action) {
-                Some("phantom.strike") => {
-                    self.hp = if self.hp == 0 {
-                        87
-                    } else {
-                        self.hp.saturating_sub(31)
-                    };
-                    let _ = self
-                        .store
-                        .set(self.paths.hp_bar, format!("{}%", self.hp).as_str().into());
-                    let _ = self.store.set(
-                        self.paths.hp_label,
-                        format!("{:03}", self.hp).as_str().into(),
-                    );
-                    self.update_filter();
-                    self.reset_cooldown();
-                }
-                Some("phantom.relay") => self.toggle_dialogue(),
-                Some("phantom.wheel") => self.set_wheel(!self.wheel),
-                Some("phantom.pause") => self.toggle_pause(),
-                Some("phantom.ultimate") => {
-                    self.ultimates += 1;
-                    self.cutin_time = Some(0.0);
-                    let _ = self.store.set(self.paths.cutin, UiValue::Bool(true));
-                    let _ = self.store.set(self.paths.sentinel_bar, "22%".into());
-                    let point = self.tree.visual_bounds(source).map_or([0.0; 2], |bounds| {
-                        [
-                            bounds.x + bounds.width * 0.5,
-                            bounds.y + bounds.height * 0.5,
-                        ]
-                    });
-                    let _ = self
-                        .tree
-                        .emit_cue(source, CueTrigger::Click, source_kind, seat, point);
-                    self.reset_cooldown();
-                }
-                _ => {}
-            }
-        }
+        // The radial control can accept an unbound selection without publishing a store write.
         if self.wheel
             && let Some(choice) = self
                 .node("wheel")
@@ -541,9 +605,80 @@ impl Hud {
         Ok(())
     }
 
+    fn publish_actions(&mut self) -> Result<()> {
+        let batch = self.store.publish_frame(&mut self.tree, [])?;
+        self.base.settle_bundle_edits(
+            &mut self.tree,
+            &mut self.store,
+            &self.mount,
+            &batch.settlements,
+        );
+        for request in batch.confirmations {
+            self.store.resolve_confirmation(&self.tree, request, false);
+        }
+        for item in batch.actions {
+            let UiAction::Trigger {
+                action,
+                source,
+                source_kind,
+                seat,
+                ..
+            } = item.action
+            else {
+                continue;
+            };
+            match self.store.action_interner().resolve(action) {
+                Some("phantom.strike") => {
+                    self.hp = if self.hp == 0 {
+                        87
+                    } else {
+                        self.hp.saturating_sub(31)
+                    };
+                    let _ = self.store.set(
+                        self.paths.hp_bar,
+                        UiValue::Length(Length::Percent(self.hp as f32)),
+                    );
+                    let _ = self.store.set(
+                        self.paths.hp_label,
+                        format!("{:03}", self.hp).as_str().into(),
+                    );
+                    self.update_filter();
+                    self.reset_cooldown();
+                }
+                Some("phantom.relay") => self.toggle_dialogue(),
+                Some("phantom.wheel") => self.set_wheel(!self.wheel),
+                Some("phantom.pause") => self.toggle_pause(),
+                Some("phantom.ultimate") => {
+                    self.ultimates += 1;
+                    self.cutin_time = Some(0.0);
+                    let _ = self.store.set(self.paths.cutin, UiValue::Bool(true));
+                    let _ = self.store.set(
+                        self.paths.sentinel_bar,
+                        UiValue::Length(Length::Percent(22.0)),
+                    );
+                    let point = self.tree.visual_bounds(source).map_or([0.0; 2], |bounds| {
+                        [
+                            bounds.x + bounds.width * 0.5,
+                            bounds.y + bounds.height * 0.5,
+                        ]
+                    });
+                    let _ = self
+                        .tree
+                        .emit_cue(source, CueTrigger::Click, source_kind, seat, point);
+                    self.reset_cooldown();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<()> {
         self.base
-            .flush(&mut self.tree, &mut self.store, &mut self.mount)?;
+            .flush_bundle(&mut self.tree, &mut self.store, &mut self.mount)?;
+        self.published_revision = self.store.value_revision();
+        self.published_input = self.tree.input_activity();
+        self.published_motion_preference = self.tree.motion_preference_revision();
         Ok(())
     }
 

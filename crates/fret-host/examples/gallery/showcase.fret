@@ -1,0 +1,182 @@
+@fret(1)
+import { AppTokens, Badge, Button, CardFrame, Dialog, Input, Switch } from "@fret_ui/app"
+
+import { Gallery as StudioGallery } from "@fret_ui/stories/studio/workspace.fret"
+
+import { StudioTokens, studio_dark, studio_high_contrast, studio_light } from "@fret_ui/studio"
+
+import { GalleryCommandPalette } from "@fret_ui/stories/app/_command_palette.fret"
+
+import { ShowcaseBar, current_theme } from "./chrome.fret"
+
+export import { GalleryOutlinerRow } from "./outliner_row.fret"
+
+import {
+    dark as app_dark,
+    light as app_light,
+    high_contrast as app_high_contrast,
+} from "@fret_ui/app"
+
+struct ShowcaseSettings {
+    name: String
+    samples: Int
+}
+
+extern readonly committed_settings: ShowcaseSettings = "showcase.settings"
+
+extern readonly settings_can_undo: Bool? = "showcase.settings_can_undo"
+
+action settings_opened() = "preview.settings.open"
+
+action settings_reloaded() = "preview.settings.reload"
+
+action settings_closed() = "preview.settings.close"
+
+action settings_saved() = "preview.settings.save"
+
+action settings_undone() = "preview.settings.undo"
+
+export component StudioShowcase() {
+    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base)
+        @theme(
+            apply: [
+                current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+                current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+            ],
+        ) {
+        ShowcaseBar(view: "studio")
+        col(w: .fill, h: 1fr, pad: 8dp) {
+            StudioGallery()
+        }
+        GalleryCommandPalette()
+    }
+}
+
+export component DualShowcase() {
+    state settings_open: Bool = false
+    state settings_dirty: Bool = false
+    state settings_stale: Bool = false
+    state settings_error: String = ""
+    state draft_name: String = ""
+    state draft_samples: String = ""
+    state live_sync: Bool = true
+
+    col(key: "showcase_root", w: 100vw, h: 100vh, bg: $StudioTokens.surface.base)
+        @theme(
+            apply: [
+                current_theme == "light" ? app_light : current_theme == "high-contrast" ? app_high_contrast : app_dark,
+                current_theme == "light" ? studio_light : current_theme == "high-contrast" ? studio_high_contrast : studio_dark,
+            ],
+        ) {
+        ShowcaseBar(view: "dual")
+        row(w: .fill, h: 1fr, pad: 12dp, gap: 12dp, align_y: .stretch) {
+            col(
+                w: clamp(230dp, 28vw, 336dp),
+                pad: $AppTokens.space.md,
+                bg: $AppTokens.surface.base,
+                border: { width: 1dp, color: $AppTokens.border.subtle },
+                radius: $AppTokens.radius.lg,
+            ) {
+                CardFrame(
+                    title: "Project settings",
+                    description: "App workspace settings alongside the Studio inspector.",
+                ) {
+                    fill {
+                        Badge(label: "Ready", tone: .Success)
+                        text(
+                            f"Project: {committed_settings.name}",
+                            key: "committed_name",
+                            color: $AppTokens.text.primary,
+                        )
+                        text(
+                            f"Samples: {committed_settings.samples}",
+                            key: "committed_samples",
+                            color: $AppTokens.text.primary,
+                        )
+                        Switch(label: "Live preview sync", checked <=> live_sync)
+                        Dialog(
+                            open <=> settings_open,
+                            title: "Project settings",
+                            trigger_label: "Edit project settings",
+                            request_open: true,
+                            request_close: true,
+                            request_dismiss: true,
+                        ) {
+                            on open => emit settings_opened()
+                            on close => emit settings_closed()
+                            on dismiss => emit settings_closed()
+                            on confirm => emit settings_saved()
+                            fill body {
+                                col(gap: $AppTokens.space.md) {
+                                    if settings_stale {
+                                        text(
+                                            "Project settings changed elsewhere. Reload to edit the current values.",
+                                            key: "settings_conflict",
+                                            role: .alert,
+                                            a11y_live: .assertive,
+                                            color: $AppTokens.status.warning,
+                                        )
+                                        Button(
+                                            label: "Reload settings",
+                                            variant: .Outline,
+                                            test_id: "settings-reload",
+                                        ) {
+                                            on activate => emit settings_reloaded()
+                                        }
+                                    }
+                                    Input(
+                                        label: "Project name",
+                                        value <=> draft_name,
+                                        autofocus: true,
+                                    )
+                                    Input(
+                                        label: "Samples",
+                                        description: settings_error == "" ? "Range: 1–64 samples." : "",
+                                        error: settings_error,
+                                        value <=> draft_samples,
+                                        numeric: true,
+                                    )
+                                    if settings_dirty {
+                                        text(
+                                            "Unsaved changes",
+                                            key: "settings_dirty",
+                                            role: .status,
+                                            color: $AppTokens.text.primary,
+                                        )
+                                    }
+                                }
+                            }
+                            fill footer {
+                                Button(label: "Cancel", variant: .Outline) {
+                                    on activate => emit settings_closed()
+                                }
+                                Button(label: "Save") {
+                                    on activate => emit settings_saved()
+                                }
+                            }
+                        }
+                        Button(
+                            label: "Undo settings change",
+                            variant: .Ghost,
+                            disabled: !(settings_can_undo ?? false),
+                            test_id: "settings-undo",
+                        ) {
+                            on activate => emit settings_undone()
+                        }
+                    }
+                }
+            }
+            col(
+                w: 1fr,
+                h: .fill,
+                pad: 6dp,
+                bg: $StudioTokens.surface.base,
+                border: { width: 1dp, color: $StudioTokens.border.subtle },
+                radius: $StudioTokens.radius.sm,
+            ) {
+                StudioGallery()
+            }
+        }
+        GalleryCommandPalette()
+    }
+}

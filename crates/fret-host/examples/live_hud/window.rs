@@ -5,7 +5,7 @@ use std::time::Instant;
 use fret_core::input::PointerPhase;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use fret_core::{ActiveInputDevice, NavDirection};
-use fret_core::{InputEvent, Modifiers, PointerButton, PointerId};
+use fret_core::{InputEvent, Modifiers, PointerButton, PointerId, WakeDemand};
 use fret_host::session::{NativeKey, SurfaceCoordinates};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
@@ -14,7 +14,7 @@ use winit::event::{
     PointerSource, WindowEvent,
 };
 use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{
     ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window, WindowAttributes,
@@ -53,6 +53,7 @@ struct Windowed {
     config: wgpu::SurfaceConfiguration,
     coordinates: SurfaceCoordinates,
     inner_size: PhysicalSize<u32>,
+    occluded: bool,
     live: Live,
     cursor: Option<PhysicalPosition<f64>>,
     modifiers: NativeModifiers,
@@ -122,7 +123,12 @@ impl ApplicationHandler for App {
                 }
                 state.window.request_redraw();
             }
-            WindowEvent::Occluded(false) => state.window.request_redraw(),
+            WindowEvent::Occluded(occluded) => {
+                state.occluded = occluded;
+                if !occluded {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if state.live.gpu.errors.is_lost() {
                     if let Err(error) = state.recover_gpu() {
@@ -254,32 +260,23 @@ impl ApplicationHandler for App {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
-        use gilrs::{Button, EventType};
-        use winit::event_loop::ControlFlow;
-
         let Some(state) = &mut self.state else { return };
-        if state.gamepads.is_none() {
-            return;
-        }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + std::time::Duration::from_millis(8),
-        ));
-        while let Some(event) = state.gamepads.as_mut().and_then(gilrs::Gilrs::next_event) {
-            if !state.window.has_focus() {
-                continue;
-            }
-            let input = match event.event {
-                EventType::ButtonPressed(Button::DPadUp, _) => Pad::Move(NavDirection::Up),
-                EventType::ButtonPressed(Button::DPadDown, _) => Pad::Move(NavDirection::Down),
-                EventType::ButtonPressed(Button::DPadLeft, _) => Pad::Move(NavDirection::Left),
-                EventType::ButtonPressed(Button::DPadRight, _) => Pad::Move(NavDirection::Right),
-                EventType::ButtonPressed(Button::South, _) => Pad::Confirm,
-                _ => continue,
-            };
-            state.input(input, ActiveInputDevice::Gamepad);
-        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        state.poll_gamepads();
+        let now = Instant::now();
+        let deadline = state.redraw_deadline(now);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let deadline = deadline
+            .into_iter()
+            .chain(
+                state
+                    .gamepads
+                    .as_ref()
+                    .map(|_| now + std::time::Duration::from_millis(8)),
+            )
+            .min();
+        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -326,12 +323,54 @@ impl Windowed {
             config,
             coordinates,
             inner_size: size,
+            occluded: false,
             live,
             cursor: None,
             modifiers: NativeModifiers::default(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             gamepads,
         })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn poll_gamepads(&mut self) {
+        use gilrs::{Button, EventType};
+
+        while let Some(event) = self.gamepads.as_mut().and_then(gilrs::Gilrs::next_event) {
+            if !self.window.has_focus() {
+                continue;
+            }
+            let input = match event.event {
+                EventType::ButtonPressed(Button::DPadUp, _) => Pad::Move(NavDirection::Up),
+                EventType::ButtonPressed(Button::DPadDown, _) => Pad::Move(NavDirection::Down),
+                EventType::ButtonPressed(Button::DPadLeft, _) => Pad::Move(NavDirection::Left),
+                EventType::ButtonPressed(Button::DPadRight, _) => Pad::Move(NavDirection::Right),
+                EventType::ButtonPressed(Button::South, _) => Pad::Confirm,
+                _ => continue,
+            };
+            self.input(input, ActiveInputDevice::Gamepad);
+        }
+    }
+
+    fn redraw_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.occluded
+            || self.coordinates.pixels.contains(&0)
+            || self.window.is_minimized() == Some(true)
+        {
+            return None;
+        }
+        match self.live.hud.wake_demand() {
+            WakeDemand::Parked => {}
+            WakeDemand::ContinuousFrame => self.window.request_redraw(),
+            WakeDemand::OneShotDeadline { deadline_ns } => {
+                let deadline = self.live.hud.wake_instant(deadline_ns)?;
+                if deadline > now {
+                    return Some(deadline);
+                }
+                self.window.request_redraw();
+            }
+        }
+        None
     }
 
     fn recover_gpu(&mut self) -> Result<()> {
@@ -432,9 +471,13 @@ impl Windowed {
                 self.window.request_redraw();
                 return Ok(());
             }
-            wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.occluded = true;
+                return Ok(());
+            }
             wgpu::CurrentSurfaceTexture::Validation => return Err("invalid HUD surface".into()),
         };
+        self.occluded = false;
         let surface = self.coordinates.surface();
         let view = frame.texture.create_view(&Default::default());
         self.live
@@ -462,8 +505,6 @@ impl Windowed {
         self.live.gpu.queue.present(frame);
         if suboptimal {
             self.resize(self.window.surface_size());
-        } else if self.live.hud.needs_redraw() {
-            self.window.request_redraw();
         }
         Ok(())
     }

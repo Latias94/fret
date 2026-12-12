@@ -9,7 +9,7 @@ use fret_core::{
     diagnostics::WakeSourceKind,
     input::{DragKindId, DragPayload, DropZone, PointerPhase, PointerSequenceKey},
 };
-use fret_data::{DataStore, UiValue, VirtualRowPool, parse_blueprint, patch::patch_blueprint};
+use fret_data::{DataStore, UiValue, VirtualRowPool, parse_blueprint};
 use fret_render::UiSurface;
 
 use super::*;
@@ -30,32 +30,37 @@ impl TreeChangeHandler for Changes {
 fn hostile_style_reload_preserves_live_input_and_slot_aba_rejects_stale_delivery() {
     const SHELL: &str = r##"
 @fret(1)
-style (.shell) { padding-left: 0px; bg: #142638; }
-style (.row-slot) { width: 210px; }
-template Main {
-    box {
-        class: "shell"; width: 300px; height: 160px;
-        host_slot { key: "rows"; class: "row-slot"; height: 100px; }
-        box { key: "sender"; width: 40px; height: 30px; }
+skin Shell {
+    pad_start: 0dp
+    bg: #142638
+}
+
+export component Main() {
+    col(w: 300dp, h: 160dp, skin: Shell) {
+        host_slot &rows(key: "rows", w: 210dp, h: 100dp)
+        frame &sender(key: "sender", w: 40dp, h: 30dp)
     }
 }
 "##;
     const ROW: &str = r#"
 @fret(1)
+extern amount: Number
 action stale_click()
-action flip_complete()
-template Row {
+
+export component Row() {
     state caption: String = ""
-    box {
-        key: "row"; width: 100%; height: 70px; flex-direction: "column";
-        on transition_end => emit flip_complete()
-        drag_number {
-            key: "number"; value <=> amount;
-            box @part(handle) { key: "handle"; width: 50px; height: 22px; }
-            text_input @part(input) { width: 75px; height: 22px; }
+
+    col &row(key: "row", w: .fill, h: 70dp) {
+        drag_number &number(key: "number", value <=> amount) {
+            row {
+                frame &handle(key: "handle", w: 50dp, h: 22dp) as part handle
+                text_input(w: 75dp, h: 22dp) as part input
+            }
         }
-        text_input { key: "editor"; value <=> caption; width: 130px; height: 22px; }
-        button { key: "button"; width: 45px; height: 22px; on click => emit stale_click(); }
+        text_input &editor(key: "editor", value <=> caption, w: 130dp, h: 22dp)
+        button &button(key: "button", w: 45dp, h: 22dp) {
+            on click => emit stale_click()
+        }
     }
 }
 "#;
@@ -95,7 +100,7 @@ template Row {
             container,
             [(key, values.as_slice())],
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("row {key}: {error}"));
     };
     rebind(&mut ui, &mut pool, "A", "initial A");
     let mount = pool.row_mount(&"A").unwrap();
@@ -171,16 +176,17 @@ template Row {
     let before = ui.tree.bounds(row).unwrap();
 
     let reload = SHELL
-        .replace("padding-left: 0px", "padding-left: 16px")
-        .replace("210px", "230px")
+        .replace("pad_start: 0dp", "pad_start: 16dp")
+        .replace("210dp", "230dp")
         .replace("#142638", "#243648");
-    patch_blueprint(
-        &mut ui.tree,
-        &mut ui.store,
-        &mut shell,
-        parse_blueprint(&reload).unwrap(),
-    )
-    .unwrap();
+    ui.controls
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut shell,
+            parse_blueprint(&reload).unwrap(),
+        )
+        .unwrap();
     ui.flush_with_mount_deltas(&mut text, [&mut shell], |_, _, _, _| {})
         .unwrap();
     ui.layout(surface, &mut text);
@@ -307,6 +313,7 @@ template Row {
             (actions, stamps)
         });
     let (stale_completion, mut stale_stamp) = completion.unwrap();
+    ui.tree.clear_completed_exit(button);
     ui.tree.request_anim_frame(row);
     assert!(ui.tree.has_anim_frame_request());
 
@@ -427,7 +434,9 @@ template Row {
     assert_ne!(native_ime.stamp(SURFACE, &ui), Some(old_session));
     assert_eq!(ui.tree.text_edit(editor).unwrap().doc_revision(), revision);
 
-    // Positive completion on the replacement occupant uses the same physical node and handler.
+    let completion = ui.store.action_interner_mut().intern("flip_complete");
+    ui.tree
+        .set_event_actions(row, &[(EventKind::TransitionEnd, completion)]);
     ui.tree
         .node_mut(row)
         .unwrap()
@@ -451,7 +460,6 @@ template Row {
     );
     assert_eq!(wake_sources(&ui), 1);
     let _ = ui.tree.tick_animations_for_frame(4, 0.5);
-    let completion = ui.store.action_interner_mut().intern("flip_complete");
     assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
         [UiAction::Trigger { action, source, source_kind: ChangeSource::Programmatic, .. }] if *action == completion && *source == row));
     println!(

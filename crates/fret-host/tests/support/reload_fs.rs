@@ -107,6 +107,41 @@ fn native_watch_reloads_atomic_saves_with_more_than_300_cached_files() {
     assert_eq!(ready(&mut assets, "asset-0.fret", b"old"), untouched);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn directory_watch_publishes_consecutive_atomic_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("watched");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("hud.fret");
+    fs::write(&source, b"before").unwrap();
+
+    let (send, wake) = mpsc::channel();
+    let mut assets = FsAssetProvider::with_watcher::<notify::NullWatcher>(&root, move || {
+        let _ = send.send(());
+    })
+    .unwrap();
+    assets.watch_atomic_saves().unwrap();
+    let revision = ready(&mut assets, "hud.fret", b"before");
+    assert!(assets.poll_changes().changed.is_empty());
+
+    for (bytes, change) in [(b"first".as_slice(), 1), (b"second".as_slice(), 2)] {
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        staged.write_all(bytes).unwrap();
+        staged.persist(&source).unwrap();
+        wake.recv_timeout(Duration::from_secs(5)).unwrap();
+        let changes = assets.poll_changes();
+        assert!(changes.errors.is_empty());
+        assert_eq!(changes.changed, [AssetUri::new("hud.fret").unwrap()]);
+        assert_eq!(ready(&mut assets, "hud.fret", bytes), revision + change);
+    }
+    drop(assets);
+    assert_eq!(
+        wake.recv_timeout(Duration::from_secs(5)),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
 fn wait_for_change(assets: &mut FsAssetProvider, wake: &Receiver<()>, uri: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -604,7 +639,7 @@ fn scoped_mount_refreshes_a_cached_package_uri() {
 #[test]
 fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
     use crate::hot_reload::{LiveBlueprint, ReloadOutcome};
-    use fret_core::{NodeKind, NodeStyle, UiTree};
+    use fret_core::{NodeKind, NodeStyle, UiTree, text::TextContent};
     use fret_data::{
         BlueprintDraft, DataStore, MountId, SandboxPolicy,
         asset::{
@@ -618,24 +653,32 @@ fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
     let denied = "@org/pkg/secret.fret";
     let path = mounted.join("parts/panel.fret");
     let initial = br#"@fret(1)
-@tokens { export title: String = "before" }"#;
+export const title: String = "before""#;
     let replacement = br#"@fret(1)
-@tokens { export title: String = "after" }"#;
+export const title: String = "after""#;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, initial).unwrap();
-    fs::write(mounted.join("secret.fret"), b"@fret(1)\ntemplate Secret {}").unwrap();
+    fs::write(
+        mounted.join("secret.fret"),
+        b"@fret(1)\nexport const secret: String = \"hidden\"",
+    )
+    .unwrap();
 
     let (mut overlay, send) = injected(dir.path());
     overlay.mount_package("@org/pkg", &mounted).unwrap();
     let mut memory = MemoryAssetProvider::new(overlay.package_roots().clone());
-    let root = AssetUri::new("main.fret").unwrap();
+    let root = overlay
+        .package_roots()
+        .resolve("@org/pkg/main.fret")
+        .unwrap();
     memory
         .insert(
             root.as_str(),
             AssetBytes::Static(
                 br#"@fret(1)
-import "@org/pkg/parts/panel.fret"
-template Main { text &label { value: $(title) } }"#,
+import { title } from "./parts/panel.fret"
+
+export component Main() { text &label(title) }"#,
             ),
         )
         .unwrap();
@@ -644,7 +687,7 @@ template Main { text &label { value: $(title) } }"#,
             entry,
             AssetBytes::Static(
                 br#"@fret(1)
-@tokens { export title: String = "fallback" }"#,
+export const title: String = "fallback""#,
             ),
         )
         .unwrap();
@@ -665,8 +708,11 @@ template Main { text &label { value: $(title) } }"#,
         .unwrap();
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
     tree.append_child(surface, mount.root()).unwrap();
-    let label = tree.children(mount.root())[0];
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("before".into())));
+    let label = mount.named_node("label").unwrap();
+    assert_eq!(
+        tree.text_content(label).map(TextContent::as_str),
+        Some("before")
+    );
 
     let report_save = || {
         send.send(Ok(Event::new(EventKind::Any).add_path(path.clone())))
@@ -675,8 +721,9 @@ template Main { text &label { value: $(title) } }"#,
     fs::write(
         &path,
         br#"@fret(1)
-import "../secret.fret"
-@tokens { export title: String = "denied" }"#,
+import { secret } from "../secret.fret"
+
+export const title: String = secret"#,
     )
     .unwrap();
     report_save();
@@ -692,7 +739,10 @@ import "../secret.fret"
         .unwrap_err();
     assert!(error.to_string().contains(denied));
     assert_eq!(assets.primary_mut().revision(denied), None);
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("before".into())));
+    assert_eq!(
+        tree.text_content(label).map(TextContent::as_str),
+        Some("before")
+    );
 
     fs::write(&path, replacement).unwrap();
     report_save();
@@ -704,7 +754,10 @@ import "../secret.fret"
         ReloadOutcome::Applied
     );
     assert_eq!(tree.children(mount.root()), [label]);
-    assert_eq!(tree.kind(label), Some(&NodeKind::Text("after".into())));
+    assert_eq!(
+        tree.text_content(label).map(TextContent::as_str),
+        Some("after")
+    );
 }
 
 #[test]

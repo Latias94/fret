@@ -15,8 +15,8 @@ fonts, and hot reload. The third selects WGPU with the same application features
 The CPU-only dependency closure excludes `wgpu`, `naga`, and `fret-wgpu`.
 
 The `@fret(1)` module exports `Settings` and binds the writable extern with
-`ConnectionDetails(checked <=> settings_show_details)`. The component wraps
-`headless::Switch` and binds its trigger with `value <=> checked`.
+`switch(value <=> settings_show_details)`. The switch owns keyboard activation
+and exposes the authored `trigger` part as its focus target.
 
 Click **Show connection details** or focus the switch with Tab and press Space.
 The binding publishes a `UiAction::SetPath` for `settings.show_details`. The host

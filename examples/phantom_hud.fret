@@ -44,6 +44,12 @@ extern readonly portrait_texture: AssetRef<Image> = "hud.portrait"
 
 extern readonly mask_texture: AssetRef<Image> = "hud.mask"
 
+extern readonly ultimate_cue: AssetRef<Cue> = "hud.ultimate_cue"
+
+extern readonly input_prompt_text: String = "hud.input_prompt"
+
+extern readonly charge_prompt_text: String = "hud.charge_prompt"
+
 action phantom_strike() = "phantom.strike"
 
 action phantom_relay() = "phantom.relay"
@@ -145,10 +151,16 @@ skin DialogueCopy {
 keyframes cutin_in { from { opacity: 0.0 } to { opacity: 1.0 } }
 
 component RiftCharge() wraps headless::HoldButton {
-    out hold_duration: Duration = 700ms
-    out cancel_distance: Length = 9px
-
-    stack &ultimate(key: "ultimate", w: 232px, h: 38px, hit: .passthrough) {
+    stack &ultimate(
+        key: "ultimate",
+        w: 232px,
+        h: 38px,
+        hit: .passthrough,
+        hold_duration: 700ms,
+        cancel_threshold: 9px,
+        cue_asset: ultimate_cue,
+        cue_haptic: .heavy,
+    ) {
         row &ult_trigger(key: "ult-trigger", skin: RiftChargeKey, a11y_label: "Sever the rift")
             as part trigger {
             on press => emit phantom_ultimate()
@@ -177,9 +189,7 @@ component SkillOption(
 }
 
 component SkillWheel() wraps headless::RadialMenu {
-    out deadzone: Length = 22px
-
-    stack &wheel(key: "wheel", w: 344px, h: 266px, anchor: .center, hit: .opaque) {
+    stack &wheel(key: "wheel", w: 344px, h: 266px, anchor: .center, hit: .opaque, deadzone: 22px) {
         frame(
             w: 328px,
             h: 252px,
@@ -236,6 +246,7 @@ export component PhantomHud() {
             offset_x: -40px,
             offset_y: 34px,
             skin: RiftPlate,
+            color_matrix: hud_filter,
             rotate: -3deg,
         ) {
             text("VESPER  /  RIFT OPERATIVE", color: $rift.amber, skin: RiftMicro)
@@ -263,6 +274,7 @@ export component PhantomHud() {
                 font_style: .italic,
                 font_weight: 800,
                 color: $rift.paper,
+                text_effect: "shake(0.45, 12)",
             )
             frame(w: 150px, h: 3px, bg: #65243a) {
                 frame(w: sentinel_bar, bg: $rift.red, h: .fill)
@@ -290,6 +302,7 @@ export component PhantomHud() {
             anchor: .bottom_start,
             offset_x: 39px,
             offset_y: -34px,
+            color_matrix: hud_filter,
         ) {
             text("FIELD COMMANDS", color: $rift.amber, hit: .none, skin: RiftMicro)
             row(gap: 6px, h: 40px, hit: .passthrough) {
@@ -340,14 +353,14 @@ export component PhantomHud() {
             }
             RiftCharge()
             text &charge_prompt(
-                "HOLD  A / SPACE  /  ULTIMATE",
+                charge_prompt_text,
                 key: "charge-prompt",
                 hit: .none,
                 skin: RiftMicro,
             )
         }
         text &input_prompt(
-            "ARROWS / LS MOVE   /   ENTER / A SELECT   /   R RELAY",
+            input_prompt_text,
             key: "input-prompt",
             h: 17px,
             hit: .none,
@@ -376,20 +389,15 @@ export component PhantomHud() {
                 offset_x: 25%,
                 offset_y: -62px,
             ) {
-                frame &dialogue_frame(
+                nine_slice &dialogue_frame(
                     key: "dialogue-frame",
                     w: .fill,
                     h: .fill,
-                    bg_image: {
-                        src: frame_texture,
-                        slice: {
-                            top: frame_insets.1,
-                            bottom: frame_insets.3,
-                            start: frame_insets.0,
-                            end: frame_insets.2,
-                        },
-                        repeat: .both,
-                    },
+                    texture: frame_texture,
+                    nine_slice: frame_insets,
+                    nine_slice_x: .tile,
+                    nine_slice_y: .tile,
+                    omit_center: true,
                 )
                 frame(w: 108px, h: 103px, bg: #6d213b, offset_x: 13px, offset_y: 11px) {
                     image(portrait_texture, w: 100%, h: 100%, hit: .none)
@@ -401,6 +409,7 @@ export component PhantomHud() {
                         key: "dialogue-copy",
                         visible_chars: 0,
                         visible_chars_mode: .after_shaping,
+                        text_effect: "wave(0.8, 0.5, 5)",
                         skin: DialogueCopy,
                     )
                 }
@@ -417,6 +426,7 @@ export component PhantomHud() {
                 hit: .none,
                 isolation: .isolate,
                 backdrop_blur: 13px,
+                backdrop_saturation: 0.4,
                 offset_y: 195px,
             )
                 @animation(
@@ -459,6 +469,7 @@ export component PhantomHud() {
                         color: $rift.amber,
                         offset_x: 133px,
                         offset_y: 86px,
+                        text_effect: "jitter(1.2, 10)",
                         skin: RiftTitle,
                     )
                     image(mask_texture, w: .fill, h: .fill, blend_mode: .dst_in, hit: .none)

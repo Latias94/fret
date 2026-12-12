@@ -1,0 +1,161 @@
+@fret(1)
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { StudioTokens } from "@fret_ui/studio/themes/dark.fret"
+
+export {
+    studio_dark as dark,
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+} from "@fret_ui/studio"
+
+extern outliner_query: String = "editor.outliner_query"
+
+extern outliner_selection: List<RowKey> = "editor.outliner_selection"
+
+struct RenameRequest {
+    key: RowKey
+    label: String
+}
+
+action commit_rename(RenameRequest) = "editor.outliner_commit"
+
+action visibility(String) = "editor.outliner_eye"
+
+action lock(String) = "editor.outliner_lock"
+
+action layer(String) = "editor.outliner_layer"
+
+skin RowSkin {
+    color: $StudioTokens.text.primary
+    radius: $StudioTokens.radius.xs
+    when .hover { bg: $StudioTokens.surface.hover }
+    when .selected { bg: $StudioTokens.accent.subtle }
+    when .drop_target { bg: $StudioTokens.status.success_tint }
+}
+
+skin RowButton {
+    w: 22dp
+    h: .fill
+    radius: $StudioTokens.radius.xs
+    when .hover && !.disabled { bg: $StudioTokens.surface.hover }
+    when .checked { bg: $StudioTokens.accent.subtle }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $StudioTokens.border.focus } }
+}
+
+component OutlinerAction(key: String, label: String, glyph: AssetRef<Icon>) {
+    event click()
+
+    button(key: key, skin: RowButton, a11y_label: label) {
+        on click => emit self::click()
+        icon(glyph, size: 14dp, anchor: .center, a11y: .decorative, hit: .none)
+    }
+}
+
+export component EditorOutliner() {
+    out guide_color: Color = $StudioTokens.border.subtle
+    out match_color: Color = $StudioTokens.accent.primary
+
+    Outline {
+        on rename(key, label) => emit commit_rename({ key: key, label: label })
+    }
+}
+
+component Outline() wraps headless::TreeView {
+    event rename(key: RowKey, label: String)
+
+    col(
+        key: "outline",
+        w: .fill,
+        h: .fill,
+        bg: $StudioTokens.surface.panel,
+        text_style: $StudioTokens.font.body,
+        a11y_label: "Outliner",
+        value <=> outliner_selection,
+        selection_mode: "multiple",
+        row_template: "EditorOutlinerRow",
+        row_height: 22,
+        row_capacity: 160,
+        drag_kind: 1179796820,
+    ) {
+        row(w: .fill, pad: $StudioTokens.space.sm, gap: $StudioTokens.space.sm, align_y: .center) {
+            text("Outliner", font_weight: 600, selectable: false)
+            text_input(
+                key: "outline-search",
+                w: 1fr,
+                h: clamp(24dp, .fit, 60dp),
+                bg: $StudioTokens.surface.input,
+                border: { width: 1dp, color: $StudioTokens.border.control },
+                radius: $StudioTokens.radius.sm,
+                pad_x: $StudioTokens.space.sm,
+                value <=> outliner_query using .change,
+                a11y_label: "Search objects",
+                placeholder: "Search objects…",
+            )
+        }
+        stack(w: .fill, h: 1fr) {
+            scroll_view(key: "rows", w: .fill, h: .fill, axis: .y, focusable: false)
+                as part viewport {
+                host_slot(key: "outline-content", w: .fill, h: .fit) as part content
+            }
+            text(
+                "",
+                key: "outline-sticky",
+                w: .fill,
+                h: 22dp,
+                anchor: .top_start,
+                bg: $StudioTokens.surface.section,
+                font_weight: 600,
+                hit: .none,
+                selectable: false,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+export component EditorOutlinerRow() {
+    state row_key: String = ""
+    state label: String = ""
+
+    row(key: "outline-row", w: .fill, h: 22dp, align_y: .center, skin: RowSkin, a11y_label: label)
+        as export part item: Skin<Paint> {
+        stack(w: 0dp, h: .fill, hit: .none, a11y: .decorative) as export part indent: Skin<Paint> {
+            frame(key: "indent-guides", w: .fill, h: .fill, hit: .none, a11y: .decorative)
+        }
+        stack &fold(key: "outline-fold", w: 16dp, skin: RowButton, a11y_label: "Expand or collapse")
+            as export part trigger: Skin<Paint> {
+            icon(
+                $Icons.chevron_right,
+                size: 12dp,
+                mirror_rtl: true,
+                anchor: .center,
+                a11y: .decorative,
+                hit: .none,
+            ) @visual_from(&fold, .open) {
+                when .open { rotate: 90deg }
+            }
+        }
+        stack(w: 1fr, h: .fill) {
+            rich_text(
+                rich([span(label)]),
+                key: "outline-label",
+                w: .fill,
+                anchor: .start,
+                truncate: true,
+                selectable: false,
+            ) as export part label: Skin<Paint, Typography>
+            text_input(w: .fill, h: .fill, anchor: .top_start, a11y_label: "Object name")
+                as export part input: Skin<Paint, Typography>
+        }
+        OutlinerAction(key: "outline-eye", label: "Toggle visibility", glyph: $Icons.eye) {
+            on click => emit visibility(row_key)
+        }
+        OutlinerAction(key: "outline-lock", label: "Toggle lock", glyph: $Icons.lock) {
+            on click => emit lock(row_key)
+        }
+        OutlinerAction(key: "outline-layer", label: "Change layer", glyph: $Icons.layers) {
+            on click => emit layer(row_key)
+        }
+    }
+}

@@ -162,15 +162,15 @@ fn parse_samples(text: &str) -> Option<u8> {
 }
 
 fn draft_text<'a>(store: &'a DataStore, mount: &MountedBlueprint, name: &str) -> &'a str {
-    store
-        .find_path(&mount.namespace().qualify(name))
+    mount
+        .state_path(None, name)
         .and_then(|path| store.get(path))
         .and_then(UiValue::as_str)
         .unwrap_or_default()
 }
 
 fn set(store: &mut DataStore, mount: &MountedBlueprint, name: &str, value: UiValue) {
-    if let Some(path) = store.find_path(&mount.namespace().qualify(name)) {
+    if let Some(path) = mount.state_path(None, name) {
         let _ = store.set(path, value);
     }
 }

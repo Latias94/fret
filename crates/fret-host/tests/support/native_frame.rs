@@ -176,36 +176,40 @@ fn tree_view_fixture() -> (
         r#"
         @fret(1)
 
-        action rename(Value)
-        template Main {
-            tree_view &outline {
-                key: "outline"
-                row-height: 20
-                on rename(request) => emit rename(request)
-                scroll_view &rows {
-                    key: "rows"
-                    scroll-axis: "vertical"
-                    width: 120px
-                    height: 60px
-                    host_slot &content @part(content) {
-                        key: "content"
-                        width: 120px
-                        flex-direction: "column"
-                    }
+        action rename(key: RowKey, label: String)
+
+        component Outline() wraps headless::TreeView {
+            event rename(key: RowKey, label: String)
+
+            col &outline(
+                key: "outline",
+                row_height: 20,
+                row_template: "Row",
+                row_capacity: 8,
+                w: 120dp,
+                h: 60dp,
+            ) {
+                scroll_view &rows(key: "rows", axis: .y, w: 120dp, h: 60dp) as part viewport {
+                    host_slot &content(key: "content", w: 120dp, h: .fit) as part content
                 }
             }
         }
-        template Row {
-            state row_key: String = ""
+
+        export component Main() {
+            Outline {
+                on rename(key: row, label: label) => emit rename(key: row, label: label)
+            }
+        }
+
+        export component Row() {
+            state row_key: RowKey = 0u64
             state label: String = ""
-            box @part(item) {
-                width: 120px
-                height: 20px
-                text_input &rename @part(input) {
-                    key: "rename"
-                    width: 100px
-                    height: 20px
-                }
+
+                row(w: 120dp, h: 20dp) as export part item: Skin<Paint> {
+                    text_input &rename(
+                        key: "rename", w: 100dp, h: 20dp, select_all_on_focus: true, clear_on_escape: false,
+                    )
+                        as export part input: Skin<Paint, Typography>
             }
         }
         "#,
@@ -213,20 +217,16 @@ fn tree_view_fixture() -> (
     let outline = ui.tree.find_by_key(ui.root, "outline").unwrap();
     let control = ui.controls.control(outline).unwrap();
     ui.controls
-        .set_tree_view_skin(
-            &mut ui.tree,
-            &mut ui.store,
-            &app.0,
-            control,
-            fret_base::TreeViewSkin::new(app.0.module().clone(), "Row", 8),
-        )
-        .unwrap();
-    ui.controls
-        .set_tree_view_rows(
+        .set_tree_view_rows_by_key(
             &mut ui.tree,
             &mut ui.store,
             control,
-            (0..100).map(|i| fret_base::TreeRow::new(format!("row-{i}"), format!("Row {i}"))),
+            (0..100).map(|index| {
+                fret_base::TreeRow::new_typed(
+                    fret_base::RowKey::Uint(index),
+                    format!("Row {index}"),
+                )
+            }),
         )
         .unwrap();
     (ui, app, input, control)
@@ -235,6 +235,7 @@ fn tree_view_fixture() -> (
 #[test]
 fn pointer_input_reconciles_virtual_rows_after_programmatic_scroll() {
     use crate::session::input::surface_input;
+    use fret_base::RowKey;
     use fret_core::PointerButton;
 
     let (mut ui, mut app, input, control) = tree_view_fixture();
@@ -246,10 +247,11 @@ fn pointer_input_reconciles_virtual_rows_after_programmatic_scroll() {
         ui.controls
             .tree_view(control)
             .unwrap()
-            .row_node("row-40")
+            .row_node_by_key(&RowKey::Uint(40))
             .is_none()
     );
     assert!(ui.tree.set_scroll_offset(viewport, [0.0, 800.0]));
+    assert_eq!(ui.tree.scroll_offset(viewport), [0.0, 800.0]);
     let bounds = ui.tree.bounds(viewport).unwrap();
     let press = InputEvent::PointerDown {
         id: PointerId::Mouse,
@@ -262,30 +264,55 @@ fn pointer_input_reconciles_virtual_rows_after_programmatic_scroll() {
         .controls
         .tree_view(control)
         .unwrap()
-        .row_node("row-40")
-        .unwrap();
-    assert_eq!(surface_input(&mut ui, &press, |_| None).target, Some(row));
+        .row_node_by_key(&RowKey::Uint(40))
+        .unwrap_or_else(|| {
+            panic!(
+                "row 40 not mounted at offset {:?}, mounted rows: {:?}",
+                ui.tree.scroll_offset(viewport),
+                ui.controls
+                    .tree_view(control)
+                    .unwrap()
+                    .mounted_rows()
+                    .collect::<Vec<_>>()
+            )
+        });
+    let hit = surface_input(&mut ui, &press, |_| None).target.unwrap();
+    assert!(std::iter::successors(Some(hit), |&node| ui.tree.parent(node)).any(|node| node == row));
 }
 
 #[test]
 fn relayout_preserves_the_tree_view_rename_draft() {
     use crate::session::input::surface_input;
+    use fret_base::RowKey;
     use fret_core::{KeyCode, KeyStroke, SeatId, UiAction};
 
     let (mut ui, mut app, input, control) = tree_view_fixture();
     let mut text = TextLayoutCache::new();
     ui.step_with_app(SURFACE, input, &mut text, &mut app)
         .unwrap();
-    assert!(ui.controls.rename_tree_row(
+    assert!(ui.controls.rename_tree_row_by_key(
         &mut ui.tree,
         &mut ui.store,
         ui.root,
         control,
-        "row-0",
+        &RowKey::Uint(0),
         SeatId::PRIMARY
     ));
     let editor = ui.tree.focused().unwrap();
-    surface_input(&mut ui, &InputEvent::TextCommit("Renamed".into()), |_| None);
+    let len = ui
+        .tree
+        .text_edit(editor)
+        .unwrap()
+        .draft()
+        .encode_utf16()
+        .count();
+    assert!(ui.tree.set_text_selection_utf16(editor, [0, len]));
+    let response = surface_input(&mut ui, &InputEvent::TextCommit("Renamed".into()), |_| None);
+    assert!(
+        response.consumed,
+        "{response:?}; {:?}",
+        ui.tree.text_edit(editor)
+    );
     assert_eq!(
         ui.tree.text_edit(editor).map(|edit| edit.draft()),
         Some("Renamed")
@@ -305,7 +332,8 @@ fn relayout_preserves_the_tree_view_rename_draft() {
         repeat: false,
     };
     assert!(surface_input(&mut ui, &confirm, |_| None).consumed);
-    assert!(ui.store.drain_actions(&mut ui.tree).into_iter().any(|action| matches!(action,
+    let batch = ui.store.publish_frame(&mut ui.tree, [&mut app.0]).unwrap();
+    assert!(batch.into_actions().any(|action| matches!(action,
         UiAction::Trigger { action, payload: Some(payload), .. }
             if ui.store.action_interner().resolve(action) == Some("rename")
                 && payload.as_object().and_then(|fields| fields.get("label")).and_then(|value| value.as_str()) == Some("Renamed")
@@ -321,9 +349,11 @@ fn plain_button_space_press_stays_idle_and_an_intercepted_release_cancels_it() {
         r#"
         @fret(1)
         action pressed()
-        template Main {
-            base_button { on press => emit pressed()
-                box &hit @part(trigger) { key: "hit"; width: 100px; height: 24px }
+
+        export component Main() {
+            base_button {
+                on press => emit pressed()
+                frame &hit(key: "hit", w: 100dp, h: 24dp) as part trigger
             }
         }
     "#,
@@ -379,7 +409,7 @@ fn redraw_admits_one_batch_and_flushes_diagnostics_in_stage_order() {
         }
     }
 
-    let (mut ui, mut app, input) = mount_controls("@fret(1)\ntemplate Main { box {} }");
+    let (mut ui, mut app, input) = mount_controls("@fret(1)\nexport component Main() { frame }");
     let sink = Arc::new(Sink::default());
     ui.tree.set_diagnostic_sink(Some(sink.clone()));
     let _ = ui
@@ -432,13 +462,15 @@ fn redraw_admits_one_batch_and_flushes_diagnostics_in_stage_order() {
 fn a_post_publication_frame_write_requests_the_next_on_demand_frame() {
     let (mut ui, mut app, input) = mount_controls(
         r#"@fret(1)
-state ready: Bool = false
-template Main { box { if (ready) { box { key: "ready" } } } }"#,
+export component Main() {
+    state ready: Bool = false
+
+    col {
+        if ready { frame(key: "ready") }
+    }
+}"#,
     );
-    let path = ui
-        .store
-        .find_path(&app.0.namespace().qualify("ready"))
-        .unwrap();
+    let path = app.0.local_path(app.0.root_instance(), "ready").unwrap();
     let mut text = TextLayoutCache::new();
     let mut clipboard = ClipboardService::default();
     let mut actions = super::RedrawActions {
@@ -481,15 +513,10 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
     let source = r#"
         @fret(1)
 
-        template Main {
-            toast_viewport &toasts {
-                key: "toasts"
-                box @part(item) {
-                    width: 100px
-                    height: 20px
-                    text @part(message) {
-                        value: ""
-                    }
+        export component Main() {
+            toast_viewport &toasts(key: "toasts") {
+                frame(w: 100dp, h: 20dp) as part item {
+                    text("") as part message
                 }
             }
         }
@@ -995,30 +1022,13 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
         r#"
         @fret(1)
 
-        template Main {
-            scroll_bar &area {
-                width: 120px
-                height: 100px
-                visibility: "always"
-                min-thumb-length: 48
-                scroll_view @part(viewport) {
-                    width: 120px
-                    height: 100px
-                    focusable: false
-                    scroll-axis: "vertical"
-                    box {
-                        width: 120px
-                        height: 400px
-                        flex-shrink: 0
-                    }
+        export component Main() {
+            scroll_bar &area(w: 120dp, h: 100dp, visibility: .always, min_thumb_length: 48) {
+                scroll_view(w: 120dp, h: 100dp, focusable: false) as part viewport {
+                    frame(w: 120dp, h: 400dp)
                 }
-                box @part(track) {
-                    width: 7px
-                    height: 100px
-                    box @part(thumb) {
-                        width: 7px
-                        bg: #ffffff
-                    }
+                frame(w: 7dp, h: 100dp) as part track {
+                    frame(w: 7dp, bg: #ffffff) as part thumb
                 }
             }
         }
@@ -1148,7 +1158,7 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
 }
 
 #[test]
-fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
+fn on_demand_resize_paints_settled_layout_bindings() {
     use fret_data::{
         DataStore,
         blueprint::parse_blueprint,
@@ -1169,7 +1179,9 @@ fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
         &mut store,
         parse_blueprint(
             r#"@fret(1)
-template Main { text &size { key: "size"; width: 100vw; value: $(self.width) } }"#,
+export component Main() {
+    text &size($view.w < 150dp ? "narrow" : "wide", key: "size", w: 100vw)
+}"#,
         )
         .unwrap(),
         "Main",
@@ -1183,21 +1195,78 @@ template Main { text &size { key: "size"; width: 100vw; value: $(self.width) } }
     assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
     let mut app = App(mounted);
 
-    for width in [100.0, 200.0] {
+    for (width, text_value) in [(100.0, "narrow"), (200.0, "wide")] {
         let input = SurfaceFrameInput::new(root, ViewportMetrics::new([width, 30.0]), 1.0, 0.0);
         let result = ui
             .step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap();
         assert!(!ui.tree.has_active_animations());
-        assert!(redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
+        assert!(result.repainted);
+        assert_eq!(ui.tree.text_content(label).unwrap().as_str(), text_value);
         let result = ui
             .step_with_app(SURFACE, input, &mut text, &mut app)
             .unwrap();
-        assert!(
-            matches!(ui.tree.kind(label), Some(NodeKind::Text(value)) if value.as_str() == width.to_string())
-        );
         assert!(!redraw_after_frame(&mut ui, RedrawPolicy::OnDemand, result));
     }
+}
+
+#[test]
+fn on_demand_resize_updates_a_pooled_tree_window_after_layout() {
+    use fret_base::{RowKey, TreeRow};
+
+    let (mut ui, mut app, _) = mount_controls(
+        r#"@fret(1)
+export component Main() {
+    tree_view(key: "outline", w: 120px, h: 100vh, row_height: 20, row_template: "Entry", row_capacity: 32, row_overscan: 0) {
+        scroll_view(w: 120px, h: 100vh, axis: .y) as part viewport {
+            host_slot(key: "rows", w: 120px, h: .fit) as part content
+        }
+    }
+}
+export component Entry() {
+    state row_key: RowKey = 0u64
+    state label: String = ""
+    row(w: 120px, h: 20px, item_key: row_key) as export part item: Skin<Paint> { text(label) }
+}
+"#,
+    );
+    let outline = ui.tree.find_by_key(ui.root, "outline").unwrap();
+    let control = ui.controls.control(outline).unwrap();
+    ui.controls
+        .set_tree_view_rows_by_key(
+            &mut ui.tree,
+            &mut ui.store,
+            control,
+            (0..24).map(|index| TreeRow::new_typed(RowKey::Uint(index), format!("Entry {index}"))),
+        )
+        .unwrap();
+    let root = ui.root;
+    let mut text = TextLayoutCache::new();
+    let input =
+        |height| SurfaceFrameInput::new(root, ViewportMetrics::new([120.0, height]), 1.0, 0.0);
+    let row = |ui: &HostedSurface, key| {
+        ui.controls
+            .tree_view(control)
+            .unwrap()
+            .row_node_by_key(&RowKey::Uint(key))
+    };
+    let mut step = |ui: &mut HostedSurface, height| {
+        let result = ui
+            .step_with_app(SURFACE, input(height), &mut text, &mut app)
+            .unwrap();
+        redraw_after_frame(ui, RedrawPolicy::OnDemand, result)
+    };
+
+    step(&mut ui, 40.0);
+    assert!(!step(&mut ui, 40.0));
+    let first = row(&ui, 0).unwrap();
+    assert!(row(&ui, 4).is_none());
+    assert!(step(&mut ui, 120.0));
+    assert!(row(&ui, 4).is_none());
+    assert!(!step(&mut ui, 120.0));
+    assert_eq!(row(&ui, 0), Some(first));
+    assert!(row(&ui, 4).is_some());
+    assert!(!step(&mut ui, 120.0));
 }
 
 #[test]
@@ -1247,17 +1316,10 @@ fn property_row_aligns_a_mixed_font_label_and_numeric_editor() {
                 r#"
     @fret(1)
 
-    template PropertyRow {
-        box {
-            flex-direction: "row"
-            text &label {
-                key: "label"
-                value: "Samples"
-            }
-            text_input &field {
-                key: "field"
-                value: "16"
-            }
+    export component PropertyRow() {
+        row {
+            text &label("Samples", key: "label")
+            text_input &field(key: "field", value: "16")
         }
     }
     "#,
@@ -1331,7 +1393,7 @@ mod live {
     #[cfg_attr(any(target_os = "linux", target_os = "windows"), test)]
     #[cfg_attr(
         any(target_os = "linux", target_os = "windows"),
-        ignore = "requires a native desktop (X11 on Linux) and the backend-cpu feature"
+        ignore = "requires a native desktop session"
     )]
     fn native_window_driver_regressions() {
         struct Suite(Option<HostEventProxy>);
@@ -1676,24 +1738,21 @@ mod live {
 
         const RAW_RELEASE_UI: &str = r#"@fret(1)
 extern selected: String?
-template Main {
+export component Main() {
     state clicks: Int = 0
-    row {
-        width: 400px; height: 300px; gap: 16px; padding: 12px
-        select {
-            key: "quality"; width: 160px; value <=> selected
-            button("Quality") @part(trigger) { key: "trigger"; width: 160px; height: 32px }
-            col @part(content) {
-                key: "popup"
-                text("Balanced") @part(option) { key: "balanced"; height: 24px }
-                text("High") @part(option) { key: "high"; height: 24px }
+
+    row(w: 400dp, h: 300dp, gap: 16dp, pad: 12dp) {
+        select(key: "quality", w: 160dp, value <=> selected) {
+            button(key: "trigger", a11y_label: "Quality", w: 160dp, h: 32dp) as part trigger
+            col(key: "popup") as part content {
+                text("Balanced", key: "balanced", item_key: "balanced", h: 24dp) as part option
+                text("High", key: "high", item_key: "high", h: 24dp) as part option
             }
         }
-        button("+") {
-            key: "outside_plus"; width: 80px; height: 32px
+        button(key: "outside_plus", a11y_label: "+", w: 80dp, h: 32dp) {
             on click => set clicks = clicks + 1
         }
-        text(f"{clicks}") { key: "clicks_label"; width: 40px; height: 32px }
+        text(f"{clicks}", key: "clicks_label", w: 40dp, h: 32dp)
     }
 }
 "#;
@@ -3033,10 +3092,10 @@ fn accesskit_blur_resumes_a_toast_from_the_action_time() {
             &mut store,
             parse_blueprint(
                 r#"@fret(1)
-        template Main {
-            toast_viewport { key: "deck"; width: 140px; default-expanded: true
-                row @part(item) { width: 140px; height: 40px
-                    button @part(toast-dismiss) { key: "dismiss"; width: 40px; height: 40px }
+        export component Main() {
+            toast_viewport(key: "deck", w: 140dp, default_expanded: true) {
+                row(w: 140dp, h: 40dp) as part item {
+                    button(key: "dismiss", w: 40dp, h: 40dp) as part toast_dismiss
                 }
             }
         }

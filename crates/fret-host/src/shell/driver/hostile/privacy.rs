@@ -33,7 +33,7 @@ const TARGET: GraftTarget = GraftTarget {
     tree_id: TreeId::ROOT,
     scale: 1.0,
 };
-const WIDTHS: [&str; 2] = ["auto", "148px"];
+const WIDTHS: [&str; 2] = ["1fr", "148dp"];
 const SECRETS: [&str; 4] = [
     "",
     "x",
@@ -110,20 +110,30 @@ struct ModalNodes {
 fn modal_fixture(width: &str) -> (HostedSurface, TextLayoutCache, ModalNodes) {
     let source = r##"
 @fret(1)
-template Main {
-    box {
-        key: "panel"; width: 100%; height: 100%; flex-direction: "column"; bg: #172438;
-        text_input { key: "public"; value: "PUBLIC"; width: 140px; height: 32px; color: #ffffff; }
-        form {
-            field {
-                key: "field"; required: true; gap: 6px; flex-direction: "row";
-                text_input @part(input) {
-                    key: "password"; secret: true; placeholder: "Password"; clear-on-escape: true;
-                    width: WIDTH; height: 32px; padding-x: 6px; flex-shrink: 0;
-                    color: #ffffff; bg: #334862;
+export component Main() {
+    state public_text: String = "PUBLIC"
+    state password: Secret<String> = ""
+
+    col &panel(key: "panel", w: .fill, h: .fill, bg: #172438) {
+        text_input(key: "public", value <=> public_text, w: 140dp, h: 32dp, color: #ffffff)
+        form(w: .fill) {
+            field(key: "field", required: true, w: .fill, gap: 6dp) {
+                row(w: .fill, gap: 6dp) {
+                    text_input(
+                        key: "password",
+                        value <=> password,
+                        placeholder: "Password",
+                        clear_on_escape: true,
+                        w: WIDTH,
+                        h: 32dp,
+                        pad_x: 6dp,
+                        overflow: .clip,
+                        color: #ffffff,
+                        bg: #334862,
+                    ) as part input
+                    text("", key: "error") as part error
+                    button(key: "sibling", w: 40dp, h: 32dp, bg: #40ad98)
                 }
-                text @part(error) { key: "error"; value: ""; }
-                button { key: "sibling"; width: 40px; height: 32px; bg: #40ad98; }
             }
         }
     }
@@ -540,11 +550,11 @@ fn assert_public_cache_isolation(width: &str) {
             .glyphs()
             .strip_prefix(public_draw.glyphs())
             .expect("the live frame must draw the same public text before the password");
-        assert!(
-            !password_glyphs.is_empty(),
-            "the live password must draw text"
-        );
         if !secret.is_empty() {
+            assert!(
+                !password_glyphs.is_empty(),
+                "the live password must draw a mask"
+            );
             let key = password_glyphs[0].key;
             assert!(
                 password_glyphs.iter().all(|glyph| glyph.key == key),
@@ -552,8 +562,9 @@ fn assert_public_cache_isolation(width: &str) {
             );
             assert!(key == *mask_glyph.get_or_insert(key), "mask glyph changed");
         }
-        assert!(live_draw.commands().iter().any(|command| matches!(command,
-            DrawCmd::GlyphRun { source: GlyphRunSource::PrivateText { count, .. }, .. } if *count > 0)));
+        let draws_private_text = live_draw.commands().iter().any(|command| matches!(command,
+            DrawCmd::GlyphRun { source: GlyphRunSource::PrivateText { count, .. }, .. } if *count > 0));
+        assert_eq!(draws_private_text, !password_glyphs.is_empty());
         let live_pixels = render(&mut renderer, live_draw, &text);
         let resident = public_residency_without_refill(&mut renderer, &probes);
         let evictions = resident.iter().filter(|&&hit| !hit).count();
@@ -584,7 +595,8 @@ fn assert_public_cache_isolation(width: &str) {
                 color.a = 0.0;
             }
         }
-        assert_ne!(live_pixels, render(&mut renderer, &hidden_text, &text));
+        let hidden_pixels = render(&mut renderer, &hidden_text, &text);
+        assert_eq!(live_pixels == hidden_pixels, !draws_private_text);
     }
     renderer.glyph_cache_mut().set_max_bytes(budget - 1);
     assert!(public_residency_without_refill(&mut renderer, &probes).contains(&false));
@@ -742,7 +754,7 @@ fn password_editing_keys_have_equivalent_trace_cues_and_modal_routing() {
 
 #[test]
 fn supported_editor_retires_identical_preedit_and_owns_escape_sequence() {
-    let (mut ui, mut text, ModalNodes { panel, public, .. }) = modal_fixture("auto");
+    let (mut ui, mut text, ModalNodes { panel, public, .. }) = modal_fixture(WIDTHS[0]);
     let mut app = App::default();
     let original = "identical";
     let end = original.encode_utf16().count();

@@ -53,15 +53,13 @@ fn animated_keyboard_and_rotation_reflow_and_reveal_an_active_preedit() {
             parse_blueprint(
                 r#"
 @fret(1)
-template Tablet {
-    box {
-        width: 100vw; height: 100vh; scroll-axis: "vertical"; flex-direction: "column";
-        box { height: 250px; flex-shrink: 0 }
-        text_input {
-            width: 100%; height: 36px; flex-shrink: 0; value: "Draft";
-            input-mode: "search"; enter-key-hint: "search"
-        }
-        box { height: $(env.keyboard-inset-bottom); flex-shrink: 0 }
+export component Tablet() {
+    state draft: String = "Draft"
+
+    scroll_view(w: 100vw, h: 100vh) {
+        frame(h: 250dp)
+        text_input(w: .fill, h: 36dp, value <=> draft, input_mode: .search, enter_key_hint: .search)
+        frame(h: $env.keyboard_inset_bottom)
     }
 }
 "#,

@@ -246,7 +246,7 @@ fn publish_host_effects(
         actions: batch.actions,
         cues: ui.tree.drain_cues().collect(),
         has_settlements: !batch.settlements.is_empty(),
-        error: error.map(Into::into),
+        error,
     })
 }
 
@@ -372,8 +372,7 @@ fn deliver_host_effects(
     #[cfg(feature = "devtools")]
     let error = error.or(ui
         .inspector_actions(surface, app, event, response, &mut actions)
-        .err()
-        .map(Into::into));
+        .err());
     ui.delivered_edits.authorize(&mut actions, &ui.tree);
     ui.published_actions = actions;
     response.suppressed |= error.is_some();
@@ -1443,19 +1442,20 @@ mod publication_tests {
         let mut store = fret_data::DataStore::new();
         let host_path = store.path("document.value");
         assert!(store.set(host_path, 0.into()));
-        let divisor = store.path("divisor");
-        assert!(store.set(divisor, 1.into()));
+        let rows = store.path("rows");
+        assert!(store.set(rows, entries(false)));
         let mut controls = BaseRuntime::default();
         let blueprint = parse_blueprint(
             r#"
 @fret(1)
-extern divisor: Int
-state visible: Bool = false
-template Main {
-    box {
-        key: "source"
-        if (1 / divisor > 0) {
-            if (visible) { box { key: "published" } }
+extern readonly rows: List<Int>
+export component Main() {
+    state visible: Bool = false
+
+    col &source(key: "source") {
+        if visible { frame(key: "published") }
+        for group in [0] key group {
+            for item in rows key item @bounded(max: 1) { frame() }
         }
     }
 }
@@ -1467,9 +1467,7 @@ template Main {
             .unwrap();
         let root = mount.root();
         let source = tree.find_by_key(root, "source").unwrap();
-        let local = store
-            .find_path(&mount.namespace().qualify("visible"))
-            .unwrap();
+        let local = mount.local_path(mount.root_instance(), "visible").unwrap();
         let ui = HostedSurface::new(tree, store, controls, root);
         let app = App {
             mount,
@@ -1481,14 +1479,22 @@ template Main {
             errors: Vec::new(),
             fail_receive: false,
         };
-        (ui, app, divisor, local)
+        (ui, app, rows, local)
+    }
+
+    fn entries(over_limit: bool) -> UiValue {
+        UiValue::from(if over_limit {
+            vec![1_i64.into(), 2_i64.into()]
+        } else {
+            vec![1_i64.into()]
+        })
     }
 
     fn batch() -> (HostedSurface, App, PathId) {
-        let (mut ui, app, divisor, local) = publication_fixture();
+        let (mut ui, app, rows, local) = publication_fixture();
         queue_edit(&mut ui, app.source, local, true.into());
         queue_edit(&mut ui, app.source, app.host_path, 1.into());
-        (ui, app, divisor)
+        (ui, app, rows)
     }
 
     fn settle(ui: &mut HostedSurface, app: &mut App) -> InputResponse {
@@ -1508,11 +1514,11 @@ template Main {
 
     #[test]
     fn phase_a_rejection_retains_the_batch_before_callbacks_and_sink() {
-        let (mut ui, mut app, divisor) = batch();
-        assert!(ui.store.set(divisor, 0.into()));
+        let (mut ui, mut app, rows) = batch();
+        assert!(ui.store.set(rows, entries(true)));
         let revision = ui.store.value_revision();
         assert!(settle(&mut ui, &mut app).suppressed);
-        assert!(matches!(app.errors.as_slice(), [error] if error.contains("zero")));
+        assert!(matches!(app.errors.as_slice(), [error] if error.contains("@bounded maximum")));
         assert!(app.callbacks.is_empty());
         assert_eq!((app.sink.calls, app.sink.value), (0, 0));
         assert_eq!(app.history.undo_len(), 0);
@@ -1520,7 +1526,7 @@ template Main {
         assert_eq!(ui.store.value_revision(), revision);
         assert!(ui.tree.find_by_key(ui.root, "published").is_none());
         assert!(ui.tree.has_input_output());
-        assert!(ui.store.set(divisor, 1.into()));
+        assert!(ui.store.set(rows, entries(false)));
         assert!(!settle(&mut ui, &mut app).suppressed);
         assert_eq!((app.sink.calls, app.sink.value), (1, 1));
     }
@@ -1563,12 +1569,12 @@ template Main {
             }
 
             fn on_error(&mut self, _: HostWindowId, error: &str) {
-                assert!(error.contains("zero"), "{error}");
+                assert!(error.contains("@bounded maximum"), "{error}");
                 self.errors += 1;
             }
         }
 
-        let (mut ui, fixture, divisor, _) = publication_fixture();
+        let (mut ui, fixture, rows, _) = publication_fixture();
         let namespace = MountId("mod.editor".into());
         let mut policy = SandboxPolicy::for_mount(namespace.clone());
         policy.allow_action(
@@ -1582,10 +1588,10 @@ template Main {
                 r#"
 @fret(1)
 action save() = "save"
-state saved: Bool = false
-template Main {
-    button {
-        key: "save"
+export component Main() {
+    state saved: Bool = false
+
+    button &save(key: "save") {
         on click => {
             set saved = true
             emit save()
@@ -1604,10 +1610,7 @@ template Main {
             &policy,
         )
         .unwrap();
-        let saved = ui
-            .store
-            .find_path(&mount.namespace().qualify("saved"))
-            .unwrap();
+        let saved = mount.local_path(mount.root_instance(), "saved").unwrap();
         let save = ui.tree.find_by_key(mount.root(), "save").unwrap();
         assert!(
             ui.tree
@@ -1621,13 +1624,13 @@ template Main {
         };
         let mut clipboard = ClipboardService::default();
         let mut text = TextLayoutCache::new();
-        for (divisor_value, expected) in [
-            (0, (0, 0, 1)),
-            (1, (1, 0, 1)),
-            (0, (1, 0, 2)),
-            (1, (1, 1, 2)),
+        for (over_limit, expected) in [
+            (true, (0, 0, 1)),
+            (false, (1, 0, 1)),
+            (true, (1, 0, 2)),
+            (false, (1, 1, 2)),
         ] {
-            assert!(ui.store.set(divisor, divisor_value.into()));
+            assert!(ui.store.set(rows, entries(over_limit)));
             let mut response = InputResponse::default();
             drain_actions(
                 &mut app,
@@ -1638,7 +1641,7 @@ template Main {
                 &mut response,
                 &mut text,
             );
-            assert_eq!(response.suppressed, divisor_value == 0);
+            assert_eq!(response.suppressed, over_limit);
             assert_eq!((app.confirmations, app.actions, app.errors), expected);
             assert_eq!(ui.store.get(saved), Some(&UiValue::Bool(app.actions == 1)));
         }
@@ -1692,6 +1695,13 @@ template Main {
         }
 
         impl HostApp for TerminalApp {
+            fn frame_mounts(
+                &mut self,
+                _: SurfaceId,
+            ) -> impl Iterator<Item = &mut MountedBlueprint> {
+                std::iter::once(&mut self.mount)
+            }
+
             fn flush_surface_mounts(
                 &mut self,
                 _: SurfaceId,
@@ -1714,7 +1724,7 @@ template Main {
             (EditPhase::Cancel, false),
             (EditPhase::Commit, true),
         ] {
-            let (mut ui, fixture, divisor, local) = publication_fixture();
+            let (mut ui, fixture, rows, local) = publication_fixture();
             let mut app = TerminalApp {
                 mount: fixture.mount,
                 actions: Vec::new(),
@@ -1753,7 +1763,7 @@ template Main {
             assert_eq!(initial.edit_phase(), Some(EditPhase::Begin));
             let changes = app.changes;
 
-            assert!(ui.store.set(divisor, 0.into()));
+            assert!(ui.store.set(rows, entries(true)));
             queue_edit(&mut ui, fixture.source, local, true.into());
             emit(
                 &mut ui,
@@ -1787,7 +1797,7 @@ template Main {
                 assert!(surfaces.is_empty());
                 assert_eq!(app.errors, 2);
             } else {
-                assert!(ui.store.set(divisor, 1.into()));
+                assert!(ui.store.set(rows, entries(false)));
                 assert!(!deliver(&mut ui, &mut app));
                 assert!(!deliver(&mut ui, &mut app));
                 assert!(ui.delivered_edits.is_empty());
@@ -1909,11 +1919,14 @@ template Main {
                     r#"
             @fret(1)
             struct Row { id: RowKey; checked: Bool }
-            state rows: List<Row> = initial
-            template Main {
-                for row in (rows) key (row.id) {
-                    toggle { key: "toggle"; value <=> row.checked
-                        box @part(trigger) { key: "trigger" }
+            extern rows: List<Row> = "initial"
+
+            export component Main() {
+                col {
+                    for row, index in rows key row.id {
+                        toggle(key: "toggle", value <=> rows[index].checked) {
+                            frame(key: "trigger") as part trigger
+                        }
                     }
                 }
             }
@@ -1928,7 +1941,7 @@ template Main {
         let toggle = tree.find_by_key(root, "toggle").unwrap();
         let trigger = tree.find_by_key(root, "trigger").unwrap();
         let local = mount.write_binding(toggle, "value").unwrap().path;
-        let host = mount.module_local_path(&store, toggle, "rows").unwrap();
+        let host = initial;
         assert!(store.register_transactional_row_source(&mount, host));
         let key = controls
             .handle(

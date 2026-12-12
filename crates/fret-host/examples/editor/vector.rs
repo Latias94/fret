@@ -1127,26 +1127,10 @@ mod tests {
                     r#"
                     @fret(1)
 
-                    template CanvasScene {
-                        box {
-                            width: 420px
-                            height: 112px
-                            padding: 10px
-                            gap: 10px
-                            viewport &curve {
-                                key: "curve"
-                                width: 195px
-                                height: 92px
-                                interactive: true
-                                focusable: true
-                            }
-                            viewport &gradient {
-                                key: "gradient"
-                                width: 195px
-                                height: 92px
-                                interactive: true
-                                focusable: true
-                            }
+                    export component CanvasScene() {
+                        row(w: 420dp, h: 112dp, pad: 10dp, gap: 10dp) {
+                            viewport(key: "curve", w: 195dp, h: 92dp, interactive: true, focus_mode: .all)
+                            viewport(key: "gradient", w: 195dp, h: 92dp, interactive: true, focus_mode: .all)
                         }
                     }
                     "#,

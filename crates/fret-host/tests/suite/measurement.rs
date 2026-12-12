@@ -2,7 +2,8 @@ use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
 use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
 use fret_core::{NodeId, NodeKind, UiTree};
 use fret_data::frame::SurfaceFrameInput;
-use fret_data::patch::{MountedBlueprint, mount_blueprint};
+use fret_data::patch::{MountOptions, MountedBlueprint};
+use fret_data::runtime::BundleMaterialBinding;
 use fret_data::{DataStore, parse_blueprint};
 use fret_host::SurfaceId;
 use fret_host::session::{HostApp, HostedSurface};
@@ -57,38 +58,58 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
         r#"
             @fret(1)
 
-            template Main {
-                if (chart_visible) {
-                    box {
-                        @material(9)
-                        width: chart_width
-                        padding-left: 8px
-                        padding-right: 8px
-                    }
+            extern readonly chart_visible: Bool
+            extern readonly chart_width: Int
+
+            export component Main() {
+                if chart_visible {
+                    frame(w: 1dp * chart_width, pad_x: 8dp) @material("measurement.chart")
                 }
             }
             "#,
     )
+    .unwrap()
+    .compile(&[])
     .unwrap();
-    let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
+    let material = store.path("measurement.chart");
+    let binding = BundleMaterialBinding::new("measurement.chart", material, &[]).unwrap();
+    let generation = store
+        .material_registry_mut()
+        .register(CHART, binding.layout().clone())
+        .unwrap();
+    assert!(
+        store
+            .set_registered_material(material, CHART, generation)
+            .unwrap()
+    );
+    let mount = source
+        .mount_with_admission(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions::default().with_materials(vec![binding]),
+        )
+        .unwrap();
     let root = mount.root();
     let mut app = ChartApp { mount };
     let mut ui = HostedSurface::new(tree, store, Default::default(), root);
     let mut text = TextLayoutCache::new();
-    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([180.0, 180.0]), 2.0, 0.0);
+    const SCALE: f32 = 2.0;
+    let input = SurfaceFrameInput::new(root, ViewportMetrics::new([180.0, 180.0]), SCALE, 0.0);
 
     ui.layout_with_app(CHART_SURFACE, input, &mut text, &mut app);
     assert!(ui.tree.children(root).is_empty());
 
     assert!(ui.store.set_typed(visible, true));
-    for (authored_width, height) in [(96, 40.0), (64, 24.0)] {
+    for authored_width in [96, 64] {
         let _ = ui.store.set_typed(width, authored_width);
         let frame = ui
             .step_with_app(CHART_SURFACE, input, &mut text, &mut app)
             .unwrap();
         assert!(frame.repainted);
         let chart = ui.tree.children(root)[0];
-        let bounds = Rect::new(0.0, 0.0, authored_width as f32, height);
+        let width = authored_width as f32 * SCALE;
+        let bounds = Rect::new(0.0, 0.0, width, (width - 16.0 * SCALE) * 0.5);
         assert_eq!(ui.tree.bounds(chart), Some(bounds));
         assert!(matches!(
             ui.draw_list().commands(),

@@ -1,14 +1,31 @@
-use std::sync::Arc;
+use std::{iter::successors, sync::Arc};
 
-use fret_base::fuzzy_match;
+use fret_base::{ControlKind, ControlState, PartId, fuzzy_match};
 use fret_core::{
-    CommandAvailability, CommandDescriptor, NodeId, PseudoState, SeatId, UiAction, UiValue,
+    ActionId, CommandAvailability, CommandDescriptor, NodeId, PseudoState, SeatId, UiAction,
+    UiValue,
+    behaviors::{Animation, AnimationFill, KeyframeTrack, MotionProperty},
 };
 use fret_host::session::HostedSurface;
 
 use super::{find, get_str, set_label, set_value};
 
 const OPEN: &str = "editor.palette_open";
+
+pub(super) fn control(ui: &HostedSurface) -> Option<&ControlState> {
+    let trigger = find(ui, "palette-open").ok()?;
+    successors(ui.tree.parent(trigger), |&node| ui.tree.parent(node))
+        .filter_map(|node| {
+            ui.controls
+                .control(node)
+                .and_then(|id| ui.controls.state(id))
+        })
+        .find(|state| state.spec().kind == ControlKind::CommandPalette)
+}
+
+pub(super) fn panel(ui: &HostedSurface) -> Option<NodeId> {
+    control(ui)?.part(PartId("content"))
+}
 
 fn is_open(ui: &HostedSurface, panel: NodeId) -> bool {
     ui.tree.layers().contains(panel) && !ui.tree.pseudo_state(panel).contains(PseudoState::EXITING)
@@ -19,6 +36,22 @@ pub(super) fn register(ui: &mut HostedSurface) {
     ui.tree
         .commands_mut()
         .register(CommandDescriptor::new(action, "Open command palette"));
+    if let Some(panel) = panel(ui)
+        && let Ok(fade) = KeyframeTrack::new(
+            MotionProperty::Opacity,
+            vec![(0.0, 1.0.into()), (1.0, 0.0.into())],
+        )
+    {
+        ui.tree.set_exit_animation(
+            panel,
+            Some(Arc::new(Animation {
+                duration: 0.12,
+                fill: AnimationFill::Forwards,
+                tracks: vec![fade],
+                ..Animation::default()
+            })),
+        );
+    }
 }
 
 pub(super) fn seed(store: &mut fret_data::DataStore) {
@@ -32,7 +65,7 @@ pub(super) fn seed(store: &mut fret_data::DataStore) {
 }
 
 pub(super) fn refresh(ui: &mut HostedSurface) {
-    let Ok(panel) = find(ui, "palette-panel") else {
+    let Some(panel) = panel(ui) else {
         return;
     };
     let open = is_open(ui, panel);
@@ -73,7 +106,7 @@ pub(super) fn refresh(ui: &mut HostedSurface) {
             }
             Some((
                 matched.score,
-                id,
+                command.action,
                 command.label.as_str(),
                 available == CommandAvailability::Enabled,
             ))
@@ -85,9 +118,10 @@ pub(super) fn refresh(ui: &mut HostedSurface) {
         .map(|(_, id, label, enabled)| {
             UiValue::Object(Arc::new(
                 [
-                    ("id".into(), id.into()),
+                    ("id".into(), u64::from(id.0).into()),
                     ("label".into(), label.into()),
                     ("disabled".into(), (!enabled).into()),
+                    ("shortcut".into(), UiValue::Null),
                 ]
                 .into_iter()
                 .collect(),
@@ -112,7 +146,13 @@ pub(super) fn handle(ui: &mut HostedSurface, action: &UiAction) -> bool {
     let Some(name) = ui.store.action_interner().resolve(*action) else {
         return false;
     };
-    let Ok(panel) = find(ui, "palette-panel") else {
+    if !matches!(
+        name,
+        OPEN | "editor.palette_close" | "editor.palette_select" | "editor.palette_submit"
+    ) {
+        return false;
+    }
+    let Some(panel) = panel(ui) else {
         return false;
     };
     match name {
@@ -139,23 +179,16 @@ pub(super) fn handle(ui: &mut HostedSurface, action: &UiAction) -> bool {
                     .as_list()?;
                 rows.iter().filter_map(UiValue::as_object).find_map(|row| {
                     (row.get("disabled")?.as_bool() == Some(false))
-                        .then(|| row.get("id")?.as_str())
+                        .then(|| row.get("id")?.as_u64())
                         .flatten()
                 })
             };
             let id = payload
                 .as_ref()
-                .and_then(UiValue::as_str)
+                .and_then(UiValue::as_u64)
                 .or_else(first_enabled)
-                .and_then(|name| {
-                    ui.tree
-                        .commands()
-                        .iter()
-                        .find(|command| {
-                            ui.store.action_interner().resolve(command.action) == Some(name)
-                        })
-                        .map(|command| command.action)
-                });
+                .and_then(|key| u32::try_from(key).ok())
+                .map(ActionId);
             let context = ui.tree.layer_command_context(panel, *seat).cloned();
             if let Some((id, context)) = id.zip(context)
                 && ui

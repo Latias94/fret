@@ -250,7 +250,12 @@ fn render_swallowtail_ribbon() -> SpriteArt {
     }
 }
 
-pub fn load_all_sprites() -> Result<Vec<SpriteArt>, Box<dyn std::error::Error>> {
+pub(super) struct SceneArt {
+    pub sprites: Vec<SpriteArt>,
+    pub pngs: Vec<(TextureId, Vec<u8>)>,
+}
+
+pub(super) fn load_all_sprites() -> Result<SceneArt, Box<dyn std::error::Error>> {
     let entries: &[(TextureId, &[u8])] = &[
         (
             TEX_ZY_F1,
@@ -359,10 +364,15 @@ pub fn load_all_sprites() -> Result<Vec<SpriteArt>, Box<dyn std::error::Error>> 
     ];
 
     let mut sprites = Vec::with_capacity(entries.len() + 2);
+    let mut pngs = Vec::with_capacity(sprites.capacity());
     for &(id, bytes) in entries {
         sprites.push(decode_png(id, bytes)?);
+        pngs.push((id, bytes.to_vec()));
     }
-    sprites.push(render_gold_crown());
-    sprites.push(render_swallowtail_ribbon());
-    Ok(sprites)
+    for sprite in [render_gold_crown(), render_swallowtail_ribbon()] {
+        let png = super::sprite_bundle::encode_png(sprite.size, &sprite.rgba)?;
+        pngs.push((sprite.id, png));
+        sprites.push(sprite);
+    }
+    Ok(SceneArt { sprites, pngs })
 }
