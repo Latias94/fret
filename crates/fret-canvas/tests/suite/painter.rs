@@ -5,6 +5,47 @@ use fret_render::{ClipShape, Color, DrawCmd, DrawList, Homography2d, MaterialId,
 use zeno::{Mask, Transform};
 
 #[test]
+fn reused_union_scratch_preserves_complete_triangle_order() {
+    let mut painter = Painter2D::new();
+    let points = [[0.0, 0.0], [0.0, 0.0], [10.0, 8.0], [2.0, 8.0], [12.0, 0.0]];
+    let first = CanvasCmd::Polyline {
+        points: points.to_vec(),
+        stroke_width: 2.0,
+        color: Color::WHITE,
+        closed: true,
+    };
+    let second = CanvasCmd::Polyline {
+        points: vec![[32.0, 0.0], [8.0, 8.0], [14.0, 4.0]],
+        stroke_width: 3.0,
+        color: Color::BLACK,
+        closed: false,
+    };
+    let tessellate = |commands: &[CanvasCmd]| {
+        let mut painter = Painter2D::new();
+        let mut triangles = Vec::new();
+        for command in commands {
+            painter.push(command.clone());
+        }
+        painter.tessellate(0.25, &mut triangles);
+        triangles
+    };
+    let expected = [
+        tessellate(std::slice::from_ref(&first)),
+        tessellate(std::slice::from_ref(&second)),
+    ]
+    .concat();
+    assert!(expected.len() > 2);
+    painter.push(first);
+    painter.push(second);
+    let mut output = Vec::new();
+    for _ in 0..5 {
+        output.clear();
+        painter.tessellate(0.25, &mut output);
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
 fn flattening_adapts_to_tolerance_and_preserves_endpoints() {
     let controls = [[0.0, 0.0], [0.0, 100.0], [100.0, 100.0], [100.0, 0.0]];
     let coarse = flatten_cubic(controls, 5.0);

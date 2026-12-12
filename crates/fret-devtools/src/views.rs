@@ -1,6 +1,8 @@
 use fret_base::WriteRejection;
 use fret_core::{
-    NodeId, NodeKind, PathId, PseudoState, UiAction, UiTree, layout::Length,
+    NodeId, NodeKind, PathId, PseudoState, UiAction, UiTree,
+    layout::Length,
+    paint::{FullDamageReason, ScrollPaintFallback, SubtreeMissReason},
     semantics::SemanticsFlags,
 };
 use fret_data::{
@@ -13,8 +15,9 @@ use smol_str::SmolStr;
 use std::iter::successors;
 
 use crate::{
-    ActionKind, EventRecord, EventTrace, FrameCounters, InputDiagnostic, Invalidation, LayoutBlame,
-    NodeDependencyTrace, PerfHistory, ReactiveEdgeDiagnostic, ReactivePath, Session,
+    ActionKind, EventRecord, EventTrace, FastPathAttribution, FrameCounters, InputDiagnostic,
+    Invalidation, LayoutBlame, NodeDependencyTrace, PerfHistory, ReactiveEdgeDiagnostic,
+    ReactivePath, RendererPrepareFallback, Session,
     elements::{ElementRow, node_label},
     skin::{count, list, object},
 };
@@ -314,6 +317,7 @@ pub(crate) fn perf(history: &PerfHistory, counters: Option<FrameCounters>) -> Ui
     object([
         ("available", history.is_available().into()),
         ("frames", count(history.frames().len())),
+        ("fast_paths", fast_paths(history.attribution())),
         (
             "series",
             list(history.series().into_iter().map(|series| {
@@ -350,6 +354,51 @@ pub(crate) fn perf(history: &PerfHistory, counters: Option<FrameCounters>) -> Ui
             }),
         ),
     ])
+}
+
+fn fast_paths(stats: &FastPathAttribution) -> UiValue {
+    object([
+        ("subtree_hits", count(stats.subtree_hits)),
+        (
+            "subtree_misses",
+            reasons(SubtreeMissReason::ALL, |reason| {
+                stats.subtree_misses(reason)
+            }),
+        ),
+        ("scroll_hits", count(stats.scroll_hits)),
+        ("scroll_rebuilds", count(stats.scroll_rebuilds)),
+        ("scroll_visible", count(stats.scroll_visible)),
+        (
+            "scroll_fallbacks",
+            reasons(ScrollPaintFallback::ALL, |reason| {
+                stats.scroll_fallbacks(reason)
+            }),
+        ),
+        ("damage_incremental", count(stats.damage_incremental)),
+        (
+            "damage_full",
+            reasons(FullDamageReason::ALL, |reason| stats.damage_full(reason)),
+        ),
+        ("renderer_prepare_hits", count(stats.renderer_prepare_hits)),
+        (
+            "renderer_prepare_fallbacks",
+            reasons(RendererPrepareFallback::ALL, |reason| {
+                stats.renderer_prepare_fallbacks(reason)
+            }),
+        ),
+    ])
+}
+
+fn reasons<Reason: std::fmt::Debug + Copy>(
+    reasons: impl IntoIterator<Item = Reason>,
+    missed: impl Fn(Reason) -> u64,
+) -> UiValue {
+    list(reasons.into_iter().map(|reason| {
+        object([
+            ("reason", enum_name(reason)),
+            ("count", count(missed(reason))),
+        ])
+    }))
 }
 
 #[derive(Default)]

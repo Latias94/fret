@@ -46,7 +46,10 @@ pub use events::{
 };
 pub use observe::{FrameCounters, Invalidation};
 pub use overlays::{BatchTrace, OverlayDescriptor, OverlayKind, OverlayToggles};
-pub use perf::{FrameTiming, PerfHistory, StageTiming, TimingDevice, TimingSeries, TimingStage};
+pub use perf::{
+    FastPathAttribution, FrameTiming, LatencyHistogram, PerfHistory, RendererPrepareFallback,
+    StageTiming, TimingDevice, TimingSeries, TimingStage,
+};
 pub use skin::{DevToolsParts, DevToolsSkin};
 pub use why_not::{
     InputDiagnostic, LayoutBlame, LayoutIssue, NodeDependencyTrace, ReactiveBinding, ReactiveEdge,
