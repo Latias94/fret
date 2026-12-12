@@ -2262,12 +2262,12 @@ struct Projection<'a> {
 }
 
 pub(super) struct PreparedNode {
-    index: usize,
+    pub(super) index: usize,
     style: NodeStyle,
     density: f32,
     computed: ComputedLengths,
     typography: typography::Typography,
-    text: Option<smol_str::SmolStr>,
+    pub(super) text: Option<smol_str::SmolStr>,
     properties: Vec<PropertySample>,
     gradient: bool,
     transform: Option<Transform2d>,

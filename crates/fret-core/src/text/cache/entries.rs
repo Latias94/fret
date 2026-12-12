@@ -49,6 +49,19 @@ impl<T> Entries<T> {
         self.budget
     }
 
+    pub(super) fn used_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+        while self.bytes > self.budget
+            && let Some(oldest) = self.oldest
+        {
+            self.remove(oldest);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.oldest = None;
@@ -89,16 +102,19 @@ impl<T> Entries<T> {
         payload_bytes.saturating_add(size_of::<Resident<T>>() + size_of::<LayoutKey>())
     }
 
-    pub(super) fn insert(&mut self, key: LayoutKey, value: T, payload_bytes: usize) {
+    pub(super) fn insert(&mut self, key: LayoutKey, value: T, payload_bytes: usize) -> bool {
         let bytes = Self::charged(payload_bytes);
         if bytes > self.budget {
             self.remove(key);
-        } else if let Some(resident) = self.items.get_mut(&key) {
+            return false;
+        }
+        if let Some(resident) = self.items.get_mut(&key) {
             resident.value = value;
             self.resize_entry(key, bytes);
         } else {
             self.admit(key, Resident::new(value), bytes);
         }
+        true
     }
 
     fn admit(&mut self, key: LayoutKey, mut resident: Resident<T>, bytes: usize) {

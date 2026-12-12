@@ -1,31 +1,9 @@
-use std::collections::BTreeMap;
-
 use fret_compiler::{CompileOptions, MemoryPackageFs, compile_package};
 use fret_core::layout::ContainerTopology;
 use fret_loader::{DOMAIN_CONTENT, MountProfile, blake3_128_domain};
 use fret_render::Color;
 
 use super::*;
-
-fn ink_chains(inks: &InkSites) -> BTreeMap<u32, Vec<(u32, u32, u32)>> {
-    inks.heads
-        .iter()
-        .map(|(&handle, &head)| {
-            let mut readers = Vec::new();
-            let (mut prev, mut next) = (NO_READER, head);
-            while next != NO_READER {
-                assert!(readers.len() < inks.links.len(), "cycle in slot {handle}");
-                let link = &inks.links[next as usize];
-                assert_eq!(link.prev, prev);
-                readers.push((next, link.binding, link.dag));
-                (prev, next) = (next, link.next);
-            }
-            assert!(!readers.is_empty());
-            readers.sort_unstable();
-            (handle, readers)
-        })
-        .collect()
-}
 
 fn assert_matches_rebuild(mount: &MountedBundle, bundle: &FretBundle) {
     assert_eq!(mount.rom.as_ref(), &rom::Templates::read(bundle).unwrap());
@@ -38,9 +16,6 @@ fn assert_matches_rebuild(mount: &MountedBundle, bundle: &FretBundle) {
     assert_eq!(actual.skins, fresh.skins);
     assert_eq!(actual.motion, fresh.motion);
     assert_eq!(actual.template_inks, fresh.template_inks);
-    assert_eq!(actual.inks.bindings, fresh.inks.bindings);
-    assert_eq!(actual.inks.links.len(), fresh.inks.links.len());
-    assert_eq!(ink_chains(&actual.inks), ink_chains(&fresh.inks));
 }
 
 fn swap_two_ink_slots(source: &str) -> FretBundle {
@@ -300,14 +275,17 @@ export component Main() {
     assert!(
         mount
             .prepare_presentation_reload(&edited, "Main", &tree, &store, options)
-            .is_none()
+            .is_some()
     );
     mount
         .reload(&edited, "Main", &mut tree, &mut store, options)
         .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert!(!Arc::ptr_eq(&mount.rom, &snapshot));
     assert_eq!(snapshot.as_ref(), &rom::Templates::read(&original).unwrap());
     assert_matches_rebuild(&mount, &edited);
 
+    drop(snapshot);
     mount
         .reload(&original, "Main", &mut tree, &mut store, options)
         .unwrap();
@@ -322,11 +300,150 @@ export component Main() {
     assert!(
         mount
             .prepare_presentation_reload(&edited, "Main", &tree, &store, options)
-            .is_none()
+            .is_some()
     );
     mount
         .reload(&edited, "Main", &mut tree, &mut store, options)
         .unwrap();
+    assert_eq!(mount.last_flush_node_count(), 1);
+    assert!(!Arc::ptr_eq(&mount.rom, &snapshot));
     assert_eq!(snapshot.as_ref(), &rom::Templates::read(&original).unwrap());
     assert_matches_rebuild(&mount, &edited);
+}
+
+#[test]
+fn equal_prefix_pool_shrink_rejects_dangling_tail_handle() {
+    let two_inks = r##"@fret(1)
+export component Main() {
+    col {
+        frame &first(bg: #23324b)
+        frame &second(bg: #e77c95)
+        frame &third(bg: #e77c95)
+    }
+}
+"##;
+    let mut fs = MemoryPackageFs::new();
+    fs.insert_text(
+        "fret.toml",
+        "[package]\nname = 'app'\nversion = '0.0.0'\nrole = 'app'\nentry = 'src/main.fret'\n",
+    );
+    fs.insert_text("src/main.fret", two_inks);
+    let output = compile_package(&fs, "", None, &CompileOptions::default());
+    let mut bytes = output
+        .fretb
+        .unwrap_or_else(|| panic!("{:?}", output.diagnostics));
+    let profile = MountProfile::default();
+    let original = FretBundle::from_fretb(&bytes, &profile).unwrap();
+
+    // Shrink InkAndGradient from 2 solid inks to 1 while updating only ONE of the two slot-1 bindings.
+    let inks = original.section_entry(SectionKind::InkAndGradient).unwrap();
+    let ink_start = inks.byte_offset as usize;
+    let ink_len = inks.byte_len as usize;
+    assert_eq!(SafeBytes(&bytes[ink_start..]).u32_le(0), Some(2));
+    // Rewrite one binding in TemplateRom from handle 1 -> 0, leaving the second binding dangling on slot 1.
+    let rom = rom::Templates::read(&original).unwrap();
+    let rom_entry = original.section_entry(SectionKind::TemplateRom).unwrap();
+    let rom_start = rom_entry.byte_offset as usize;
+    let rom_len = rom_entry.byte_len as usize;
+    let mut patched_one = false;
+    {
+        let raw = &mut bytes[rom_start..rom_start + rom_len];
+        let header = SafeBytes(raw);
+        let components = header.count(0).unwrap();
+        let mut cursor = 16;
+        for _ in 0..components {
+            let header = SafeBytes(&raw[cursor..cursor + 16]);
+            let owner = &rom.owners[&header.short(0).unwrap()];
+            let start = cursor + 16 + owner.record_bytes;
+            cursor = start + 20 * owner.bindings.len();
+            for row in raw[start..cursor].as_chunks_mut::<20>().0 {
+                let handle = SafeBytes(row).word(16).unwrap();
+                if row[13] == 3 && handle == 1 && !patched_one {
+                    row[16..].copy_from_slice(&0u32.to_le_bytes());
+                    patched_one = true;
+                }
+            }
+        }
+    }
+    assert!(patched_one);
+    // Truncate InkAndGradient section by removing the 2nd 16-byte RGBA entry and updating count + section directory.
+    let mut shrunk = Vec::with_capacity(bytes.len() - 16);
+    shrunk.extend_from_slice(&bytes[..ink_start + ink_len - 16]);
+    shrunk.extend_from_slice(&bytes[ink_start + ink_len..]);
+    shrunk[ink_start..ink_start + 4].copy_from_slice(&1u32.to_le_bytes());
+    let total_len = SafeBytes(&shrunk).u32_le(12).unwrap() - 16;
+    shrunk[12..16].copy_from_slice(&total_len.to_le_bytes());
+    let section_count = SafeBytes(&shrunk).u16_le(10).unwrap() as usize;
+    for index in 0..section_count {
+        let off = 64 + index * 16;
+        let kind = SafeBytes(&shrunk).u16_le(off).unwrap();
+        let byte_offset = SafeBytes(&shrunk).u32_le(off + 8).unwrap() as usize;
+        let byte_len = SafeBytes(&shrunk).u32_le(off + 12).unwrap();
+        if kind == SectionKind::InkAndGradient as u16 {
+            shrunk[off + 4..off + 8].copy_from_slice(&1u32.to_le_bytes());
+            shrunk[off + 12..off + 16].copy_from_slice(&(byte_len - 16).to_le_bytes());
+        } else if byte_offset > ink_start {
+            shrunk[off + 8..off + 12].copy_from_slice(&((byte_offset - 16) as u32).to_le_bytes());
+        }
+    }
+    let digest = blake3_128_domain(DOMAIN_CONTENT, &shrunk[..48], &shrunk[64..]);
+    shrunk[48..64].copy_from_slice(&digest);
+    let malformed = FretBundle::from_fretb(&shrunk, &profile).unwrap();
+
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = original
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    assert!(
+        mount
+            .prepare_presentation_reload(&malformed, "Main", &tree, &store, options)
+            .is_none()
+    );
+    assert!(
+        mount
+            .reload(&malformed, "Main", &mut tree, &mut store, options)
+            .is_err()
+    );
+    assert_eq!(mount.pool_watermark().static_ink_base, 2);
+    assert_matches_rebuild(&mount, &original);
+}
+
+#[test]
+fn publish_presentation_reload_is_atomic_when_a_node_disappears() {
+    let source = r##"@fret(1)
+export component Main() {
+    col {
+        frame &accent(bg: #23324b)
+        frame &peer(bg: #23324b)
+    }
+}
+"##;
+    let edited = source.replacen("#23324b", "#e77c95", 1);
+    let [original, edited] =
+        [source, edited.as_str()].map(|source| FretBundle::compile_single_module(source).unwrap());
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = original
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let accent = mount.named_node("accent").unwrap();
+    let prepared = mount
+        .prepare_presentation_reload(&edited, "Main", &tree, &store, options)
+        .unwrap();
+    let rom_before = Arc::as_ptr(&mount.rom);
+    let base_before = mount.pool_watermark().static_ink_base;
+    assert!(tree.remove_subtree(accent));
+    assert!(
+        mount
+            .publish_presentation_reload(prepared, &mut tree, &mut store)
+            .is_err()
+    );
+    assert_eq!(Arc::as_ptr(&mount.rom), rom_before);
+    assert_eq!(mount.pool_watermark().static_ink_base, base_before);
+    assert!(mount.bundle.same_image(&original));
+    assert_eq!(
+        mount.rom.as_ref(),
+        &rom::Templates::read(&original).unwrap()
+    );
 }

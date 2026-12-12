@@ -2940,11 +2940,26 @@ impl UiTree {
         }
     }
 
+    fn translation_glide_state(&self, id: NodeId) -> TranslationGlideState {
+        TranslationGlideState {
+            endpoints: self
+                .translation_motion_endpoints(id)
+                .map(|[start, rest]| [start.map(f32::to_bits), rest.map(f32::to_bits)]),
+            glide: self
+                .motion
+                .glide_starts
+                .get(&id)
+                .copied()
+                .map(crate::spatial::GlideStart::bits),
+        }
+    }
+
     fn with_node_motion<T>(
         &mut self,
         id: NodeId,
         run: impl FnOnce(&mut Self, &mut NodeMotion) -> T,
     ) -> T {
+        let before = self.translation_glide_state(id);
         let mut node = self.motion.nodes.remove(&id).unwrap_or_default();
         self.motion.active.remove(&id);
         let result = run(self, &mut node);
@@ -2953,6 +2968,9 @@ impl UiTree {
                 self.motion.active.insert(id);
             }
             self.motion.nodes.insert(id, node);
+        }
+        if self.translation_glide_state(id) != before {
+            self.mark_dirty(id, DirtyFlags::PAINT);
         }
         result
     }
@@ -2963,6 +2981,7 @@ impl UiTree {
         track: Option<&str>,
         control: impl FnOnce(&mut Timeline),
     ) -> bool {
+        let before = self.translation_glide_state(id);
         let now = self.frame_monotonic_ns();
         let painted = self.is_painted(id);
         let Some(node) = self.motion.nodes.get_mut(&id) else {
@@ -2981,6 +3000,9 @@ impl UiTree {
         timeline.anchor_delay(
             (!node.frozen && (!timeline.repeats_forever() || painted)).then_some(now),
         );
+        if self.translation_glide_state(id) != before {
+            self.mark_dirty(id, DirtyFlags::PAINT);
+        }
         true
     }
 
@@ -3976,6 +3998,8 @@ impl UiTree {
             MotionProperty::TranslateY => [None, Some(value[0])],
             _ => [None; 2],
         };
+        let glide_before =
+            (retarget && target != [None; 2]).then(|| self.translation_glide_state(id));
         if retarget && target != [None; 2] {
             let moving = self.translation_motion_endpoints(id).is_some();
             if self.interrupts_translation(id, target) {
@@ -3990,9 +4014,15 @@ impl UiTree {
             .or_else(|| prop.retained(&mut self.styles, id));
         let Some(channel) = channel else { return false };
         if retarget && self.motion.retarget(id, prop, channel.read(), value) {
+            if glide_before.is_some_and(|before| self.translation_glide_state(id) != before) {
+                self.mark_dirty(id, DirtyFlags::PAINT);
+            }
             return true;
         }
         if retarget && !prop.spatial() || !channel.write(prop.clamp(value)) {
+            if glide_before.is_some_and(|before| self.translation_glide_state(id) != before) {
+                self.mark_dirty(id, DirtyFlags::PAINT);
+            }
             return false;
         }
         if prop.spatial() {
@@ -4004,6 +4034,12 @@ impl UiTree {
         self.mark_dirty(id, DirtyFlags::PAINT);
         true
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct TranslationGlideState {
+    endpoints: Option<[[u32; 2]; 2]>,
+    glide: Option<([u32; 3], [u32; 4])>,
 }
 
 impl KeyframeTrack {

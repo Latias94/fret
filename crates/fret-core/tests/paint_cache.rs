@@ -1436,3 +1436,92 @@ fn active_translation_transition_keeps_static_sibling_cached_and_verifies() {
     extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
     assert_eq!(cache.last_stats().subtree_hits, 2);
 }
+
+#[test]
+fn retargeting_translation_before_first_tick_invalidates_rich_cache_on_pixel_grid() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 200.0, 120.0));
+    let group = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    place(&mut tree, group, Rect::new(8.0, 8.0, 120.0, 60.0));
+    color(&mut tree, group, Color::WHITE);
+    let mut leaves = Vec::new();
+    for index in 0..8 {
+        let leaf = tree
+            .spawn_child(group, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        place(
+            &mut tree,
+            leaf,
+            Rect::new(12.0 + 4.0 * index as f32, 12.0, 16.0, 16.0),
+        );
+        color(&mut tree, leaf, Color::BLACK);
+        leaves.push(leaf);
+    }
+    let mover = leaves[0];
+    assert!(
+        tree.node_mut(mover)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::F64(0.25))
+    );
+    let spec = TransitionSpec {
+        duration: 0.5,
+        curve: Curve::Linear,
+    };
+    tree.set_transitions(mover, &[(MotionProperty::TranslateX, spec)]);
+
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    tree.clear_dirty();
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 1);
+
+    // Start an implicit translation transition and extract immediately BEFORE the first tick.
+    assert!(
+        tree.node_mut(mover)
+            .unwrap()
+            .apply_property("translate-x", &UiValue::F64(24.25))
+    );
+    tree.clear_dirty();
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert_eq!(cache.last_stats().subtree_hits, 0);
+}
+
+#[test]
+fn deep_chain_batch_paint_mutations_coalesce_within_one_epoch() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    place(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut chain = Vec::with_capacity(2_000);
+    let mut parent = root;
+    for _ in 0..2_000 {
+        let child = tree
+            .spawn_child(parent, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        place(&mut tree, child, Rect::new(0.0, 0.0, 10.0, 10.0));
+        color(&mut tree, child, Color::WHITE);
+        chain.push(child);
+        parent = child;
+    }
+
+    let (mut text, mut cache, mut list) =
+        (TextLayoutCache::new(), PaintCache::new(), DrawList::new());
+    cache.set_verify_cache(true);
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    tree.clear_dirty();
+
+    // Mutating every node in a depth-2,000 chain in one batch coalesces ancestor stamps.
+    for &node in &chain {
+        color(&mut tree, node, Color::BLACK);
+    }
+    tree.clear_dirty();
+    extract_draw_list_with_damage(&tree, root, &mut text, &mut cache, 1.0, &mut list);
+    assert!(list.commands().iter().any(|cmd| matches!(
+        cmd,
+        DrawCmd::SdfQuad { fill, .. } if *fill == Color::BLACK
+    )));
+}

@@ -762,6 +762,7 @@ tree_columns! {
         dirty_queue: Vec<NodeId>,
         subtree_paint_rev: DenseColumn<u64>,
         paint_mutation_rev: u64,
+        paint_rev_observed: std::sync::atomic::AtomicBool,
         global_paint_rev: u64,
         pub(crate) state_attr_names: crate::state::StateAttrNames,
         pub(crate) visual_links: crate::state::VisualLinks,
@@ -1983,6 +1984,7 @@ impl UiTree {
     }
 
     pub(crate) fn subtree_paint_revision(&self, id: NodeId) -> u64 {
+        self.paint_rev_observed.store(true, Ordering::Relaxed);
         self.subtree_paint_rev[id]
     }
 
@@ -1997,12 +1999,15 @@ impl UiTree {
 
     /// Retained paint stamps advance independently of the transient dirty queue.
     pub(crate) fn mark_subtree_paint(&mut self, id: NodeId) {
-        if self.paint_mutation_rev == u64::MAX {
-            self.subtree_paint_rev.iter_mut().for_each(|rev| *rev = 0);
-            self.paint_mutation_rev = 0;
-            self.invalidate_global_paint();
+        if self.paint_mutation_rev == 0 || *self.paint_rev_observed.get_mut() {
+            if self.paint_mutation_rev == u64::MAX {
+                self.subtree_paint_rev.iter_mut().for_each(|rev| *rev = 0);
+                self.paint_mutation_rev = 0;
+                self.invalidate_global_paint();
+            }
+            self.paint_mutation_rev += 1;
+            *self.paint_rev_observed.get_mut() = false;
         }
-        self.paint_mutation_rev += 1;
         let revision = self.paint_mutation_rev;
         let mut current = Some(id);
         while let Some(node) = current {

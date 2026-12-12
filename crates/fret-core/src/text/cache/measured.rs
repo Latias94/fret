@@ -48,16 +48,26 @@ impl<'a> MeasureInput<'a> {
         style.font_size == Length::Px(self.style.font_size)
             && style.resolved(self.style.font_size) == self.style
     }
+}
 
-    fn style_bytes(self) -> usize {
-        // Charge each resident for a complete style even when equal styles share an Arc.
-        size_of::<TextStyle>()
-            + 2 * size_of::<usize>()
-            + self.style.font_family.len()
-            + self.style.locale.map_or(0, SmolStr::len)
-            + spilled_bytes(self.style.font_features)
-            + spilled_bytes(self.style.font_variations)
-    }
+fn style_bytes(style: &TextStyle) -> usize {
+    // Charge each resident for a complete stored style even when equal styles share an Arc.
+    let font_family = if style.font_family.is_heap_allocated() {
+        style.font_family.len()
+    } else {
+        0
+    };
+    let locale = style
+        .locale
+        .as_ref()
+        .filter(|locale| locale.is_heap_allocated())
+        .map_or(0, SmolStr::len);
+    size_of::<TextStyle>()
+        + 2 * size_of::<usize>()
+        + font_family
+        + locale
+        + spilled_bytes(&style.font_features)
+        + spilled_bytes(&style.font_variations)
 }
 
 #[derive(Clone, Copy)]
@@ -119,11 +129,11 @@ impl MeasuredEntry {
         key: LayoutKey,
         input: MeasureInput<'_>,
         metrics: Metrics,
-    ) {
+    ) -> bool {
         if let Some(entry) = entries.get_mut(key).filter(|entry| entry.matches(input)) {
             entry.metrics = metrics;
             entries.touch(key);
-            return;
+            return true;
         }
         let previous = entries.remove(key);
         let style = previous
@@ -142,7 +152,7 @@ impl MeasuredEntry {
         let mut text = previous.map_or_else(SmallVec::new, |entry| entry.text);
         text.clear();
         text.extend_from_slice(input.text.as_bytes());
-        let payload_bytes = input.style_bytes().saturating_add(spilled_bytes(&text));
+        let payload_bytes = style_bytes(&style).saturating_add(spilled_bytes(&text));
         entries.insert(
             key,
             Self {
@@ -153,7 +163,7 @@ impl MeasuredEntry {
                 metrics,
             },
             payload_bytes,
-        );
+        )
     }
 }
 
@@ -449,5 +459,129 @@ mod tests {
             assert_eq!(small.measured.len(), 0);
             assert!(small.measure_scratch.is_none());
         }
+    }
+
+    #[test]
+    fn unwrapped_aligned_trailing_space_matches_cold_parley_when_narrowing() {
+        let mut warm = cache(8 * 1024 * 1024);
+        let mut cold = cache(0);
+        let mut tree = UiTree::new();
+        let with = |edit: fn(&mut TextStyle)| TextStyle::default().with(edit);
+        let cases = [
+            with(|s| {
+                s.white_space = WhiteSpace::Pre;
+                s.alignment = Alignment::Center;
+            }),
+            with(|s| {
+                s.white_space = WhiteSpace::Pre;
+                s.alignment = Alignment::End;
+            }),
+            with(|s| {
+                s.white_space = WhiteSpace::PreWrap;
+                s.wrap = false;
+                s.alignment = Alignment::Center;
+            }),
+            with(|s| {
+                s.white_space = WhiteSpace::PreWrap;
+                s.wrap = false;
+                s.alignment = Alignment::End;
+            }),
+        ];
+        for style in cases {
+            let resolved = style.resolved(16.0);
+            let id = tree.spawn(NodeKind::Text("A ".into()), NodeStyle::default());
+            let key = (tree.id(), id);
+            let a_width = cold
+                .measure_intrinsic(key, "A", resolved, AvailableSpace::MaxContent, 1.0)
+                .0;
+            let a_space_width = cold
+                .measure_intrinsic(key, "A ", resolved, AvailableSpace::MaxContent, 1.0)
+                .0;
+            assert!(a_space_width > a_width);
+            let narrow = (a_width + a_space_width) * 0.5;
+            for width in [
+                AvailableSpace::Definite(200.0),
+                AvailableSpace::Definite(narrow),
+                AvailableSpace::Definite(narrow),
+            ] {
+                assert_eq!(
+                    warm.measure_intrinsic(key, "A ", resolved, width, 1.0),
+                    cold.measure_intrinsic(key, "A ", resolved, width, 1.0),
+                    "width={width:?}, style={style:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_hit_releases_stale_transient_and_rejected_entry_falls_back_to_main_lru() {
+        let mut cache = cache(256 * 1024);
+        let mut tree = UiTree::new();
+        let short = tree.spawn(NodeKind::Text("short".into()), NodeStyle::default());
+        let huge_text = "A".repeat(4_096);
+        let huge = tree.spawn(
+            NodeKind::Text(huge_text.as_str().into()),
+            NodeStyle::default(),
+        );
+        let style = TextStyle::default();
+        let resolved = style.resolved(16.0);
+
+        // Warm compact entry for short label.
+        cache.measure_intrinsic(
+            (tree.id(), short),
+            "short",
+            resolved,
+            AvailableSpace::Definite(200.0),
+            1.0,
+        );
+        // Shape oversized label into main tier transient slot.
+        let _ = cache.shape_glyph_runs((tree.id(), huge), huge_text.as_str(), resolved, None, 1.0);
+        assert!(cache.entries.just_finished((tree.id(), huge)).is_some());
+        // A compact hit must drop the expired transient layout.
+        cache.measure_intrinsic(
+            (tree.id(), short),
+            "short",
+            resolved,
+            AvailableSpace::Definite(200.0),
+            1.0,
+        );
+        assert!(cache.entries.just_finished((tree.id(), huge)).is_none());
+
+        // A collapsed-whitespace text whose raw bytes exceed compact budget (32 KiB)
+        // must fall back to the main shaped LRU instead of reshaping every probe.
+        let normal = TextStyle::default().with(|s| s.white_space = WhiteSpace::Normal);
+        let normal_resolved = normal.resolved(16.0);
+        let mut padded = String::with_capacity(40_961);
+        padded.push('A');
+        padded.extend(std::iter::repeat_n(' ', 40_960));
+        let padded_node = tree.spawn(NodeKind::Text(padded.as_str().into()), NodeStyle::default());
+        let key = (tree.id(), padded_node);
+        cache.track_reshapes(16);
+        cache.measure_intrinsic(
+            key,
+            padded.as_str(),
+            normal_resolved,
+            AvailableSpace::Definite(1_024.0),
+            1.0,
+        );
+        let first_reshapes = cache.drain_reshapes().0.count();
+        assert_eq!(first_reshapes, 1);
+        assert!(cache.measured.get(key).is_none());
+        assert!(cache.entries.get(key).is_some());
+        cache.measure_intrinsic(
+            key,
+            padded.as_str(),
+            normal_resolved,
+            AvailableSpace::Definite(1_024.0),
+            1.0,
+        );
+        assert_eq!(cache.drain_reshapes().0.count(), 0);
+    }
+
+    #[test]
+    fn wrapping_working_set_uses_full_shared_budget_when_measured_is_empty() {
+        let cache = cache(8 * 1024 * 1024);
+        assert_eq!(cache.entries.budget(), cache.shared_budget);
+        assert!(cache.entries.budget() > 6 * 1024 * 1024);
     }
 }

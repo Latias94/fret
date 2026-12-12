@@ -1128,7 +1128,9 @@ impl TextShaper {
                 .lines()
                 .flat_map(|line| line.runs())
                 .flat_map(|run| run.clusters())
-                .all(|cluster| cluster.advance() >= 0.0)
+                .all(|cluster| {
+                    cluster.advance() >= 0.0 && cluster.glyphs().all(|glyph| glyph.advance >= 0.0)
+                })
         {
             entry.canonical_width = Some(entry.layout.full_width());
         }
@@ -1398,16 +1400,17 @@ impl TextShaper {
         if style.text_overflow.is_ellipsis() {
             return None;
         }
-        let unwrapped = !style.wraps();
         if let Some(line) = entry.numeric {
-            let fit = if unwrapped {
+            let fit = if !style.wraps() {
                 SingleLineFit::Unwrapped
             } else {
                 SingleLineFit::AtLeast(line.advance)
             };
             return Some((fit, line.measured));
         }
-        let fit = if unwrapped {
+        let width_independent =
+            !style.wraps() && style.alignment == Alignment::Start && !entry.layout.is_rtl();
+        let fit = if width_independent {
             SingleLineFit::Unwrapped
         } else {
             SingleLineFit::AtLeast(entry.canonical_width?)
@@ -1444,6 +1447,7 @@ pub struct TextLayoutCache {
     placeholders: Entries<CachedTextLayout>,
     measured: Entries<MeasuredEntry>,
     measure_scratch: Option<CachedTextLayout>,
+    shared_budget: usize,
     trees: FxHashMap<TreeId, TreeTextInput>,
     font_namespace: u64,
 }
@@ -1528,18 +1532,28 @@ impl TextLayoutCache {
     fn with_fonts(system_fonts: bool, bytes: usize) -> Self {
         let placeholder_bytes = (bytes / 16).min(MAX_PLACEHOLDER_BUDGET);
         let short_layouts = ShortLayouts::new(bytes / 16);
+        let shared_budget = bytes - placeholder_bytes - short_layouts.budget();
         // Small caches prioritize keeping their few usable shaped layouts resident.
-        let measure_bytes = if bytes >= 256 * 1024 { bytes / 4 } else { 0 };
-        let entry_bytes = bytes - placeholder_bytes - short_layouts.budget() - measure_bytes;
+        let measure_cap = if bytes >= 256 * 1024 { bytes / 4 } else { 0 };
         Self {
             shaper: TextShaper::new(system_fonts, short_layouts),
-            entries: Entries::new(entry_bytes),
+            entries: Entries::new(shared_budget),
             placeholders: Entries::new(placeholder_bytes),
-            measured: Entries::new(measure_bytes.saturating_sub(MEASURE_SCRATCH_BUDGET)),
+            measured: Entries::new(measure_cap.saturating_sub(MEASURE_SCRATCH_BUDGET)),
             measure_scratch: None,
+            shared_budget,
             trees: FxHashMap::default(),
             font_namespace: fret_render::next_font_namespace(),
         }
+    }
+
+    fn sync_entry_budget(&mut self) {
+        let scratch = self.measure_scratch.as_ref().map_or(0, |entry| {
+            size_of::<CachedTextLayout>() + entry.estimated_bytes()
+        });
+        let reserved = self.measured.used_bytes().saturating_add(scratch);
+        self.entries
+            .set_budget(self.shared_budget.saturating_sub(reserved));
     }
 
     /// Releases cached metrics, shapes, and glyph runs while preserving the font collection,
@@ -1554,6 +1568,7 @@ impl TextLayoutCache {
     fn clear_measured(&mut self) {
         self.measured.clear();
         self.measure_scratch = None;
+        self.sync_entry_budget();
     }
 
     fn bump_font_revision(&mut self) {
@@ -1577,6 +1592,7 @@ impl TextLayoutCache {
                 self.entries.retain(live);
                 self.placeholders.retain(live);
                 self.measured.retain(live);
+                self.sync_entry_budget();
                 self.trees.retain(|_, input| input.removals.is_live());
             }
             self.entries.discard_transient();
@@ -1615,6 +1631,7 @@ impl TextLayoutCache {
             self.placeholders.retain(live);
             self.measured.retain(live);
         }
+        self.sync_entry_budget();
     }
 
     /// Reports whether the current collection has a font family, including caller-loaded fonts.
@@ -2079,6 +2096,7 @@ impl TextLayoutCache {
             self.entries.remove(key);
             self.placeholders.remove(key);
             self.measured.remove(key);
+            self.sync_entry_budget();
         };
         /// Accesses the font database for registration and fallback configuration.
         /// Existing layouts are invalidated on their next use.
@@ -2182,7 +2200,10 @@ impl TextLayoutCache {
         let input = MeasureInput::new(content, style, scale, self.font_db_rev())
             .filter(|_| isolates.is_none());
         let Some(input) = input else {
-            self.measured.remove(key);
+            self.entries.discard_transient();
+            if self.measured.remove(key).is_some() {
+                self.sync_entry_budget();
+            }
             return None;
         };
         let mut metrics = self
@@ -2191,6 +2212,7 @@ impl TextLayoutCache {
             .filter(|entry| entry.matches(input))
             .map_or_else(Default::default, |entry| entry.metrics);
         if let Some(size) = metrics.get(available_width, input.scale) {
+            self.entries.discard_transient();
             self.measured.touch(key);
             return Some(size);
         }
@@ -2199,6 +2221,7 @@ impl TextLayoutCache {
         let entry = if resident {
             self.entries.begin(key)
         } else {
+            self.entries.discard_transient();
             self.measure_scratch.get_or_insert_with(Default::default)
         };
         self.shaper.prepare(
@@ -2220,23 +2243,32 @@ impl TextLayoutCache {
         }
         let size = self.shaper.measure(entry, available_width);
         metrics.record(available_width, size);
-        let reusable = metrics.get(available_width, input.scale).is_some();
-        if metrics.single_line.is_some() || metrics.intrinsic.iter().any(Option::is_some) {
-            MeasuredEntry::store(&mut self.measured, key, input, metrics);
-        } else {
-            self.measured.remove(key);
-        }
+        let stored =
+            if metrics.single_line.is_some() || metrics.intrinsic.iter().any(Option::is_some) {
+                MeasuredEntry::store(&mut self.measured, key, input, metrics)
+            } else {
+                self.measured.remove(key);
+                false
+            };
+        let reusable = stored && metrics.get(available_width, input.scale).is_some();
         if resident {
+            self.sync_entry_budget();
             self.entries.finish(key);
             self.entries.discard_transient();
         } else if !reusable {
-            // Width-sensitive probes keep their normal shape and alternate line layout.
+            // Width-sensitive or rejected probes keep their normal shape and alternate line layout.
             if let Some(entry) = self.measure_scratch.take() {
+                self.sync_entry_budget();
                 let bytes = entry.estimated_bytes();
                 self.entries.insert(key, entry, bytes);
+            } else {
+                self.sync_entry_budget();
             }
-        } else if entry.estimated_bytes() > MEASURE_SCRATCH_BUDGET - size_of::<CachedTextLayout>() {
-            self.measure_scratch = None;
+        } else {
+            if entry.estimated_bytes() > MEASURE_SCRATCH_BUDGET - size_of::<CachedTextLayout>() {
+                self.measure_scratch = None;
+            }
+            self.sync_entry_budget();
         }
         Some(size)
     }
@@ -2292,8 +2324,8 @@ impl TextLayoutCache {
             if let Some(size) = self.measure_plain(key, content, style, width, scale) {
                 return (size.size, size.first_line);
             }
-        } else {
-            self.measured.remove(key);
+        } else if self.measured.remove(key).is_some() {
+            self.sync_entry_budget();
         }
         if presentation.is_masked() {
             // Intrinsic layout depends on public editor metrics and the authored hint.
@@ -2343,11 +2375,12 @@ impl TextLayoutCache {
         (purpose, track_reveal): (ShapePurpose, bool),
     ) -> &CachedTextLayout {
         let placeholder = purpose == ShapePurpose::Placeholder;
-        if purpose != ShapePurpose::Display
+        if (purpose != ShapePurpose::Display
             || presentation != TextPresentation::default()
-            || matches!(content, TextContent::Rich(_))
+            || matches!(content, TextContent::Rich(_)))
+            && self.measured.remove(key).is_some()
         {
-            self.measured.remove(key);
+            self.sync_entry_budget();
         }
         let entries = if placeholder {
             &mut self.placeholders

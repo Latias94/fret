@@ -1278,6 +1278,135 @@ fn presentation_reload_stays_fast_when_solid_ink_pool_grows_shrinks_or_remaps() 
 }
 
 #[test]
+fn fresh_bundle_sequential_5000_node_reload_and_extern_shared_rom_stay_fast() {
+    let build_5k = |c0: &str, c1: &str| {
+        let mut source = String::from("@fret(1)\nexport component Main() { col(key: \"page\") {\n");
+        for row in 0..49 {
+            writeln!(source, "row(key: \"row-{row}\") {{").unwrap();
+            for cell in 0..101 {
+                let color = if (row, cell) == (0, 0) {
+                    c0
+                } else if (row, cell) == (0, 1) {
+                    c1
+                } else {
+                    "#23324b"
+                };
+                writeln!(
+                    source,
+                    "frame(key: \"cell-{cell}\", w: 8px, h: 8px, bg: {color})"
+                )
+                .unwrap();
+            }
+            source.push_str("}\n");
+        }
+        source.push_str("}}");
+        FretBundle::from_fretb(&compile_bytes(&source), &MountProfile::default()).unwrap()
+    };
+
+    // Independent bundles A -> B -> C -> D (never toggling the same pair, bypassing reverse_ink_edit).
+    let bundles = [
+        build_5k("#23324b", "#23324b"),
+        build_5k("#e77c95", "#23324b"),
+        build_5k("#e77c95", "#3a6b8c"),
+        build_5k("#48b89f", "#3a6b8c"),
+        build_5k("#23324b", "#23324b"),
+    ];
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let options = BundleMountOptions::default();
+    let mut mount = bundles[0]
+        .mount("Main", &mut tree, &mut store, options)
+        .unwrap();
+    let root = mount.root();
+    let row = tree.find_by_key(root, "row-0").unwrap();
+    let cell0 = tree.find_by_key(row, "cell-0").unwrap();
+    let cell1 = tree.find_by_key(row, "cell-1").unwrap();
+
+    let expected = [
+        (
+            1,
+            1,
+            Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff),
+            Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+        ),
+        (
+            2,
+            1,
+            Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff),
+            Color::from_srgb8(0x3a, 0x6b, 0x8c, 0xff),
+        ),
+        (
+            3,
+            1,
+            Color::from_srgb8(0x48, 0xb8, 0x9f, 0xff),
+            Color::from_srgb8(0x3a, 0x6b, 0x8c, 0xff),
+        ),
+        (
+            4,
+            2,
+            Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+            Color::from_srgb8(0x23, 0x32, 0x4b, 0xff),
+        ),
+    ];
+    for (idx, expected_flushed, want0, want1) in expected {
+        tree.clear_dirty();
+        let mut elapsed = Duration::ZERO;
+        let info = measure(|| {
+            let start = Instant::now();
+            mount
+                .reload(&bundles[idx], "Main", &mut tree, &mut store, options)
+                .unwrap();
+            elapsed = start.elapsed();
+        });
+        assert_eq!(mount.last_flush_node_count(), expected_flushed);
+        assert_eq!(tree.style(cell0).unwrap().background, want0);
+        assert_eq!(tree.style(cell1).unwrap().background, want1);
+        assert!(
+            info.bytes_total < 8_192,
+            "step {idx} fresh 5k reload allocated {} B",
+            info.bytes_total
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                elapsed < Duration::from_millis(2),
+                "step {idx} fresh 5k reload took {elapsed:?}"
+            );
+        }
+    }
+
+    // Extern-bound mount holds a second Arc<rom::Templates> for event scopes; editing one
+    // static solid ink must stay on local presentation reload rather than full staging rebuild.
+    let make_extern_bundle = |accent: &str| {
+        let source = format!(
+            "@fret(1)\nextern label: String\nexport component Main() {{\n  col {{\n    frame &accent(bg: {accent})\n    frame &base(bg: #23324b)\n    text(label)\n  }}\n}}"
+        );
+        FretBundle::from_fretb(&compile_bytes(&source), &MountProfile::default()).unwrap()
+    };
+    let ext_a = make_extern_bundle("#23324b");
+    let ext_b = make_extern_bundle("#e77c95");
+    let (mut tree, mut store) = (UiTree::new(), DataStore::new());
+    let path = store.path("label");
+    assert!(store.set(path, "hello".into()));
+    let ext_opts = BundleMountOptions {
+        extern_paths: &[path],
+        ..BundleMountOptions::default()
+    };
+    let mut ext_mount = ext_a
+        .mount("Main", &mut tree, &mut store, ext_opts)
+        .unwrap();
+    let accent = ext_mount.named_node("accent").unwrap();
+    let occupant = tree.occupant_id(accent).unwrap();
+    ext_mount
+        .reload(&ext_b, "Main", &mut tree, &mut store, ext_opts)
+        .unwrap();
+    assert_eq!(ext_mount.last_flush_node_count(), 1);
+    assert_eq!(tree.occupant_id(accent), Some(occupant));
+    assert_eq!(
+        tree.style(accent).unwrap().background,
+        Color::from_srgb8(0xe7, 0x7c, 0x95, 0xff)
+    );
+}
+
+#[test]
 fn package_blueprint_snapshots_retain_source_uris() {
     let blueprint = fret_data::UiBlueprint::from_package_files(
         "",

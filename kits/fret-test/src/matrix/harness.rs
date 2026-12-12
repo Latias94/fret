@@ -161,7 +161,9 @@ impl<'a> MemoryFixtureAssets<'a> {
             ));
         }
         if let Some(source) = project.entry_source()
-            && source.uri() != root.join(entry).to_string_lossy()
+            && Path::new(source.uri())
+                .components()
+                .ne(root.join(entry).components())
         {
             return Err(StepError::contract(format!(
                 "load {entry}: manifest entry is {}",
