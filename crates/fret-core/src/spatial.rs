@@ -145,6 +145,7 @@ pub(crate) type PaintProjection = (Rect, Option<TransformSpace>);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProjectionSpace {
     pub(crate) world: TransformSpace,
+    pub(crate) preserve_pixel_edges: bool,
     endpoints: Option<[TransformSpace; 2]>,
 }
 
@@ -152,6 +153,7 @@ impl ProjectionSpace {
     pub(crate) const fn new(world: TransformSpace) -> Self {
         Self {
             world,
+            preserve_pixel_edges: false,
             endpoints: None,
         }
     }
@@ -166,6 +168,7 @@ impl ProjectionSpace {
             endpoints: self
                 .endpoints
                 .map(|worlds| worlds.map(|world| world.compose(local))),
+            ..self
         }
     }
 
@@ -176,6 +179,7 @@ impl ProjectionSpace {
             endpoints: self
                 .endpoints
                 .map(|worlds| worlds.map(|world| shift.compose(world))),
+            ..self
         }
     }
 }
@@ -872,6 +876,7 @@ impl UiTree {
             space: ProjectionSpace {
                 world,
                 endpoints: endpoints.map(|ends| ends.map(|(_, world)| world)),
+                ..parent
             },
             glide,
             snap: pixel.filter(|_| glide.is_none()),

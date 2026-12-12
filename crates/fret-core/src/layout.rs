@@ -527,6 +527,24 @@ impl InlineEdgePrecedence {
                 .fold(0, |bits, (index, wins)| bits | (u8::from(wins) << index)),
         )
     }
+
+    pub(crate) fn resolve_overrides<T: Copy>(
+        self,
+        physical: &mut [Option<T>; 4],
+        [start, end]: [Option<T>; 2],
+        direction: Direction,
+    ) {
+        let overrides = if direction.is_rtl() {
+            [(end, 2), (start, 1)]
+        } else {
+            [(start, 0), (end, 3)]
+        };
+        for (side, (logical, bit)) in physical.iter_mut().zip(overrides) {
+            if logical.is_some() && (side.is_none() || self.0 & (1 << bit) != 0) {
+                *side = logical;
+            }
+        }
+    }
 }
 
 impl UiTree {
@@ -883,23 +901,9 @@ impl StyleColumns {
     ) -> fret_render::BorderWidths {
         let uniform = self.visual[id].border_width;
         let mut widths = self.border_width_overrides(id).copied().unwrap_or_default();
-        if let Some(&[start, end]) = self.border_inline_widths(id) {
-            let ([left, right], [left_bit, right_bit]) = if direction.is_rtl() {
-                ([end, start], [2, 1])
-            } else {
-                ([start, end], [0, 3])
-            };
-            let precedence = self
-                .inline_edge_precedence(id)
-                .map_or(0, |orders| orders[3].0);
-            for (index, (logical, bit)) in [(left, left_bit), (right, right_bit)]
-                .into_iter()
-                .enumerate()
-            {
-                if logical.is_some() && (widths[index].is_none() || precedence & (1 << bit) != 0) {
-                    widths[index] = logical;
-                }
-            }
+        if let Some(&inline) = self.border_inline_widths(id) {
+            self.border_edge_precedence(id)
+                .resolve_overrides(&mut widths, inline, direction);
         }
         fret_render::BorderWidths(widths.map(|width| width.unwrap_or(uniform)))
     }

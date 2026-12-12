@@ -2101,6 +2101,7 @@ fn texture_fit(value: &UiValue, default: TextureFit) -> Option<TextureFit> {
         (_, Some("fill")) => TextureFit::Fill,
         (_, Some("contain")) => TextureFit::Contain,
         (_, Some("cover")) => TextureFit::Cover,
+        (_, Some("scale-down" | "scale_down")) => TextureFit::ScaleDown,
         _ => return None,
     })
 }

@@ -146,16 +146,19 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         t = vec2<f32>(horizontal.unit, vertical.unit);
         grad_scale *= vec2<f32>(horizontal.slope, vertical.slope);
     }
-    let lo = min(uv.xy, uv.zw);
-    let hi = max(uv.xy, uv.zw);
     let raw_coord = mix(uv.xy, uv.zw, t);
-    let coord = vec2<f32>(atlas_coord(raw_coord.x, lo.x, hi.x, atlas_size.x),
-                          atlas_coord(raw_coord.y, lo.y, hi.y, atlas_size.y));
-    let dx = fitted_dx * grad_scale;
-    let dy = fitted_dy * grad_scale;
-    let texel = textureSampleGrad(atlas, atlas_sampler, coord, dx, dy);
     let coverage = fret_clip_coverage(input, refs.x);
     if coverage == 0.0 || outside { discard; }
+    var texel: vec4<f32>;
+    if (refs.y & (1u << 11u)) != 0u {
+        texel = fret_load_nearest_region(atlas, raw_coord, uv);
+    } else {
+        let lo = min(uv.xy, uv.zw);
+        let hi = max(uv.xy, uv.zw);
+        let coord = vec2<f32>(atlas_coord(raw_coord.x, lo.x, hi.x, atlas_size.x),
+                              atlas_coord(raw_coord.y, lo.y, hi.y, atlas_size.y));
+        texel = textureSampleGrad(atlas, atlas_sampler, coord, fitted_dx * grad_scale, fitted_dy * grad_scale);
+    }
     return fret_sampled_color(texel, fret_float_word(word + 1u), refs.y) * coverage;
 }
 

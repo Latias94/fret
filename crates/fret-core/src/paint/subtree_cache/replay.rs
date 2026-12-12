@@ -355,10 +355,8 @@ impl<'a> Replay<'a> {
                     tint,
                     paint: Some(id),
                 } => {
-                    let corners = source
-                        .texture_paint(id)
-                        .map_or_else(Default::default, |paint| paint.corners);
-                    out.push_external_texture(bounds, texture, uv, tint, corners);
+                    let paint = source.texture_paint(id).copied().unwrap_or_default();
+                    out.push_external_texture_paint(bounds, texture, uv, tint, paint);
                 }
                 DrawCmd::PushClip(ClipShape::Polygon(id)) => {
                     if let Some(polygon) = source.clip_polygon(id) {

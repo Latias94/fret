@@ -116,6 +116,8 @@ impl BoxSample {
             || visual.border_color.a != 0.0
             || visual.border_width != 0.0
             || visual.corners != Default::default()
+            || styles.has_border_color_overrides(id)
+            || styles.preserves_pixel_edges(id)
             || tree.themed_background(id) != Default::default()
             || tree.text_content(id).is_some()
             || tree.portal_host(id).is_some()

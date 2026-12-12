@@ -38,6 +38,16 @@ fn fret_sampled_color(texel: vec4<f32>, tint: vec4<f32>, flags: u32) -> vec4<f32
     return fret_target_color(fret_sampled_linear(texel, tint, flags));
 }
 
+fn fret_load_nearest_region(tex: texture_2d<f32>, coord: vec2<f32>, rect: vec4<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(tex));
+    let last = vec2<i32>(size) - 1;
+    let lo = vec2<i32>(floor(min(rect.xy, rect.zw) * size));
+    let hi = max(vec2<i32>(ceil(max(rect.xy, rect.zw) * size)) - 1, lo);
+    let pixel = clamp(vec2<i32>(floor(coord * size)), clamp(lo, vec2<i32>(0), last),
+                     clamp(hi, vec2<i32>(0), last));
+    return textureLoad(tex, pixel, 0);
+}
+
 fn fret_sample_raster_tile(tex: texture_2d<f32>, samp: sampler, texel: vec2<f32>,
                            texel_min: vec2<f32>, texel_max: vec2<f32>,
                            dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {

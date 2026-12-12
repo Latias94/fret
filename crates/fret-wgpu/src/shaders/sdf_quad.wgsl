@@ -3,6 +3,7 @@ const RING_FLAG: u32 = 4u;
 const PROJECTED_AA_FLAG: u32 = 8u;
 const DASHED_FLAG: u32 = 1u;
 const PADDING_BOX_CLIP_FLAG: u32 = 2u;
+const PER_SIDE_BORDER_COLOR_FLAG: u32 = 1u << 14u;
 
 struct GradientPayload {
     header: u32,
@@ -400,6 +401,17 @@ fn quad_fragment(input: FretVertex) -> QuadFragment {
     return QuadFragment(style, refs, size, p, pixel_to_local, clip, simple_scroll);
 }
 
+fn border_side(p: vec2<f32>, half_size: vec2<f32>, widths: vec4<f32>) -> u32 {
+    let distances = vec4<f32>(p.x + half_size.x, half_size.x - p.x,
+                              p.y + half_size.y, half_size.y - p.y);
+    let t = select(vec4<f32>(1e30), distances / max(widths, vec4<f32>(1e-6)), widths > vec4<f32>(0.0));
+    var side = 0u;
+    for (var candidate = 1u; candidate < 4u; candidate += 1u) {
+        if t[candidate] < t[side] { side = candidate; }
+    }
+    return side;
+}
+
 fn quad_color(input: FretVertex, quad: QuadFragment, initial_fill: vec4<f32>) -> vec4<f32> {
     let style = quad.style;
     let refs = quad.refs;
@@ -499,6 +511,10 @@ fn quad_color(input: FretVertex, quad: QuadFragment, initial_fill: vec4<f32>) ->
         let inset_mask = (packed >> 16u) & 255u;
         let anisotropic_mask = packed >> 24u;
         let shadow_base = base + 2u + header.w;
+        if (packed & PER_SIDE_BORDER_COLOR_FLAG) != 0u && box_weight > inner_weight {
+            let color_base = shadow_base + shadow_count * 2u;
+            border = fret_float_word(color_base + border_side(p, half_size, widths));
+        }
         for (var index = 0u; index < shadow_count; index += 1u) {
             let address = shadow_base + index * 2u;
             let shadow_color = fret_float_word(address);

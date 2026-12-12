@@ -381,6 +381,8 @@ impl WgpuUiRenderer {
                         })
                         .transpose()?
                         .unwrap_or_default();
+                    flags |=
+                        u32::from(paint.sampling == fret_render::TextureSampling::Nearest) << 11;
                     let clip = geometry.texture_clip(
                         clip,
                         bounds,

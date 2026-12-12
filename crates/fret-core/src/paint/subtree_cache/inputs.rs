@@ -113,6 +113,8 @@ impl Probe {
         background.gradient.hash(paint);
         background.image.hash(paint);
         tree.layout.direction(id).is_rtl().hash(paint);
+        tree.texture_sampling(id).hash(paint);
+        styles.pixel_snap(id).copied().flatten().hash(paint);
         paint.floats([flags.opacity]);
         (flags.isolation as u8).hash(paint);
         flags.blend_mode.hash(paint);
@@ -149,19 +151,16 @@ impl Probe {
         paint.floats(style.border.0);
         paint.corners(style.visual.corners);
         paint.corners(style.corners);
-        if let Some(decoration) = style.decoration {
-            let view = decoration.as_view();
-            if view.shadows.len() > MAX_BOX_SHADOWS
+        let decoration = style.decoration_view();
+        if let Some(view) = decoration
+            && (view.shadows.len() > MAX_BOX_SHADOWS
                 || view
                     .gradient
-                    .is_some_and(|gradient| gradient.stops().len() > MAX_GRADIENT_STOPS)
-            {
-                return None;
-            }
+                    .is_some_and(|gradient| gradient.stops().len() > MAX_GRADIENT_STOPS))
+        {
+            return None;
         }
-        paint.option(style.decoration, |key, decoration| {
-            key.decoration(decoration.as_view())
-        });
+        paint.option(decoration, Transcript::decoration);
         paint.kind(tree, id, projected.outer, &mut self.layout)?;
         if let NodeKind::Icon(icon) = &tree.kinds[id] {
             self.icons.push(icon.clone());
@@ -256,11 +255,17 @@ impl Transcript {
             shadows,
             gradient,
             border_style,
+            border_colors,
             background_clip,
         } = view;
         self.floats([ring_width, ring_offset]);
         self.color(ring_color);
         border_style.hash(self);
+        self.option(border_colors, |key, colors| {
+            for color in colors.to_array() {
+                key.color(color);
+            }
+        });
         background_clip.hash(self);
         shadows.len().hash(self);
         for shadow in shadows {

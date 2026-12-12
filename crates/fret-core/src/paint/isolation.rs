@@ -8,11 +8,11 @@ use smallvec::SmallVec;
 
 use super::{
     PaintNode, PaintOverlay, icon_paint_bounds, overlay_bounds, paint_opacity, paints_backdrop,
-    paints_quad,
+    paints_quad, project_paint_box,
 };
 use crate::{
     NodeId, NodeKind, UiTree,
-    spatial::{PixelGrid, ProjectedBox, ProjectionDomain, ProjectionSpace},
+    spatial::{PixelGrid, ProjectedBox, ProjectionSpace},
 };
 
 const INLINE_SIBLINGS: usize = 8;
@@ -129,13 +129,8 @@ impl Footprints {
             } else if paint_opacity(tree.styles.flags[node.id].opacity) > 0.0
                 && let Some(bounds) = node.rect(tree, Some([parent_bounds.x, parent_bounds.y]))
             {
-                let sample = tree.project_box(
-                    node.id,
-                    bounds,
-                    parent_space,
-                    spatial.1,
-                    spatial.0.then_some(ProjectionDomain::Paint),
-                );
+                let sample =
+                    project_paint_box(tree, node.id, bounds, parent_space, spatial.1, spatial.0);
                 if index + 1 == node.end {
                     node_footprint(tree, node.id, sample, Footprint::default(), spatial)
                 } else {
@@ -245,7 +240,7 @@ fn self_paint(tree: &UiTree, id: NodeId, sample: ProjectedBox) -> [Footprint; 4]
             text_footprint(tree, id, bounds).and_then(project)
         }
         NodeKind::Icon(icon) if !icon.paths().is_empty() && tree.node_foreground(id).a > 0.0 => {
-            icon_paint_bounds(tree, id, icon, world)
+            icon_paint_bounds(tree, id, icon, sample.space)
         }
         NodeKind::Sprite { texture: id, .. } => texture(Some(*id), Some(bounds)),
         NodeKind::Viewport {

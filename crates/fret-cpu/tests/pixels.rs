@@ -4,12 +4,12 @@ use fret_cpu::{
     CpuUiRenderer,
 };
 use fret_render::{
-    Affine2d, AxisStretchMode, BgImagePayloadIndex, BgImageRomTemplate, BlendMode, BorderWidths,
-    ClipPolygon, ClipShape, Color, ColorMatrix, Corners, DamageRegion, DrawCmd, DrawList,
-    GpuGradientPayload, Gradient, GradientColorSpace, GradientRomTemplate, GradientStop,
+    Affine2d, AxisStretchMode, BgImagePayloadIndex, BgImageRomTemplate, BlendMode, BorderColors,
+    BorderWidths, ClipPolygon, ClipShape, Color, ColorMatrix, Corners, DamageRegion, DrawCmd,
+    DrawList, GpuGradientPayload, Gradient, GradientColorSpace, GradientRomTemplate, GradientStop,
     MAX_GRADIENT_STOPS, MaterialId, NineSliceInsets, NineSliceStyle, PaintInkRef, PaintTemplateId,
     PaintThemeContextId, QuadDecoration, QuadPaint, Rect, SpriteRadialFill, TextureFit, TextureId,
-    TexturePaint, UvRect, font_resolver, premultiply_linear_rgba,
+    TexturePaint, TextureSampling, UvRect, font_resolver, premultiply_linear_rgba,
 };
 
 const RED: Color = Color::from_linear(1.0, 0.0, 0.0, 1.0);
@@ -279,6 +279,149 @@ fn texture_fit_and_radial_fill_restrict_the_sampled_area() {
     assert_eq!(pixel(&pixels, size[0], 6, 5), colors[3]);
     assert_eq!(pixel(&pixels, size[0], 1, 5), [0; 4]);
     assert_eq!(pixel(&pixels, size[0], 6, 10), [0; 4]);
+}
+
+#[test]
+fn per_side_border_uses_width_weighted_miters() {
+    let mut list = DrawList::new();
+    let decoration = list.push_decoration(&QuadDecoration {
+        border_colors: Some(BorderColors {
+            left: RED,
+            right: GREEN,
+            top: BLUE,
+            bottom: Color::WHITE,
+        }),
+        ..QuadDecoration::default()
+    });
+    list.push_quad(
+        Rect::new(0.0, 0.0, 24.0, 20.0),
+        Color::TRANSPARENT,
+        BorderWidths([2.0, 4.0, 6.0, 3.0]),
+        1.0,
+        QuadPaint {
+            decoration: Some(decoration),
+            ..QuadPaint::default()
+        },
+    );
+    let size = [24, 20];
+    let mut pixels = blank(size);
+    render(
+        &mut CpuUiRenderer::new(),
+        &list,
+        &mut pixels,
+        size,
+        DamageRegion::FULL,
+    );
+    for ([x, y], color) in [
+        ([0, 10], [255, 0, 0, 255]),
+        ([22, 10], [0, 255, 0, 255]),
+        ([12, 3], [0, 0, 255, 255]),
+        ([12, 18], [255; 4]),
+        ([1, 2], [0, 0, 255, 255]), // 2.5 / 6 is smaller than 1.5 / 2.
+        ([0, 1], [255, 0, 0, 255]), // Both sides score 0.25, so left wins.
+        ([12, 10], [0; 4]),
+    ] {
+        assert_eq!(pixel(&pixels, size[0], x, y), color, "({x}, {y})");
+    }
+}
+
+#[test]
+fn scale_down_centers_natural_texels_and_shrinks_oversized_sprites() {
+    let mut renderer = CpuUiRenderer::new();
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255; 4],
+    ];
+    let texels: Vec<_> = colors.into_iter().chain(colors).flatten().collect();
+    let id = TextureId(1);
+    renderer.register_texture(id, CpuTexture::from_rgba8(4, 2, &texels).unwrap());
+    let mut list = DrawList::new();
+    for rect in [Rect::new(0.0, 0.0, 8.0, 6.0), Rect::new(8.0, 0.0, 2.0, 5.0)] {
+        list.push_fitted_sprite(
+            rect,
+            id,
+            UvRect::FULL,
+            Color::WHITE,
+            TexturePaint {
+                sampling: TextureSampling::Nearest,
+                ..TexturePaint::default()
+            },
+            TextureFit::ScaleDown,
+        );
+    }
+    let size = [10, 6];
+    let mut pixels = blank(size);
+    render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let expected = match (x, y) {
+                (2..=5, 2..=3) => colors[(x - 2) as usize],
+                (8..=9, 2) => colors[(2 * (x - 8) + 1) as usize],
+                _ => [0; 4],
+            };
+            assert_eq!(pixel(&pixels, size[0], x, y), expected, "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn nearest_filter_overrides_linear_per_draw_and_preserves_repeat_addressing() {
+    let id = TextureId(1);
+    let mut renderer = CpuUiRenderer::new();
+    let source = CpuTexture::from_rgba8(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+    renderer.register_texture(
+        id,
+        source.with_sampler(CpuSampler {
+            address: [CpuTextureAddress::Repeat, CpuTextureAddress::ClampToEdge],
+            ..CpuSampler::default()
+        }),
+    );
+    let mut list = DrawList::new();
+    for (y, push) in [DrawList::push_sprite, DrawList::push_external_texture_paint]
+        .into_iter()
+        .enumerate()
+    {
+        for (column, (sampling, uv)) in [
+            (TextureSampling::Linear, UvRect::FULL),
+            (TextureSampling::Nearest, UvRect::FULL),
+            (
+                TextureSampling::Nearest,
+                UvRect {
+                    u0: 1.0,
+                    u1: 2.0,
+                    ..UvRect::FULL
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            push(
+                &mut list,
+                Rect::new((column * 5) as f32, y as f32, 5.0, 1.0),
+                id,
+                uv,
+                Color::WHITE,
+                TexturePaint {
+                    sampling,
+                    ..TexturePaint::default()
+                },
+            );
+        }
+    }
+    let size = [15, 2];
+    let mut pixels = blank(size);
+    render(&mut renderer, &list, &mut pixels, size, DamageRegion::FULL);
+    for y in 0..2 {
+        let [red, green, blue, alpha] = pixel(&pixels, size[0], 2, y);
+        assert_eq!((green, alpha), (0, 255));
+        assert!(red.abs_diff(188) <= 1 && blue.abs_diff(188) <= 1);
+        assert_eq!(pixel(&pixels, size[0], 7, y), [0, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, size[0], 10, y), [255, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, size[0], 14, y), [0, 0, 255, 255]);
+    }
 }
 
 #[test]

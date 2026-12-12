@@ -164,6 +164,9 @@ fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
     var uv = mix(rect.xy, rect.zw, input.unit);
     let dx = dpdx(uv);
     let dy = dpdy(uv);
+    if (flags & (1u << 11u)) != 0u {
+        return fret_load_nearest_region(image, uv, rect);
+    }
     if (flags & FRET_LAYER_IMAGE) != 0u {
         let size = vec2<f32>(textureDimensions(image));
         let half_texel = 0.5 / size;

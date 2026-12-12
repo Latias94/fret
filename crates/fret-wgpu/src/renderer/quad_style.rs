@@ -1,7 +1,7 @@
 use fret_render::{
-    BackgroundClip, BorderStyle, BorderWidths, BoxShadow, Color, Corners, GradientColorSpace,
-    GradientStop, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, PixelSnap, QuadDecorationView,
-    Rect,
+    BackgroundClip, BorderColors, BorderStyle, BorderWidths, BoxShadow, Color, Corners,
+    GradientColorSpace, GradientStop, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, PixelSnap,
+    QuadDecorationView, Rect,
 };
 
 use super::instances::{QuadContour, Word, unit_opacity};
@@ -13,6 +13,7 @@ const RING_FLAG: u32 = 4;
 const PROJECTED_AA_FLAG: u32 = 8;
 const DASHED_FLAG: u32 = 1;
 const PADDING_BOX_CLIP_FLAG: u32 = 2;
+const PER_SIDE_BORDER_COLOR_FLAG: u32 = 1 << 14;
 
 pub(super) struct PackedQuadStyle<'a> {
     pub(super) effects: [f32; 4],
@@ -150,7 +151,8 @@ pub(super) fn pack_quad_style(
             });
         let features = (u32::from(decoration.border_style == BorderStyle::Dashed) * DASHED_FLAG)
             | (u32::from(decoration.background_clip == BackgroundClip::PaddingBox)
-                * PADDING_BOX_CLIP_FLAG);
+                * PADDING_BOX_CLIP_FLAG)
+            | (u32::from(decoration.border_colors.is_some()) * PER_SIDE_BORDER_COLOR_FLAG);
         let gradient = decoration
             .gradient
             .filter(|gradient| !gradient.stops().is_empty());
@@ -160,6 +162,7 @@ pub(super) fn pack_quad_style(
                 ring_width,
                 ring_offset,
                 features,
+                border_colors: decoration.border_colors,
                 shadows,
                 gradient,
                 snap,
@@ -188,6 +191,7 @@ pub(super) struct PackedDecoration<'a> {
     ring_width: f32,
     ring_offset: f32,
     features: u32,
+    border_colors: Option<BorderColors>,
     shadows: &'a [BoxShadow],
     gradient: Option<GradientView<'a>>,
     snap: Option<PixelSnap>,
@@ -231,6 +235,13 @@ impl PackedDecoration<'_> {
                     spread_x,
                 ]
                 .map(f32::to_bits),
+            );
+        }
+        if let Some(colors) = self.border_colors {
+            words.extend(
+                colors
+                    .to_array()
+                    .map(|color| premultiplied(color).map(f32::to_bits)),
             );
         }
     }
@@ -386,6 +397,7 @@ mod tests {
             ring_color: Color::WHITE.modulate_alpha(0.25),
             background_clip: BackgroundClip::PaddingBox,
             border_style: BorderStyle::Dashed,
+            border_colors: None,
             gradient: Some(Gradient::Radial {
                 center: [0.25, 0.75],
                 radius: [0.5, 0.25],
@@ -428,6 +440,57 @@ mod tests {
             assert_eq!(pair[0].map(f32::from_bits), [0.5; 4]);
             assert_eq!(pair[1], [0, (index as f32 + 1.0).to_bits(), 0, 0]);
         }
+    }
+
+    #[test]
+    fn four_premultiplied_border_words_follow_the_gradient_and_shadows() {
+        let colors = BorderColors {
+            left: Color::from_linear(1.0, 0.0, 0.0, 0.5),
+            right: Color::from_linear(0.0, 1.0, 0.0, 0.75),
+            top: Color::from_linear(0.0, 0.0, 1.0, 1.0),
+            bottom: Color::TRANSPARENT,
+        };
+        let decoration = QuadDecoration {
+            gradient: Some(Gradient::Linear {
+                angle: 0.0,
+                stops: [GradientStop {
+                    offset: 0.0,
+                    color: Color::WHITE,
+                }]
+                .into_iter()
+                .collect(),
+                color_space: GradientColorSpace::Linear,
+            }),
+            shadows: [
+                BoxShadow::default(),
+                BoxShadow {
+                    inset: true,
+                    ..Default::default()
+                },
+            ]
+            .into_iter()
+            .collect(),
+            ..QuadDecoration::default()
+        };
+        let old = words_for(&decoration);
+        let words = words_for(&QuadDecoration {
+            border_colors: Some(colors),
+            ..decoration
+        });
+        let mut expected = old;
+        assert_eq!(expected[1][2] & PER_SIDE_BORDER_COLOR_FLAG, 0);
+        expected[1][2] |= PER_SIDE_BORDER_COLOR_FLAG;
+        assert_eq!(expected.len(), 2 + expected[1][3] as usize + 2 * 2);
+        expected.extend(
+            [
+                [0.5_f32, 0.0, 0.0, 0.5],
+                [0.0, 0.75, 0.0, 0.75],
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0; 4],
+            ]
+            .map(|word| word.map(f32::to_bits)),
+        );
+        assert_eq!(words, expected);
     }
 
     #[test]

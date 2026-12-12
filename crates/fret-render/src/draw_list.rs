@@ -12,8 +12,8 @@ use crate::{
     NineSliceStyle, PaintPayloadBuffer, PixelSnap, QuadDecoration, QuadDecorationView,
     SpriteRadialFill,
     types::{
-        BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph, Rect,
-        TextureFit, TextureId, UvRect,
+        BorderColors, BorderWidths, Color, Corners, MaterialId, NineSliceInsets, PositionedGlyph,
+        Rect, TextureFit, TextureId, TextureSampling, UvRect,
     },
     visual::GradientData,
 };
@@ -110,6 +110,7 @@ struct QuadDecorationRecord {
     shadows: SideRange,
     gradient: Option<GradientData<SideRange>>,
     border_style: BorderStyle,
+    border_colors: Option<BorderColors>,
     background_clip: BackgroundClip,
 }
 
@@ -134,7 +135,7 @@ struct QuadPaintRecord {
     gradient: Option<GradientPayloadIndex>,
 }
 
-/// Optional texture clipping and sprite source insets.
+/// Optional texture clipping, filtering, and sprite source insets.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TexturePaint {
     /// Corner radii of the destination rectangle in logical pixels.
@@ -145,6 +146,8 @@ pub struct TexturePaint {
     pub nine_slice_style: NineSliceStyle,
     /// Optional restriction to a radial sweep of the sprite.
     pub radial_fill: Option<SpriteRadialFill>,
+    /// Per-draw texture filtering.
+    pub sampling: TextureSampling,
 }
 
 /// Frame-local reference to texture paint and fitting mode in the same [`DrawList`].
@@ -506,6 +509,7 @@ impl DrawList {
                 .as_ref()
                 .map(|gradient| gradient.map_stops(|range| range.get(&self.gradient_stops))),
             border_style: record.border_style,
+            border_colors: record.border_colors,
             background_clip: record.background_clip,
         })
     }
@@ -526,6 +530,7 @@ impl DrawList {
                 gradient.map_stops(|stops| SideRange::append(&mut self.gradient_stops, stops))
             }),
             border_style: view.border_style,
+            border_colors: view.border_colors,
             background_clip: view.background_clip,
         };
         let id = push_side_record(&mut self.decorations, record);
@@ -782,13 +787,28 @@ impl DrawList {
         tint: Color,
         corners: Corners,
     ) {
-        let paint = self.store_texture_paint(
+        self.push_external_texture_paint(
+            bounds,
+            texture,
+            uv,
+            tint,
             TexturePaint {
                 corners,
                 ..Default::default()
             },
-            TextureFit::Fill,
         );
+    }
+
+    /// Records an external texture using the supplied corner radii and filtering.
+    pub fn push_external_texture_paint(
+        &mut self,
+        bounds: Rect,
+        texture: TextureId,
+        uv: UvRect,
+        tint: Color,
+        paint: TexturePaint,
+    ) {
+        let paint = self.store_texture_paint(paint, TextureFit::Fill);
         self.push(DrawCmd::ExternalTexture {
             bounds,
             texture,
@@ -1075,6 +1095,7 @@ impl DrawList {
                     .hash(hash);
                 if let Some(paint) = paint.and_then(|id| self.texture_paint(id)) {
                     hash.write(bytemuck::bytes_of(&paint.corners));
+                    paint.sampling.hash(hash);
                     paint.nine_slice.is_some().hash(hash);
                     if let Some(insets) = paint.nine_slice {
                         hash.write(bytemuck::bytes_of(&insets));
@@ -1367,6 +1388,10 @@ fn hash_decoration(hash: &mut impl Hasher, decoration: QuadDecorationView<'_>) {
     decoration.ring_width.to_bits().hash(hash);
     decoration.ring_offset.to_bits().hash(hash);
     decoration.border_style.hash(hash);
+    decoration.border_colors.is_some().hash(hash);
+    if let Some(colors) = decoration.border_colors {
+        hash.write(bytemuck::bytes_of(&colors.to_array()));
+    }
     decoration.background_clip.hash(hash);
     decoration.shadows.len().hash(hash);
     for shadow in decoration.shadows {
@@ -1635,6 +1660,10 @@ mod tests {
             )
         };
         let decoration = QuadDecoration {
+            border_colors: Some(BorderColors {
+                left: Color::BLACK,
+                ..BorderColors::uniform(Color::WHITE)
+            }),
             shadows: smallvec::smallvec![
                 BoxShadow {
                     offset: [0.0, 1.0],
@@ -1676,9 +1705,13 @@ mod tests {
         }
         let padding_box = QuadDecoration {
             background_clip: BackgroundClip::PaddingBox,
+            ..decoration.clone()
+        };
+        let border_colors = QuadDecoration {
+            border_colors: Some(BorderColors::uniform(Color::BLACK)),
             ..decoration
         };
-        for variant in [reordered, outer, gradient, padding_box] {
+        for variant in [reordered, outer, gradient, padding_box, border_colors] {
             list.clear();
             let now = list.push_decoration(&variant);
             assert_eq!(id, now);
@@ -1686,6 +1719,74 @@ mod tests {
             assert_eq!(old.commands(), list.commands());
             assert_ne!(old.fingerprint(), list.fingerprint());
         }
+    }
+
+    #[test]
+    fn border_colors_report_uniformity_and_visible_sides() {
+        let clear = BorderColors::default();
+        assert_eq!(clear, BorderColors::uniform(Color::TRANSPARENT));
+        assert!(clear.is_uniform());
+        assert!(!clear.any_visible());
+        let one_side = BorderColors {
+            bottom: Color::BLACK,
+            ..clear
+        };
+        assert!(!one_side.is_uniform());
+        assert!(one_side.any_visible());
+        assert_eq!(
+            one_side.to_array(),
+            [
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+                Color::BLACK
+            ]
+        );
+        assert_eq!(size_of::<QuadPaint>(), 36);
+    }
+
+    #[test]
+    fn texture_sampling_affects_sprite_and_external_hashes_with_identical_commands() {
+        for push in [DrawList::push_sprite, DrawList::push_external_texture_paint] {
+            let make = |sampling| {
+                let mut list = DrawList::new();
+                push(
+                    &mut list,
+                    Rect::new(0.0, 0.0, 16.0, 8.0),
+                    TextureId(1),
+                    UvRect::FULL,
+                    Color::WHITE,
+                    TexturePaint {
+                        corners: Corners::all(1.0),
+                        sampling,
+                        ..TexturePaint::default()
+                    },
+                );
+                list
+            };
+            let linear = make(TextureSampling::Linear);
+            let nearest = make(TextureSampling::Nearest);
+            assert_eq!(linear.commands(), nearest.commands());
+            let hash = |list: &DrawList| {
+                let mut hash = DefaultHasher::new();
+                list.hash_command(&list.commands()[0], &mut hash);
+                hash.finish()
+            };
+            assert_ne!(hash(&linear), hash(&nearest));
+        }
+
+        let mut list = DrawList::new();
+        list.push_external_texture(
+            Rect::new(0.0, 0.0, 16.0, 8.0),
+            TextureId(1),
+            UvRect::FULL,
+            Color::WHITE,
+            Corners::default(),
+        );
+        assert!(matches!(
+            list.commands(),
+            [DrawCmd::ExternalTexture { paint: None, .. }]
+        ));
     }
 
     #[test]

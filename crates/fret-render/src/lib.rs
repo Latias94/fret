@@ -58,8 +58,9 @@ pub use sprite::{
 };
 pub use surface::{SurfaceMapping, UiSurface};
 pub use types::{
-    Affine2d, AlphaMode, BorderWidths, Color, ColorTransfer, Corners, GlyphKey, MaterialId,
-    NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, UvRect,
+    Affine2d, AlphaMode, BorderColors, BorderWidths, Color, ColorTransfer, Corners, GlyphKey,
+    MaterialId, NineSliceInsets, PositionedGlyph, Rect, TextureFit, TextureId, TextureSampling,
+    UvRect,
 };
 
 pub use visual::{

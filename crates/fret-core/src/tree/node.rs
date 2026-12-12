@@ -1,4 +1,4 @@
-use fret_render::{Color, Corners, Rect, TextureFit};
+use fret_render::{Color, Corners, Rect, TextureFit, TextureSampling};
 use smol_str::SmolStr;
 
 use crate::{CursorIcon, UiValue, semantics::SemanticsNode, text::TextStyle};
@@ -77,6 +77,8 @@ node_setters! {
     set_viewport_content_size(size: Option<[f32; 2]>) -> ();
     /// Selects how the viewport content fits its box and reports whether the fit changed.
     set_viewport_fit(fit: TextureFit) -> bool;
+    /// Selects the filtering policy for a sprite or viewport texture.
+    set_texture_sampling(sampling: TextureSampling) -> ();
     /// Sets the divisor used for the viewport's target extent. Invalid factors reset it to one.
     set_viewport_stretch_shrink(factor: f32) -> bool;
 }

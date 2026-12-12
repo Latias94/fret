@@ -31,12 +31,48 @@ struct QuadStyle {
     outer: RoundBox,
     padding: PaddingBox,
     padding_fill: bool,
-    border: Pixel,
+    border: BorderPaint,
     dash_period_min: Option<f32>,
     ring: Option<Ring>,
     gradient: Option<PreparedGradient>,
     shadows: [ResolvedShadow; MAX_BOX_SHADOWS],
     shadow_count: usize,
+}
+
+#[derive(Debug)]
+enum BorderPaint {
+    Uniform(Pixel),
+    PerSide {
+        widths: [f32; 4],
+        colors: [Pixel; 4],
+    },
+}
+
+impl BorderPaint {
+    fn sample(&self, [x, y]: [f32; 2], [half_x, half_y]: [f32; 2]) -> Pixel {
+        match self {
+            Self::Uniform(color) => *color,
+            Self::PerSide { widths, colors } => {
+                let distances = [x + half_x, half_x - x, y + half_y, half_y - y];
+                let t = std::array::from_fn::<_, 4, _>(|side| {
+                    let width = widths[side];
+                    if width > 0.0 {
+                        distances[side] / width.max(1e-6)
+                    } else {
+                        1e30
+                    }
+                });
+                // Keep the first minimum, as in sdf_quad.wgsl.
+                let mut side = 0;
+                for candidate in 1..4 {
+                    if t[candidate] < t[side] {
+                        side = candidate;
+                    }
+                }
+                colors[side]
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -176,7 +212,13 @@ impl Quad {
             },
             padding,
             padding_fill,
-            border: premultiply(paint.border_color),
+            border: decoration.and_then(|data| data.border_colors).map_or_else(
+                || BorderPaint::Uniform(premultiply(paint.border_color)),
+                |colors| BorderPaint::PerSide {
+                    widths,
+                    colors: colors.to_array().map(premultiply),
+                },
+            ),
             dash_period_min,
             ring,
             gradient,
@@ -310,13 +352,14 @@ impl QuadStyle {
         if band == 0.0 {
             return inner_fill;
         }
+        let border = self.border.sample(point, self.outer.half);
         if self.padding_fill {
-            return std::array::from_fn(|i| inner_fill[i] + self.border[i] * band);
+            return std::array::from_fn(|i| inner_fill[i] + border[i] * band);
         }
         let border_coverage = self.dash_period_min.map_or(band, |period_min| {
             band * dash_coverage(point, self.outer, period_min, edge.aa)
         });
-        let border_fill = src_over(self.border, fill);
+        let border_fill = src_over(border, fill);
         std::array::from_fn(|i| {
             inner_fill[i] + border_fill[i] * border_coverage + fill[i] * (band - border_coverage)
         })

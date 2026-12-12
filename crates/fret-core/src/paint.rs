@@ -4,15 +4,18 @@ use std::{cmp::Reverse, ops::Range};
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, Corners, DamageRegion,
-    DrawCmd, DrawList, Icon, Isolation, QuadDecoration, QuadPaint, Rect, SnapMode, TexturePaint,
+    Affine2d, BlendMode, BorderColors, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, Corners,
+    DamageRegion, DrawCmd, DrawList, Icon, Isolation, QuadDecoration, QuadDecorationView,
+    QuadPaint, Rect, SnapMode, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use crate::behaviors::{Layer, LayerKind};
 use crate::semantics::SemanticsFlags;
-use crate::spatial::{ProjectedBox, ProjectionDomain, ProjectionSpace, TransformSpace, snap_world};
+use crate::spatial::{
+    PixelGrid, ProjectedBox, ProjectionDomain, ProjectionSpace, TransformSpace, snap_world,
+};
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
 use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
@@ -812,6 +815,8 @@ fn extract_impl<const PUBLIC: bool>(
     let has_color_matrices = !tree.color_matrices.is_empty();
     let has_quad_details = !(styles.border_widths.is_empty()
         && styles.border_inline_widths.is_empty()
+        && styles.border_colors.is_empty()
+        && styles.border_inline_colors.is_empty()
         && styles.logical_corners.is_empty()
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
@@ -927,6 +932,7 @@ fn extract_impl<const PUBLIC: bool>(
                 last_stats.miss(reason);
             } else {
                 if plain_subtrees
+                    && !ctx.subpixel
                     && ctx.clip.is_none()
                     && ctx.opacity == 1.0
                     && ctx.space.world == TransformSpace::IDENTITY
@@ -1100,6 +1106,8 @@ fn extract_impl<const PUBLIC: bool>(
             [false; 2]
         };
         if plain_geometry
+            && !ctx.subpixel
+            && !styles.preserves_pixel_edges(id)
             && ctx.space.world == TransformSpace::IDENTITY
             && !clips
             && path.is_none()
@@ -1129,6 +1137,7 @@ fn extract_impl<const PUBLIC: bool>(
                     && (!has_quad_details
                         || !(styles.border_width_overrides(id).is_some()
                             || styles.border_inline_widths(id).is_some()
+                            || styles.has_border_color_overrides(id)
                             || styles.logical_corners(id).is_some()
                             || styles.paint_border(id).is_some()
                             || styles.decoration(id).is_some()
@@ -1174,17 +1183,12 @@ fn extract_impl<const PUBLIC: bool>(
         }
         let transforms = has_transforms
             && !(preview_includes_root && preview.is_some_and(|(root, _)| root == id));
-        let mut sample = tree.project_box(
-            id,
-            bounds,
-            ctx.space,
-            grid,
-            transforms.then_some(ProjectionDomain::Paint),
-        );
+        let mut sample = project_paint_box(tree, id, bounds, ctx.space, grid, transforms);
         let local = sample.local;
         let world = sample.space.world;
         let draw_bounds = sample.draw_bounds();
-        let enters_subpixel = sample.glide.is_some() && !ctx.subpixel;
+        let enters_subpixel =
+            (sample.glide.is_some() || sample.space.preserve_pixel_edges) && !ctx.subpixel;
         let subpixel = ctx.subpixel || enters_subpixel;
         if subpixel {
             sample.snap = None;
@@ -1266,6 +1270,7 @@ fn extract_impl<const PUBLIC: bool>(
                 || paints_backdrop(tree, id, style.backdrop_blur)
                 || tree.themed_background(id) != Default::default()
                 || style.decoration.is_some()
+                || style.border_colors.is_some()
                 || path.is_some()
                 || subpixel
                 || translation.is_none()
@@ -1398,7 +1403,7 @@ fn extract_impl<const PUBLIC: bool>(
             && let NodeKind::Icon(icon) = &tree.kinds[id]
             && icon.stroke_outset() > 0.0
         {
-            icon_paint_bounds(tree, id, icon, world).is_some_and(|paint| {
+            icon_paint_bounds(tree, id, icon, sample.space).is_some_and(|paint| {
                 active_clip.is_none_or(|clip| {
                     let fringe = 1.5 / scale_factor.max(f32::MIN_POSITIVE);
                     clip.intersection(paint.outset(BorderWidths::default(), fringe))
@@ -1707,10 +1712,31 @@ fn paint_opacity(opacity: f32) -> f32 {
     0.0_f32.max(opacity).min(1.0)
 }
 
+fn project_paint_box(
+    tree: &UiTree,
+    id: NodeId,
+    bounds: Rect,
+    mut parent: ProjectionSpace,
+    grid: Option<PixelGrid>,
+    transforms: bool,
+) -> ProjectedBox {
+    parent.preserve_pixel_edges |= tree.styles.preserves_pixel_edges(id);
+    // A disabled grid also bypasses the snapped endpoints of an animated box.
+    let grid = grid.filter(|_| !parent.preserve_pixel_edges);
+    tree.project_box(
+        id,
+        bounds,
+        parent,
+        grid,
+        transforms.then_some(ProjectionDomain::Paint),
+    )
+}
+
 struct PaintStyle<'a> {
     visual: &'a VisualStyle,
     corners: Corners,
     border: BorderWidths,
+    border_colors: Option<BorderColors>,
     decoration: Option<&'a QuadDecoration>,
     ring_offset: Option<f32>,
     backdrop_blur: f32,
@@ -1724,10 +1750,30 @@ impl<'a> PaintStyle<'a> {
             visual: &styles.visual[id],
             corners: styles.resolved_corners(id, direction),
             border: styles.painted_border(id, direction),
+            border_colors: styles.resolved_border_colors(id, direction),
             decoration: styles.decoration(id),
             ring_offset: None,
             backdrop_blur: styles.backdrop_blur(id).copied().unwrap_or_default(),
         }
+    }
+
+    fn decoration_view(&self) -> Option<QuadDecorationView<'a>> {
+        if self.decoration.is_none() && self.border_colors.is_none() {
+            return None;
+        }
+        let mut view = self
+            .decoration
+            .map_or_else(QuadDecorationView::default, QuadDecoration::as_view);
+        view.border_colors = self.border_colors;
+        if let Some(offset) = self.ring_offset {
+            view.ring_offset = offset;
+        }
+        Some(view)
+    }
+
+    fn paints_border(&self) -> bool {
+        self.border_colors
+            .map_or(self.visual.border_color.a > 0.0, BorderColors::any_visible)
     }
 
     fn quad_outsets(&self) -> (f32, Option<f32>) {
@@ -1746,7 +1792,7 @@ impl<'a> PaintStyle<'a> {
 
 fn paints_quad(style: &PaintStyle<'_>) -> bool {
     style.visual.background.a > 0.0
-        || style.visual.border_color.a > 0.0
+        || style.paints_border()
         || style
             .decoration
             .is_some_and(|decoration| *decoration != Default::default())
@@ -1802,15 +1848,18 @@ fn icon_paint_bounds(
     tree: &UiTree,
     id: NodeId,
     icon: &Icon,
-    world: TransformSpace,
+    space: ProjectionSpace,
 ) -> Option<Rect> {
     let content = tree
         .content_bounds(id)
         .filter(|&rect| isolation::has_area(rect))?;
-    let world = icon_reflection(tree, id, content).map_or(world, |mirror| {
-        world.compose(TransformSpace::Affine(mirror))
+    let world = icon_reflection(tree, id, content).map_or(space.world, |mirror| {
+        space.world.compose(TransformSpace::Affine(mirror))
     });
-    world.bounds(icon.paint_bounds(content, tree.space_snap(id, world)))
+    let snap = (!space.preserve_pixel_edges)
+        .then(|| tree.space_snap(id, world))
+        .flatten();
+    world.bounds(icon.paint_bounds(content, snap))
 }
 
 fn paint_node_background(
@@ -1832,11 +1881,7 @@ fn paint_node_background(
         }
         slots
     };
-    let view = style.decoration.map(|data| {
-        let mut view = data.as_view();
-        if let Some(offset) = style.ring_offset {
-            view.ring_offset = offset;
-        }
+    let view = style.decoration_view().map(|mut view| {
         if gradient.is_some() {
             view.gradient = None;
         }
@@ -1887,6 +1932,7 @@ fn paint_node_background(
             out.push_decoration_view(fret_render::QuadDecorationView {
                 ring_width: 0.0,
                 shadows: &outer,
+                border_colors: None,
                 ..view
             })
         });
@@ -1906,7 +1952,7 @@ fn paint_node_background(
         opacity,
         tree.layout.direction(id).is_rtl(),
     );
-    if style.visual.border_color.a > 0.0
+    if style.paints_border()
         || !inset.is_empty()
         || view.is_some_and(|view| view.ring_width > 0.0 && view.ring_color.a > 0.0)
     {
@@ -2075,6 +2121,7 @@ fn paint_node(
                 nine_slice,
                 nine_slice_style: tree.nine_slice_style(id),
                 radial_fill: tree.sprite_radial_fill(id),
+                sampling: tree.texture_sampling(id),
             };
             if let Some(region) = tree.resolved_atlas_region(id) {
                 if let Some(atlas) = AtlasSpritePaint::new(region, bounds, fit, mirrored, paint) {
@@ -2096,7 +2143,17 @@ fn paint_node(
         NodeKind::Viewport { texture, uv, .. } => {
             if let Some(texture) = tree.texture_for_paint(id, texture) {
                 if let Some((visible, uv)) = tree.viewport_paint_geometry(id, bounds, uv) {
-                    out.push_external_texture(visible, texture, uv, tint(), style.corners);
+                    out.push_external_texture_paint(
+                        visible,
+                        texture,
+                        uv,
+                        tint(),
+                        TexturePaint {
+                            corners: style.corners,
+                            sampling: tree.texture_sampling(id),
+                            ..TexturePaint::default()
+                        },
+                    );
                 }
             } else {
                 paint_fallback(out);

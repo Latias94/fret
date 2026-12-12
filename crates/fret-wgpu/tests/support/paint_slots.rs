@@ -241,25 +241,7 @@ fn indexed_paint_has_cpu_gpu_pixel_parity() {
             actual[i].abs_diff(expected[i])
         }));
     }
-    if let Some(directory) = std::env::var_os("FRET_GOLDEN_ARTIFACT_DIR") {
-        let directory = std::path::Path::new(&directory);
-        std::fs::create_dir_all(directory).unwrap();
-        for (label, pixels) in [
-            ("metal", gpu_pixels.as_slice()),
-            ("cpu", cpu_pixels),
-            ("diff", &differences),
-        ] {
-            let file =
-                std::fs::File::create(directory.join(format!("paint-slots-{label}.png"))).unwrap();
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIDE, SIDE);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(bytemuck::cast_slice(pixels))
-                .unwrap();
-        }
-    }
+    write_parity_artifacts("paint-slots", &gpu_pixels, cpu_pixels, &differences);
     assert_ne!(at(&gpu_pixels, 12, 12), at(&gpu_pixels, 12, 54));
     // The contained image's top and bottom edges fall exactly on pixel centers.
     for y in [99, 112] {
@@ -275,4 +257,27 @@ fn indexed_paint_has_cpu_gpu_pixel_parity() {
         differing <= 16,
         "{differing} pixels differ by more than two channel values"
     );
+}
+
+pub(super) fn write_parity_artifacts(
+    name: &str,
+    gpu: &[[u8; 4]],
+    cpu: &[[u8; 4]],
+    diff: &[[u8; 4]],
+) {
+    let Some(directory) = std::env::var_os("FRET_GOLDEN_ARTIFACT_DIR") else {
+        return;
+    };
+    let directory = std::path::Path::new(&directory);
+    std::fs::create_dir_all(directory).unwrap();
+    for (label, pixels) in [("metal", gpu), ("cpu", cpu), ("diff", diff)] {
+        let file = std::fs::File::create(directory.join(format!("{name}-{label}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIDE, SIDE);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(bytemuck::cast_slice(pixels))
+            .unwrap();
+    }
 }
