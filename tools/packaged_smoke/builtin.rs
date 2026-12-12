@@ -7,51 +7,59 @@ use fret_core::{
 };
 use fret_data::{
     ColorScheme, DataStore, SurfaceEnvironment, UiValue,
-    asset::{
-        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
-        PackageRoots, load_blueprint,
-    },
     patch::{EnvironmentScope, MountOptions},
 };
 use fret_grid::{Cell, DATA_GRID_TAG, GridItem, GridMounts, GridSection, RowKey};
 use fret_table::{ColumnDef, DATA_TABLE_TAG, Row, Tables};
-use fret_test::FretTester;
+use fret_test::{FretTester, matrix::MemoryFixtureAssets};
+use fret_tooling::project::EmbeddedPackages;
 use fret_ui_assets::BuiltinAssetProvider;
 
-const SOURCE: &[u8] = br#"@fret(1)
-import "@fret-ui/app/index.fret" as app
-import "@fret-ui/studio/index.fret" as studio
-import "@fret-ui/studio/gallery.fret" as gallery
-import "@fret-ui/icons/index.fret" as icons
-theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/studio/themes/dark.fret" as studio
-}
+const MANIFEST: &str = r#"
+[package]
+name = "packaged_smoke"
+version = "0.0.0"
+role = "app"
+entry = "src/main.fret"
+
+[dependencies]
+"@fret_ui/app" = { path = "../registry/@fret_ui/app" }
+"@fret_ui/icons" = { path = "../registry/@fret_ui/icons" }
+"@fret_ui/studio" = { path = "../registry/@fret_ui/studio" }
+"#;
+
+const SOURCE: &str = r#"@fret(1)
+
+import "@fret_ui/app" as app
+import "@fret_ui/app/themes/dark.fret" as app_theme
+import "@fret_ui/studio" as studio
+import "@fret_ui/studio/gallery.fret" as gallery
+import "@fret_ui/studio/themes/dark.fret" as studio_theme
+import "@fret_ui/icons" as icons
+
 extern readonly settings_open: Bool? = "settings_open"
 extern readonly row_height: Int? = "row_height"
 extern readonly tile_width: Int? = "tile_width"
 action settings_open_action() = "settings.open"
 action settings_close_action() = "settings.close"
-template Root {
-    col @theme(apply: dark) {
-        width: 960
-        height: 640
-        box &icon_holder {
-            key: "icon_holder"
-            icons::Icon(path: $(icons::icon.settings), size: 16)
+
+export component Root() {
+    col(w: 960px, h: 640px) @theme(apply: [app_theme::dark, studio_theme::studio_dark]) {
+        frame(key: "icon_holder") {
+            icons::Icon(glyph: $icons::Icons.settings, size: 16px)
         }
         studio::InspectorSection(label: "Studio settings", default_expanded: true) {
-            slot default {
+            fill {
                 app::Dialog(open: settings_open ?? false, title: "Settings", request_open: true) {
                     on open => emit settings_open_action()
                     on close => emit settings_close_action()
-                    slot body { text("Settings body") }
+                    fill body { text("Settings body") }
                 }
             }
         }
         app::DataTable(row_height: row_height ?? 24)
         app::DataGrid(tile_width: tile_width ?? 72)
-        gallery::Gallery
+        gallery::Gallery(key: "studio_gallery")
     }
 }
 "#;
@@ -82,15 +90,18 @@ fn step(surface: &mut FretTester, tables: &mut Tables, grids: &mut GridMounts) {
 
 fn main() {
     assert!(!Path::new("registries").exists());
-    let mut memory = MemoryAssetProvider::new(PackageRoots::new());
-    memory
-        .insert("main.fret", AssetBytes::Static(SOURCE))
+    let mut provider = BuiltinAssetProvider::new();
+    let paths = provider
+        .manifest()
+        .packages
+        .iter()
+        .flat_map(|package| &package.assets)
+        .map(|entry| entry.uri.as_str());
+    let packages = EmbeddedPackages::new(Path::new("registry"), &mut provider, paths).unwrap();
+    let blueprint = MemoryFixtureAssets::new(&[("fret.toml", MANIFEST), ("src/main.fret", SOURCE)])
+        .with_packages(&packages)
+        .load("src/main.fret")
         .unwrap();
-    let mut provider = CompositeAssetProvider::new(memory, BuiltinAssetProvider::new()).unwrap();
-    let uri = provider.package_roots().resolve("main.fret").unwrap();
-    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut provider, &uri).unwrap() else {
-        panic!("built-in assets should be available synchronously");
-    };
     let mut store = DataStore::new();
     let open = store.key("settings_open");
     let row_height = store.key("row_height");
@@ -169,9 +180,7 @@ fn main() {
     controller
         .set_columns(vec![ColumnDef::new("name", 160.)])
         .unwrap();
-    controller
-        .set_rows(vec![Row::new("settings")])
-        .unwrap();
+    controller.set_rows(vec![Row::new("settings")]).unwrap();
     let tiles = grids.get_mut(grid).unwrap();
     tiles
         .set_sections(vec![GridSection {

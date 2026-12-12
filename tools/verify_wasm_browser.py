@@ -283,35 +283,25 @@ HARNESS_HTML = r"""<!doctype html>
     }
 
     const SCENE_V1 = `@fret(1)
-export component Demo {
+
+export component Demo() {
     state count: Int = 1
     state query: String = "Alpha"
-    state enabled: Bool = true
-    col(w: 400px, h: 260px, bg: #141820, pad: 16px, gap: 10px) {
-        text(f"Fret Browser E2E ({count})", key: "title", color: #f3f6fb, font_size: 16px) &title
-        text_input(
-            key: "editor",
+
+    col(w: 100vw, h: 100vh, bg: #141820, pad: 16px, gap: 10px) {
+        text &title(f"Fret Browser E2E ({count})", color: #f3f6fb, font_size: 16px, selectable: false)
+        text_input &editor(
             w: 240px,
             h: 32px,
             pad: 6px,
             bg: #1f2633,
             color: #ffffff,
-            border_width: 1px,
-            border_color: #4f7cff,
-            value <-> query,
-            focusable: true
-        ) &editor
+            border: { width: 1px, color: #4f7cff },
+            value <=> query,
+        )
         row(gap: 8px) {
-            frame(
-                key: "btn",
-                w: 96px,
-                h: 30px,
-                bg: #2563eb,
-                radius: 6px,
-                focusable: true
-            ) &btn {
-                text("Click", color: #ffffff, font_size: 13px)
-                on click { set count = count + 1 }
+            button &btn(label: "Click", w: 96px, h: 30px, bg: #2563eb, radius: 6px) {
+                on click => set count = count + 1
             }
         }
     }
@@ -319,7 +309,7 @@ export component Demo {
 `;
 
     const SCENE_V2 = SCENE_V1.replace('#141820', '#1e293b').replace('Fret Browser E2E', 'Reloaded E2E');
-    const SCENE_BROKEN = `@fret(1)\nexport component Demo { frame(w: ???) {} }\n`;
+    const SCENE_BROKEN = `@fret(1)\nexport component Demo() { frame(w: ???) }\n`;
 
     async function main() {
       await init('./pkg/fret_web_player_bg.wasm');
@@ -358,6 +348,9 @@ export component Demo {
         const res = player.reload(SCENE_V1, true);
         assert(Array.isArray(res.diagnostics) && res.diagnostics.length === 0,
           `unexpected diagnostics: ${JSON.stringify(res.diagnostics)}`);
+        assert(res.highlights.some(({ start, end, class: kind }) =>
+          kind === 'property' && SCENE_V1.slice(start, end) === 'value'),
+          'expected the v1 editor binding to highlight its property name');
         const { sample } = stepFrame();
         assert(sample.repainted === true, 'initial frame must repaint');
         assert(canvas.width === 600 && canvas.height === 390,
@@ -426,10 +419,11 @@ export component Demo {
         const afterPaste = player.clipboard_text();
         assert(afterPaste && afterPaste.includes('FretWasm'),
           `expected clipboard after paste to contain FretWasm, got ${JSON.stringify(afterPaste)}`);
-        // Also exercise pointer move + click on the canvas.
-        player.pointer('mouse', 0, 'pointermove', -1, [48, 120], [4, 0]);
-        player.pointer('mouse', 0, 'pointerdown', 0, [48, 120], [0, 0]);
-        player.pointer('mouse', 0, 'pointerup', 0, [48, 120], [0, 0]);
+        // Move to and click the button below the editor.
+        const buttonPoint = [48, 100];
+        player.pointer('mouse', 0, 'pointermove', -1, buttonPoint, [4, 0]);
+        player.pointer('mouse', 0, 'pointerdown', 0, buttonPoint, [0, 0]);
+        player.pointer('mouse', 0, 'pointerup', 0, buttonPoint, [0, 0]);
         stepFrame();
         return `copied=${JSON.stringify(afterPaste)}`;
       });
@@ -481,9 +475,7 @@ export component Demo {
             );
             gpuPlayer.window_focus(true);
             gpuPlayer.resize(400, 260, 1.5);
-            const responsiveScene = SCENE_V1.replace(
-              'width: 400px\n        height: 260px', 'width: 100vw\n        height: 100vh');
-            const reload = gpuPlayer.reload(responsiveScene, true);
+            const reload = gpuPlayer.reload(SCENE_V1, true);
             assert(Array.isArray(reload.diagnostics) && reload.diagnostics.length === 0,
               `WebGPU scene diagnostics: ${JSON.stringify(reload.diagnostics)}`);
             const gpuPresenter = await GpuPresenter.create(gpuCanvas);

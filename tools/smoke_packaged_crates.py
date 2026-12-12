@@ -15,10 +15,13 @@ import tarfile
 import tempfile
 from time import monotonic
 
-from check_package import workspace_members
+from check_package import KIT_PACKAGES, workspace_members
 
-KITS = {"fret-bindgen", "fret-cli", "fret-datetime", "fret-dockspace", "fret-fluent", "fret-game", "fret-graph", "fret-grid", "fret-lsp", "fret-table", "fret-test", "fret-timeline", "fret-tooling", "fret-ui-assets"}
-DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-dockspace", "fret-grid", "fret-host", "fret-table", "fret-test", "fret-ui-assets")
+DIRECT_DEPS = (
+    "fret-base", "fret-core", "fret-data", "fret-dockspace", "fret-grid", "fret-host",
+    "fret-table", "fret-test", "fret-tooling", "fret-ui-assets",
+)
+DIRECT_FEATURES = {"fret-host": ["hot-reload"], "fret-test": ["surface-audit"]}
 ACTIONS = {
     "app": {
         "FretUiAppCommandExportJpeg", "FretUiAppCommandExportPng", "GalleryApply",
@@ -28,12 +31,8 @@ ACTIONS = {
         "GalleryPasswordSubmit", "GalleryToastPreview",
         "ShowcasePaletteDismiss", "ShowcasePaletteOpen", "ShowcasePalettePick",
     },
-    "studio": {
-        "FretUiStudioAssetChoose", "FretUiStudioAssetsSelect", "FretUiStudioColorEdit",
-        "FretUiStudioConsoleClear", "FretUiStudioDockClose", "FretUiStudioOutlinerRename",
-        "FretUiStudioPropertyCopy", "FretUiStudioPropertyKeyframe", "FretUiStudioPropertyReset",
-        "FretUiStudioToolsActivate",
-    },
+    # Studio's Gallery handles its events inside the package.
+    "studio": set(),
 }
 
 
@@ -59,7 +58,7 @@ def unpack(path: Path, destination: Path) -> Path:
 
 def workspace(root: Path, core: Path, kits: Path) -> None:
     companion_packages = [
-        package for package in workspace_members("kits/Cargo.toml") if package["name"] in KITS
+        package for package in workspace_members("kits/Cargo.toml") if package["name"] in KIT_PACKAGES
     ]
     manifests = [(core, workspace_members("Cargo.toml")), (kits, companion_packages)]
     packages = {}
@@ -72,8 +71,10 @@ def workspace(root: Path, core: Path, kits: Path) -> None:
     members = [path for _, path in packages.values()]
     dependencies = []
     for name in DIRECT_DEPS:
-        features = ', features = ["hot-reload"]' if name == "fret-host" else ""
-        dependencies.append(f'{name} = {{ version = "={packages[name][0]}", default-features = false{features} }}')
+        options = [f'version = "={packages[name][0]}"', 'default-features = false']
+        if name in DIRECT_FEATURES:
+            options.append(f"features = {json.dumps(DIRECT_FEATURES[name])}")
+        dependencies.append(f"{name} = {{ {', '.join(options)} }}")
     patches = [f'{name} = {{ path = {json.dumps(path)} }}' for name, (_, path) in sorted(packages.items())]
     (root / "Cargo.toml").write_text("\n".join([
         '[package]', 'name = "fret-packaged-smoke"', 'version = "0.0.0"', 'edition = "2024"',
@@ -99,7 +100,7 @@ def smoke(root: Path, mode: str) -> None:
         return result.stdout.decode("utf-8") if isinstance(result.stdout, bytes) else result.stdout
 
     assert not (root / "registries").exists()
-    cargo("check", "-p", "fret-host", "-p", "fret-tooling")
+    cargo("check", "-p", "fret-derive", "-p", "fret-host", "-p", "fret-tooling")
     docs = cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "docs", "select", capture=True)
     if not docs or "data-active" not in docs or "Minimal Skin" not in docs:
         raise ValueError("packaged CLI could not query the shared control schema")
@@ -121,7 +122,14 @@ def smoke(root: Path, mode: str) -> None:
     with tempfile.TemporaryDirectory(prefix="mcp-", dir=root) as sandbox:
         project = Path(sandbox)
         entry = project / "entry.fret"
-        source = '@fret(1)\nstate caption: String = "Original"\ntemplate Main { text(caption) { aria-label: caption } }\n'
+        source = '''@fret(1)
+
+state caption: String = "Original"
+
+export component Main() {
+    text(caption, a11y_label: caption)
+}
+'''
         entry.write_text(source, encoding="utf-8")
         baseline_report = cargo(
             "run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--",
@@ -141,11 +149,12 @@ def smoke(root: Path, mode: str) -> None:
         cargo("run", "--bin", "builtin")
         for registry, expected in ACTIONS.items():
             code = cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "bindgen",
-                         "--builtin", "--entry", "Gallery", f"@fret-ui/{registry}/gallery.fret", capture=True)
-            _, marker, tail = code.partition("pub enum Action {\n")
-            if not marker:
+                         "--builtin", "--entry", "Gallery", f"@fret_ui/{registry}/src/gallery.fret", capture=True)
+            _, marker, tail = code.partition("pub enum Action {")
+            body, closing, _ = tail.partition("\n}")
+            if not marker or not closing:
                 raise ValueError(f"{registry} Gallery is missing its Action enum")
-            variants = [line.strip().removesuffix(",").split("(", 1)[0] for line in tail.split("\n}", 1)[0].splitlines()]
+            variants = [line.strip().removesuffix(",").split("(", 1)[0] for line in body.strip().splitlines()]
             if sorted(variants) != sorted(expected):
                 raise ValueError(f"{registry} Gallery Action enum: expected {sorted(expected)}, got {variants}")
             print(f"Verified {registry} Gallery action enum ({len(variants)} variants)", flush=True)
@@ -214,7 +223,7 @@ def mcp_requests(outside: Path, baseline: str) -> str:
             }],
         }}),
         ("preview_check", {"entry": "entry.fret"}),
-        ("add", {"recipe": "@fret-ui/icons"}),
+        ("add", {"recipe": "@fret_ui/icons"}),
         ("check", {"path": str(outside)}),
     ]
     requests = [
@@ -252,7 +261,7 @@ def verify_mcp(stdout: str) -> None:
     if (content(check).get("success") is not True
             or "data-active" not in content(docs).get("text", "")
             or content(patch).get("status") != "sandboxed"
-            or content(add).get("entry") != "ui/fret-ui/icons/index.fret"):
+            or content(add).get("entry") != "ui/fret_ui/icons/src/index.fret"):
         raise ValueError("packaged MCP check, docs, patch_sandbox, or add returned unexpected content")
     checked = content(preview)
     if checked.get("phases", {}).get("semantics") != "passed" or not any(

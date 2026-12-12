@@ -22,25 +22,36 @@ fn main() {
     assert!(!Path::new("registries").exists());
     let root = Path::new("overlay");
     let app = root.join("app");
-    fs::create_dir_all(app.join("components")).unwrap();
+    fs::create_dir_all(app.join("src/components")).unwrap();
     fs::write(
-        root.join("main.fret"),
+        app.join("src/main.fret"),
         r#"@fret(1)
-        import "@fret-ui/app/themes/dark.fret"
-        import "@fret-ui/app/components/button.fret"
-        template Main { Button &button }
-    "#,
+
+import { comfortable } from "./themes/comfortable.fret"
+import { Button } from "./components/button.fret"
+
+export component Main() {
+    Button &button @theme(apply: comfortable)
+}
+"#,
     )
     .unwrap();
     let mut disk = FsAssetProvider::new(root).unwrap();
-    disk.mount_package("@fret-ui/app", &app).unwrap();
+    disk.mount_package("@fret_ui/app", &app).unwrap();
     let mut provider = CompositeAssetProvider::new(disk, BuiltinAssetProvider::new()).unwrap();
-    let uri = provider.package_roots().resolve("main.fret").unwrap();
+    let uri = provider
+        .package_roots()
+        .resolve("@fret_ui/app/src/main.fret")
+        .unwrap();
     let button = provider
         .package_roots()
-        .resolve("@fret-ui/app/components/button.fret")
+        .resolve("@fret_ui/app/src/components/button.fret")
         .unwrap();
-    let index = "@fret-ui/app/index.fret";
+    let theme = provider
+        .package_roots()
+        .resolve("@fret_ui/app/src/themes/comfortable.fret")
+        .unwrap();
+    let index = "@fret_ui/app/src/index.fret";
     assert!(matches!(
         provider.fetch(index),
         AssetStatus::Ready {
@@ -48,11 +59,15 @@ fn main() {
             ..
         }
     ));
-    let file = app.join("components/button.fret");
+    let file = app.join("src/components/button.fret");
     let definition = |text: &str| {
         format!(
             r#"@fret(1)
-export template Button {{ text &live_caption("{text}") }}"#
+
+export component Button() {{
+    text &live_caption("{text}")
+}}
+"#
         )
     };
     fs::write(&file, definition("Initial")).unwrap();
@@ -61,6 +76,7 @@ export template Button {{ text &live_caption("{text}") }}"#
     };
     let mut reload = LiveBlueprint::new(uri, &source);
     assert!(reload.watches(&button));
+    assert!(reload.watches(&theme));
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let tags: Vec<_> = fret_base::CONTROL_TAGS

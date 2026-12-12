@@ -26,15 +26,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Stage 0: Zero-compile fast-fail gate (~25s).
-  # Catches formatting, crate boundary violations, broken Cargo manifests, editor scripts,
-  # and site assembly before spinning up 3-OS Rust runners or macOS GPU minutes.
+  # Stage 0: Run fast static checks before building the sandbox WASM input probe.
   preflight:
     name: Preflight (Fmt, Boundaries, Metadata & Site)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
       code_changed: ${{ steps.changes.outputs.code_changed }}
+      wasm_bindgen_version: ${{ steps.wbg.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,8 +59,8 @@ jobs:
             exit 0
           fi
           # Skip heavy 3-OS Rust/GPU builds only when every touched file is strictly docs/static-site/markdown.
-          # Rust sources under site/wasm-demos/ MUST trigger full WASM and browser checks.
-          if echo "$changed" | grep -qE '^site/wasm-demos/' || echo "$changed" | grep -qvE '^(docs/|site/|README\.md$|CHANGELOG\.md$|LICENSE-|\.github/workflows/pages\.yml$)'; then
+          # WASM sources and authored site demos require the Rust checks.
+          if echo "$changed" | grep -qE '^site/(wasm-demos/|demos/.*\.fret$)' || echo "$changed" | grep -qvE '^(docs/|site/|README\.md$|CHANGELOG\.md$|LICENSE-|\.github/workflows/pages\.yml$)'; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "Docs/site-only PR detected: skipping heavy Rust & GPU jobs."
@@ -71,12 +70,20 @@ jobs:
       - uses: ./.github/actions/install-rust
         with:
           components: rustfmt
+          target: ${{ steps.changes.outputs.code_changed == 'true' && 'wasm32-unknown-unknown' || '' }}
 
-      - name: Check formatting (core, kits & fuzz)
+      - name: Check formatting (workspaces, bridges, examples & tools)
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path kits/Cargo.toml --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+          cargo fmt --manifest-path bridges/fret-bevy/Cargo.toml --all -- --check
+          cargo fmt --manifest-path ffi/fret-ffi/Cargo.toml --all -- --check
+          cargo fmt --manifest-path benches/fret-bench/Cargo.toml --all -- --check
+          cargo fmt --manifest-path examples/egui-coexistence/Cargo.toml --all -- --check
+          cargo fmt --manifest-path examples/settings-starter/Cargo.toml --all -- --check
+          cargo fmt --manifest-path editors/zed/Cargo.toml --all -- --check
+          cargo fmt --manifest-path site/wasm-demos/Cargo.toml --all -- --check
 
       - name: Check crate boundaries, manifests and budgets
         run: |
@@ -91,10 +98,59 @@ jobs:
           node --check editors/vscode/extension.js
           node --test editors/vscode/extension.test.cjs
           python3 -B kits/fret-fluent/tools/generate_cldr.py --check
-          python3 -B -m unittest discover -s benches/fret-bench -p test_run.py
+          PYTHONPATH=benches/fret-bench python3 -B -m unittest benches/fret-bench/test_run.py
           python3 tools/check_docs.py
           python3 site/build_site.py --out "${RUNNER_TEMP}/site-preflight"
           python3 site/verify_site.py --dist "${RUNNER_TEMP}/site-preflight"
+
+      - uses: ./.github/actions/restore-cargo-cache
+        if: steps.changes.outputs.code_changed == 'true'
+        with:
+          toolchain: stable
+          target: wasm32-unknown-unknown
+          workspaces: root-kits
+
+      - name: Read pinned wasm-bindgen version from lockfiles
+        id: wbg
+        if: steps.changes.outputs.code_changed == 'true'
+        run: |
+          version=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          versions = {}
+          for lockfile in ("Cargo.lock", "site/wasm-demos/Cargo.lock"):
+              match = re.findall(
+                  r'^\[\[package\]\]\nname = "wasm-bindgen"\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"$',
+                  Path(lockfile).read_text(encoding="utf-8"),
+                  re.MULTILINE,
+              )
+              if len(match) != 1:
+                  raise SystemExit(f"Expected one wasm-bindgen version in {lockfile}")
+              versions[lockfile] = match[0]
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"wasm-bindgen versions differ: {versions}")
+          print(versions["Cargo.lock"])
+          PY
+          )
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install prebuilt wasm-bindgen-cli
+        if: steps.changes.outputs.code_changed == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }}
+
+      - name: Test sandbox gamepad and keyboard input
+        if: steps.changes.outputs.code_changed == 'true'
+        env:
+          FRET_SANDBOX_WASM_DIR: ${{ runner.temp }}/sandbox-gamepad
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
+          wasm-bindgen --target web --out-dir "$FRET_SANDBOX_WASM_DIR" \
+            target/wasm32-unknown-unknown/release/examples/embedded_3d_sandbox.wasm
+          printf '%s\n' '{"type":"module"}' > "$FRET_SANDBOX_WASM_DIR/package.json"
+          node --test examples/embedded_3d_sandbox_gamepad.test.mjs
 
   # Stage 1A: Clippy, Rustdoc & stdio LSP contract (Ubuntu, read-only Tier-1 cache)
   lint-and-docs:
@@ -136,6 +192,17 @@ jobs:
           cargo check --locked --manifest-path kits/Cargo.toml -p fret-cli --features gpu
           cargo check --locked -p fret-host --no-default-features
 
+      - name: Check standalone bridges and tools
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo clippy --locked --manifest-path ffi/fret-ffi/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path bridges/fret-bevy/Cargo.toml --all-targets -- -D warnings
+          cargo check --locked --manifest-path benches/fret-bench/Cargo.toml --features fret
+          # The Zed extension does not commit its lockfile.
+          cargo generate-lockfile --manifest-path editors/zed/Cargo.toml
+          cargo check --locked --manifest-path editors/zed/Cargo.toml
+
       - name: Check rustdoc (zero warnings)
         env:
           RUSTDOCFLAGS: -D warnings
@@ -165,40 +232,19 @@ jobs:
 
       - name: Check all hostless, WebGPU and kit crates on wasm32
         run: |
-          cargo check --locked --target wasm32-unknown-unknown -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
+          cargo check --locked --target wasm32-unknown-unknown -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y -p fret-driver
           cargo check --locked --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-datetime -p fret-dockspace -p fret-game -p fret-graph -p fret-table -p fret-timeline -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-game --features graph
 
-      - name: Read pinned wasm-bindgen version from lockfiles
-        id: wbg
-        run: |
-          version=$(python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          versions = {}
-          for lockfile in ("Cargo.lock", "site/wasm-demos/Cargo.lock"):
-              match = re.findall(
-                  r'^\[\[package\]\]\nname = "wasm-bindgen"\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"$',
-                  Path(lockfile).read_text(encoding="utf-8"),
-                  re.MULTILINE,
-              )
-              if len(match) != 1:
-                  raise SystemExit(f"Expected one wasm-bindgen version in {lockfile}")
-              versions[lockfile] = match[0]
-          if len(set(versions.values())) != 1:
-              raise SystemExit(f"wasm-bindgen versions differ: {versions}")
-          print(versions["Cargo.lock"])
-          PY
-          )
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Check all web player targets
+        run: cargo check --locked --manifest-path site/wasm-demos/Cargo.toml --target wasm32-unknown-unknown --all-targets --target-dir "${RUNNER_TEMP}/wasm-e2e-target"
 
       - name: Install prebuilt wasm-bindgen-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }}
+          tool: wasm-bindgen-cli@${{ needs.preflight.outputs.wasm_bindgen_version }}
 
       - name: Run real headless browser WASM E2E
         run: python3 tools/verify_wasm_browser.py --target-dir "${RUNNER_TEMP}/wasm-e2e-target"
@@ -260,6 +306,25 @@ jobs:
       - name: Replay parser, sandbox & stateful fuzz corpus
         run: cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus
 
+      - name: Test the Bevy bridge and settings starter, and check egui coexistence
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo test --locked --manifest-path bridges/fret-bevy/Cargo.toml
+          cargo test --locked --manifest-path examples/settings-starter/Cargo.toml --no-default-features --features backend-cpu
+          cargo check --locked --manifest-path examples/egui-coexistence/Cargo.toml
+
+      - name: Test the C ABI
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo test --locked --manifest-path ffi/fret-ffi/Cargo.toml
+
+      - name: Check C99 and C++20 headers
+        if: runner.os != 'Windows'
+        run: |
+          cc -std=c99 -fsyntax-only -Wall -Wextra -Werror ffi/fret-ffi/include/fret.h
+          c++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror -I ffi/fret-ffi/include ffi/fret-ffi/tests/cpp_smoke.cpp
+
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -314,6 +379,14 @@ jobs:
       - name: Run Phantom GPU preview test
         run: cargo test --locked --manifest-path kits/Cargo.toml -p fret-cli --features gpu --test preview phantom_renders_offscreen_around_the_unavailable_host_render_slot -- --exact
 
+      - name: Run GPU-only Phantom stage and play-in-editor stress tests
+        env:
+          FRET_GOLDEN_ARTIFACT_DIR: ${{ runner.temp }}/fret-golden-artifacts
+        run: |
+          cargo test --locked --manifest-path kits/Cargo.toml -p fret-test --features golden --test suite -- \
+            --ignored --exact stress_phantom_stage::phantom_stage_headless_pixels_show_the_slot_and_copy_boundary \
+            stress_pie_chaos::play_in_editor_preserves_gpu_glyph_residency
+
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -344,9 +417,11 @@ jobs:
       - uses: ./.github/actions/install-linux-deps
 
       - name: Build workspace and companion archives without compiling them
+        id: archives
         run: |
           cargo package --workspace --locked --no-verify --target-dir target/ci-package \
-            --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"'
+            --config 'patch.crates-io.fret-dockspace.path="kits/fret-dockspace"' \
+            --config 'patch.crates-io.fret-driver.path="crates/fret-driver"'
           # Core crates and sibling kits are unpublished until release; resolve normalized manifests locally.
           cargo package --manifest-path kits/Cargo.toml -p fret-datetime -p fret-derive -p fret-dockspace -p fret-fluent -p fret-game -p fret-graph -p fret-timeline -p fret-ui-assets -p fret-bindgen -p fret-cli -p fret-lsp -p fret-table -p fret-grid -p fret-test -p fret-tooling \
             --locked --no-verify --target-dir target/ci-package-kits \
@@ -357,7 +432,6 @@ jobs:
             --config 'patch.crates-io.fret-canvas.path="crates/fret-canvas"' \
             --config 'patch.crates-io.fret-data.path="crates/fret-data"' \
             --config 'patch.crates-io.fret-devtools.path="crates/fret-devtools"' \
-            --config 'patch.crates-io.fret-driver.path="crates/fret-driver"' \
             --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
             --config 'patch.crates-io.fret-inspector.path="crates/fret-inspector"' \
             --config 'patch.crates-io.fret-loader.path="crates/fret-loader"' \
@@ -376,10 +450,11 @@ jobs:
 
       - name: Verify workspace archive contents
         run: |
-          python3 -B -m unittest discover -s tools -p test_check_package.py
+          python3 -B -m unittest tools/test_check_package.py
           python3 tools/check_package.py target/ci-package/package --kits-archive-dir target/ci-package-kits/package
 
       - name: Run packaged LSP lifecycle, builtin and filesystem overlay consumers
+        if: ${{ !cancelled() && steps.archives.outcome == 'success' }}
         run: python3 -B tools/smoke_packaged_crates.py target/ci-package/package target/ci-package-kits/package --scratch-dir "$RUNNER_TEMP"
 
   # Stage 2: Single stable required check for GitHub Branch Protection

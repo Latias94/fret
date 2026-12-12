@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 import unittest
 
-from check_package import check_archive
+from tools.check_package import check_archive, check_kit_archive
 
 
 class PackageArchiveTests(unittest.TestCase):
@@ -40,6 +40,25 @@ class PackageArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing src/main.rs"):
             self.verify(self.archive(), executable=True)
         self.verify(self.archive(extra=["src/main.rs"]), executable=True)
+
+    def test_derive_archive_and_readme_are_required(self):
+        self.ROOT = "fret-derive-0.2.0"
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            archive = crate / f"{self.ROOT}.crate"
+            package = {
+                "name": "fret-derive",
+                "version": "0.2.0",
+                "manifest_path": crate / "Cargo.toml",
+            }
+            (crate / "README.md").write_bytes(b"README.md")
+            with self.assertRaisesRegex(ValueError, r"fret-derive-0\.2\.0\.crate: invalid archive"):
+                check_kit_archive(crate, package)
+            archive.write_bytes(self.archive())
+            with self.assertRaisesRegex(ValueError, "missing README.md"):
+                check_kit_archive(crate, package)
+            archive.write_bytes(self.archive(extra=["README.md"]))
+            check_kit_archive(crate, package)
 
     def test_gzip_truncation_crc_and_isize(self):
         content = self.archive()

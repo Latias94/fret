@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -24,6 +25,27 @@ REGISTRIES = (
     ("recipes/hud", "fret-ui-hud"),
 )
 ENTRY_FILES = {"Cargo.toml", "src/lib.rs"}
+KIT_PACKAGES = (
+    "fret-bindgen",
+    "fret-cli",
+    "fret-datetime",
+    "fret-derive",
+    "fret-dockspace",
+    "fret-fluent",
+    "fret-game",
+    "fret-graph",
+    "fret-grid",
+    "fret-lsp",
+    "fret-table",
+    "fret-test",
+    "fret-timeline",
+    "fret-tooling",
+    "fret-ui-assets",
+)
+LICENSED_KITS = {
+    "fret-datetime", "fret-dockspace", "fret-fluent", "fret-game", "fret-graph", "fret-lsp",
+    "fret-timeline", "fret-tooling",
+}
 
 
 def check_archive(
@@ -74,7 +96,7 @@ def check_archive(
 
 def workspace_members(manifest: str) -> list[dict]:
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked",
+        ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", "--locked",
          "--manifest-path", manifest],
         cwd=ROOT,
         text=True,
@@ -109,6 +131,19 @@ def check_workspace(archive_dir: Path) -> list[str]:
     return errors
 
 
+def check_kit_archive(archive_dir: Path, package: dict) -> None:
+    name = package["name"]
+    path = archive_dir / f"{name}-{package['version']}.crate"
+    if not path.exists() and name not in LICENSED_KITS and name != "fret-derive":
+        return
+    expected = release_files(package) if name in LICENSED_KITS else {}
+    if name in {"fret-cli", "fret-derive"}:
+        readme = Path(package["manifest_path"]).with_name("README.md")
+        expected["README.md"] = readme.read_bytes()
+    check_archive(path, expected, executable=name in {"fret-cli", "fret-lsp"})
+    print(f"Verified {path.name}")
+
+
 def check_kits(archive_dir: Path) -> None:
     packages = {package["name"]: package for package in workspace_members("kits/Cargo.toml")}
     package = packages["fret-ui-assets"]
@@ -123,38 +158,16 @@ def check_kits(archive_dir: Path) -> None:
     path = archive_dir / f"{package['name']}-{package['version']}.crate"
     check_archive(path, expected, check_assets=True)
     print(f"Verified {path.name}")
-    licensed = {"fret-datetime", "fret-dockspace", "fret-fluent", "fret-game", "fret-graph", "fret-lsp", "fret-timeline", "fret-tooling"}
-    for name in (
-        "fret-bindgen",
-        "fret-cli",
-        "fret-datetime",
-        "fret-derive",
-        "fret-dockspace",
-        "fret-fluent",
-        "fret-game",
-        "fret-graph",
-        "fret-grid",
-        "fret-lsp",
-        "fret-table",
-        "fret-test",
-        "fret-timeline",
-        "fret-tooling",
-    ):
-        package = packages[name]
-        path = archive_dir / f"{name}-{package['version']}.crate"
-        if path.exists() or name in licensed:
-            executable = name in {"fret-cli", "fret-lsp"}
-            expected = release_files(package) if name in licensed else {}
-            if name == "fret-cli":
-                readme = Path(package["manifest_path"]).with_name("README.md")
-                expected["README.md"] = readme.read_bytes()
-            check_archive(path, expected, executable=executable)
-            print(f"Verified {path.name}")
+    for name in KIT_PACKAGES:
+        if name != "fret-ui-assets":
+            check_kit_archive(archive_dir, packages[name])
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive_dir", type=Path, help="Cargo's package archive directory")
+    target_dir = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    parser.add_argument("archive_dir", nargs="?", type=Path, default=target_dir / "package",
+                        help="Cargo's package archive directory (defaults to the current Cargo target directory's package subdirectory)")
     parser.add_argument("--kits-archive-dir", type=Path, help="Cargo's archive directory for the companion kits")
     args = parser.parse_args()
     errors = []

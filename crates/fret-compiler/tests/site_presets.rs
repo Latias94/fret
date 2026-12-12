@@ -13,7 +13,7 @@ entry = "src/main.fret"
 "#;
 
 #[track_caller]
-fn verify_module(label: &str, source: &str) {
+fn verify_module(label: &str, source: &str) -> String {
     let mut fs = MemoryPackageFs::new();
     fs.insert_text("fret.toml", APP_MANIFEST);
     fs.insert_text("src/main.fret", source);
@@ -45,6 +45,7 @@ fn verify_module(label: &str, source: &str) {
         reformatted, formatted,
         "{label} formatter is not idempotent"
     );
+    formatted
 }
 
 fn collect_modules(directory: &Path, paths: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -91,7 +92,8 @@ fn all_site_demo_modules_compile_format_and_verify() {
     for (path, label) in paths.iter().zip(actual.iter()) {
         let source = fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("could not read {label}: {error}"));
-        verify_module(label, &source);
+        let formatted = verify_module(label, &source);
+        assert_eq!(formatted, source, "{label} must match `fret fmt` output");
     }
     println!("Verified {} site demo modules", paths.len());
 }

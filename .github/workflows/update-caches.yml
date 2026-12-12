@@ -179,11 +179,11 @@ jobs:
           cargo test --no-run --locked --manifest-path kits/Cargo.toml --workspace
           cargo test --no-run --locked --manifest-path fuzz/Cargo.toml --test corpus
 
-      - name: Warm WASM check & Pages release dependencies
+      - name: Warm WASM checks and sandbox release dependencies for preflight and Pages
         if: steps.exact.outputs.cache-hit != 'true' && matrix.mode == 'wasm32'
         shell: bash
         run: |
-          cargo check --locked --target wasm32-unknown-unknown -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
+          cargo check --locked --target wasm32-unknown-unknown -p fret-syntax -p fret-loader -p fret-compiler -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y -p fret-driver
           cargo check --locked --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo build --release --locked --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox

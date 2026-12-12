@@ -21,13 +21,14 @@ WASM = ("--target", "wasm32-unknown-unknown")
 WASM_CHECKS = (
     (*CHECK, *WASM, "-p", "fret-syntax", "-p", "fret-loader", "-p", "fret-compiler", "-p", "fret-render",
      "-p", "fret-core", "-p", "fret-cpu", "-p", "fret-data", "-p", "fret-base", "-p", "fret-canvas",
-     "-p", "fret-inspector", "-p", "fret-devtools", "-p", "fret-wgpu", "-p", "fret-a11y"),
+     "-p", "fret-inspector", "-p", "fret-devtools", "-p", "fret-wgpu", "-p", "fret-a11y", "-p", "fret-driver"),
     (*CHECK, *WASM, "-p", "fret-wgpu", "--features", "vello"),
     (*CHECK, *WASM, "-p", "fret-wgpu", "--example", "embedded_3d_sandbox"),
     (*CHECK, *KITS, *WASM, "-p", "fret-datetime", "-p", "fret-dockspace", "-p", "fret-game", "-p", "fret-graph",
      "-p", "fret-table", "-p", "fret-timeline", "-p", "fret-grid", "-p", "fret-fluent", "-p", "fret-tooling",
      "-p", "fret-ui-assets"),
     (*CHECK, *KITS, *WASM, "-p", "fret-game", "--features", "graph"),
+    (*CHECK, "--manifest-path", "site/wasm-demos/Cargo.toml", *WASM, "--all-targets"),
 )
 
 LINT_CHECKS = (
@@ -55,6 +56,9 @@ GPU_CHECKS = (
     (*TEST, *KITS, "-p", "fret-test", "--features", "golden",
      "--test", "golden", "--test", "external_widget", "--test", "stress_helios_breach",
      "--", "--nocapture"),
+    (*TEST, *KITS, "-p", "fret-test", "--features", "golden", "--test", "suite",
+     "--", "--ignored", "--exact", "stress_phantom_stage::phantom_stage_headless_pixels_show_the_slot_and_copy_boundary",
+     "stress_pie_chaos::play_in_editor_preserves_gpu_glyph_residency"),
     (*TEST, *KITS, "-p", "fret-ui-assets", "--features", "registry-goldens", "--test", "registries",
      "--", "--nocapture"),
     (*TEST, *KITS, "-p", "fret-cli", "--features", "gpu", "--test", "preview",
@@ -98,6 +102,8 @@ def native_checks() -> tuple[tuple[str, ...], ...]:
         (*TEST, "--doc", "--workspace"),
         (*TEST, "--no-run", "-p", "fret-wgpu", "--features", "vello"),
         (*suites, *KITS, "--workspace"),
+        (*TEST, *KITS, "-p", "fret-lsp", "--test", "stdio"),
+        (*runner, *KITS, "-p", "fret-test", "--features", "stateful", "--test", "stateful_t1"),
         (*TEST, "--doc", *KITS, "--workspace"),
         (*TEST, *FUZZ, "--test", "corpus"),
     )
