@@ -7,12 +7,15 @@ use fret_data::{DataStore, UiValue, parse_blueprint};
 
 #[test]
 fn tag_arguments_cannot_supply_event_handler_properties() {
-    for node in [r#"button(arg: "payload")"#, r#"button(on_click: "go")"#] {
+    for node in [r#"button(on_click: "go")"#, r#"button(on_press: "go")"#] {
         let error = parse_blueprint(&format!("@fret(1)\nexport component Main() {{ {node}; }}"))
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
         assert!(error.message.contains("unknown"), "{error}");
     }
+    parse_blueprint("@fret(1)\nexport component Main() { button(arg: \"payload\"); }")
+        .and_then(|source| source.compile(&[]))
+        .unwrap();
 }
 
 #[test]
