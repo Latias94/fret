@@ -362,19 +362,13 @@ impl Default for DragNumber {
 }
 
 pub(crate) fn scalar(value: &UiValue) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_i64().map(|value| value as f64))
-        .filter(|value| value.is_finite())
-}
-
-pub(crate) fn scalar_px(value: &UiValue) -> Option<f64> {
-    match value {
-        UiValue::Length(fret_core::layout::Length::Px(px)) if px.is_finite() => {
-            Some(f64::from(*px))
-        }
-        _ => scalar(value),
+    match *value {
+        UiValue::Length(Length::Px(px)) => Some(f64::from(px)),
+        _ => value
+            .as_f64()
+            .or_else(|| value.as_i64().map(|value| value as f64)),
     }
+    .filter(|value| value.is_finite())
 }
 
 // The v1 compiler types `min` and `max` as lengths. Controls use numeric bounds.

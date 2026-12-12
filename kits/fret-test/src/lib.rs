@@ -41,6 +41,7 @@ mod invariants;
 mod layout_anomalies;
 #[cfg(feature = "surface-audit")]
 pub mod matrix;
+mod preview_stability;
 mod reports;
 mod semantics;
 #[cfg(any(feature = "stateful", all(test, feature = "surface-audit")))]

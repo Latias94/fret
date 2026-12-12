@@ -62,8 +62,8 @@ use smol_str::SmolStr;
 
 use crate::{
     CONTROL_SPECS, CONTROL_TAGS, ControlId, ControlProjector, ControlReadView, ControlSpec,
-    DraftPhase, EditKey, LocalSlotId, PartBinding, PartDelta, PartId, PartOwner, PortDelta, RowKey,
-    ValuePort, WriteIssue,
+    DraftPhase, EditKey, PartBinding, PartDelta, PartId, PartOwner, PortDelta, RowKey, ValuePort,
+    WriteIssue,
     controls::Behavior,
     mounted_parts::{boundary, mounted_spec},
     registry::{self, INPUT},
@@ -933,7 +933,7 @@ impl BaseRuntime {
             }
             match control.behavior {
                 Behavior::Layers(_) | Behavior::Menus(_) => {
-                    self.sync_port(tree, store, mount, id, false, false);
+                    self.sync_port(tree, store, ControlMount::Source(mount), id, false, false);
                     self.project(tree, id);
                 }
                 Behavior::Collection(_) => self.begin_controlled_collection_exit(tree, id),
@@ -1195,15 +1195,9 @@ impl BaseRuntime {
                 added.push(binding);
             }
         }
-        if let Some(source) = source {
-            for binding in &removed {
-                if matches!(binding.owner.part, registry::PANEL | registry::CONTENT) {
-                    source.set_subtree_bindings(
-                        store,
-                        binding.node,
-                        SubtreeBindings::FollowVisibility,
-                    );
-                }
+        for binding in &removed {
+            if matches!(binding.owner.part, registry::PANEL | registry::CONTENT) {
+                mount.set_subtree_bindings(store, binding.node, SubtreeBindings::FollowVisibility);
             }
         }
         self.publish_parts(removed, added);
@@ -1449,11 +1443,12 @@ impl BaseRuntime {
                         }),
                 );
             }
-            let coercions = control.spec.metadata.coercions;
+            let metadata = control.spec.metadata;
+            let coercions = metadata.coercions.iter().chain(metadata.scalar_coercions);
             control.behavior.configure(
                 |prop| {
                     let active = |name| mount.active_prop(store, root, name);
-                    if let Some(coercion) = coercions.iter().find(|entry| entry.runtime == prop)
+                    if let Some(coercion) = coercions.clone().find(|entry| entry.runtime == prop)
                         && let Some(value) = active(coercion.property)
                     {
                         use fret_core::layout::Length;
@@ -1535,14 +1530,14 @@ impl BaseRuntime {
                 }
                 _ => {}
             }
-            match mount {
-                ControlMount::Source(source) => {
-                    self.sync_port(tree, store, source, id, session_reset, !module_changed);
-                }
-                ControlMount::Bundle(bundle) => {
-                    self.sync_bundle_port(tree, store, bundle, id, session_reset)
-                }
-            }
+            self.sync_port(
+                tree,
+                store,
+                mount,
+                id,
+                session_reset,
+                source.is_some() && !module_changed,
+            );
             self.settle_collection_reveals(tree, store, id);
             self.sync_menu_radio(tree, store, id, false);
             self.queue_value_output(id);
@@ -1955,150 +1950,6 @@ impl BaseRuntime {
             keys.remove(&node);
         }
         true
-    }
-
-    fn sync_bundle_port(
-        &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
-        mount: &MountedBundle,
-        id: ControlId,
-        session_reset: bool,
-    ) {
-        let Some(spec) = self.controls[id].spec.value_port() else {
-            return;
-        };
-        let editor_changed =
-            self.configure_text_field(tree, store, ControlMount::Bundle(mount), id);
-        let control = &self.controls[id];
-        let root = control.root;
-        let unbound_field =
-            control.spec.kind == crate::ControlKind::Field && self.text_field_input(id).is_none();
-        if unbound_field && !editor_changed {
-            return;
-        }
-        let input = mount.active_property(store, root, spec.name);
-        let port = if unbound_field {
-            ValuePort::Local(LocalSlotId(id))
-        } else {
-            ValuePort::resolve_live_mount(tree, store, ControlMount::Bundle(mount), root, id, spec)
-        };
-        let secret = port.is_secret(store) || self.pin_input_has_private_editor(id);
-        let initial = !control.initialized;
-        let port_changed = control.port != port;
-        let changed =
-            initial || port_changed || editor_changed || session_reset || control.secret != secret;
-        if port_changed && !initial {
-            let previous = &control.port;
-            let delta = if previous.mode() == port.mode() {
-                PortDelta::PathChanged {
-                    control: id,
-                    port: spec.name,
-                    previous: previous.clone(),
-                    current: port.clone(),
-                }
-            } else {
-                PortDelta::ModeChanged {
-                    control: id,
-                    port: spec.name,
-                    previous: previous.mode(),
-                    current: port.mode(),
-                }
-            };
-            self.delta.ports.push(delta);
-        }
-        if changed && !initial && !session_reset {
-            self.cancel(tree, id, true);
-        }
-
-        let control = &mut self.controls[id];
-        let revision = port.revision(store);
-        let local = matches!(port, ValuePort::Local(_));
-        let value = if secret {
-            UiValue::Null
-        } else if local {
-            if !changed && control.local_edited {
-                return;
-            }
-            spec.default_prop
-                .and_then(|name| mount.active_property(store, root, name))
-                .cloned()
-                .unwrap_or_else(|| control.behavior.default_value())
-        } else {
-            input.cloned().unwrap_or_default()
-        };
-        control.port = port;
-        control.initialized = true;
-        control.secret = secret;
-        if changed {
-            control.local_edited = false;
-        }
-        let value =
-            if control.spec.kind == crate::ControlKind::Switch && !control.accepts_value(&value) {
-                if !initial {
-                    return;
-                }
-                control.behavior.default_value()
-            } else {
-                value
-            };
-        let value = self.normalize_pin_input_value(id, value);
-        let control = &mut self.controls[id];
-        if !changed && control.observed == value && control.observed_revision == revision {
-            return;
-        }
-        control.observed.clone_from(&value);
-        control.observed_revision = revision;
-        let revision = revision.unwrap_or_else(|| {
-            if changed {
-                0
-            } else {
-                control.revision.wrapping_add(1)
-            }
-        });
-        if !changed && revision < control.revision {
-            return;
-        }
-        if !changed && control.accepted == value && revision <= control.revision {
-            return;
-        }
-        if !changed && let Some(key) = control.edit_key() {
-            if control.awaits_receipt(TransactionId(key.tx))
-                && control.logical_draft() == Some(&value)
-            {
-                if matches!(control.port, ValuePort::AuthoredControlled { .. }) {
-                    self.acknowledge_write(
-                        tree,
-                        store,
-                        key,
-                        crate::WriteOutcome::Accepted {
-                            canonical: value,
-                            revision,
-                        },
-                    );
-                }
-                return;
-            }
-            if control.accepted != value {
-                control.issue = Some(WriteIssue::Conflict {
-                    current: value.clone(),
-                    revision,
-                });
-            }
-        } else if matches!(control.issue, Some(WriteIssue::Conflict { .. })) {
-            control.issue = None;
-        }
-        self.publish_value_with_reason(
-            id,
-            value,
-            revision,
-            ChangeSource::Programmatic,
-            if changed {
-                ChangeReason::Programmatic
-            } else {
-                ChangeReason::External
-            },
-        );
     }
 
     fn project(&mut self, tree: &mut UiTree, id: ControlId) {

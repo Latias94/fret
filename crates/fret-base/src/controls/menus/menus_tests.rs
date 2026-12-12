@@ -8,6 +8,30 @@ use super::*;
 use crate::{CONTROL_TAGS, WriteOutcome};
 
 #[test]
+fn radial_angle_is_in_radians_and_distance_is_in_pixels() {
+    use std::f64::consts::FRAC_PI_2;
+
+    let mut menu = Menus::new(ControlKind::RadialMenu);
+    for angle in [
+        UiValue::F64(FRAC_PI_2),
+        UiValue::I64(90),
+        UiValue::I64(-270),
+        UiValue::U64(450),
+    ] {
+        menu.configure(|name| match name {
+            "start-angle" => angle.clone(),
+            "deadzone" => UiValue::Length(fret_core::layout::Length::Px(16.0)),
+            "drag-through" => UiValue::Bool(true),
+            "confirm-radius" => UiValue::Length(fret_core::layout::Length::Px(64.0)),
+            _ => UiValue::Null,
+        });
+        assert_eq!(menu.start_angle, std::f32::consts::FRAC_PI_2);
+        assert_eq!(menu.deadzone, 16.0);
+        assert_eq!(menu.confirm_radius, Some(64.0));
+    }
+}
+
+#[test]
 fn radio_loser_settles_through_its_writer_authority() {
     let module = parse_blueprint(
         r#"

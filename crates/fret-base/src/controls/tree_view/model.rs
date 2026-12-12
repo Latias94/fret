@@ -15,7 +15,7 @@ use super::*;
 
 pub(super) fn row_height(value: Option<&UiValue>) -> f32 {
     value
-        .and_then(scalar_px)
+        .and_then(scalar)
         .map(|value| value as f32)
         .filter(|height| height.is_finite() && *height > 0.0)
         .unwrap_or(24.0)

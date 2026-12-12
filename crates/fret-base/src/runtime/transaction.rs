@@ -13,7 +13,7 @@ use slotmap::Key;
 use smallvec::SmallVec;
 
 use super::{
-    BaseRuntime,
+    BaseRuntime, ControlMount,
     menus::{RadioEdit, RadioEditState, RadioGroupEdit},
 };
 use crate::{
@@ -752,7 +752,14 @@ impl ControlledPort {
         }
         self.parts_generation = parts.binding_generation();
         let fallback = (changed || !self.state.local_edited).then(|| self.fallback.clone());
-        let value = authored_read(&port, mount, store, self.root, self.spec, fallback);
+        let value = authored_read(
+            &port,
+            ControlMount::Source(mount),
+            store,
+            self.root,
+            self.spec,
+            fallback,
+        );
         let revision = port.revision(store);
         self.state.rebind(port, changed, secret);
         let Some(value) = value else {
@@ -1135,7 +1142,7 @@ impl ControlledPort {
 
 fn authored_read(
     port: &ValuePort,
-    mount: &MountedBlueprint,
+    mount: ControlMount<'_>,
     store: &DataStore,
     root: NodeId,
     spec: ControlPortSpec,
@@ -1273,7 +1280,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        mount: &MountedBlueprint,
+        mount: ControlMount<'_>,
         id: ControlId,
         session_reset: bool,
         same_module: bool,
@@ -1281,8 +1288,7 @@ impl BaseRuntime {
         let Some(spec) = self.controls[id].spec.value_port() else {
             return;
         };
-        let editor_changed =
-            self.configure_text_field(tree, store, super::ControlMount::Source(mount), id);
+        let editor_changed = self.configure_text_field(tree, store, mount, id);
         let control = &self.controls[id];
         let root = control.root;
         let unbound_field =
@@ -1293,7 +1299,7 @@ impl BaseRuntime {
         let next = if unbound_field {
             ValuePort::Local(LocalSlotId(id))
         } else {
-            ValuePort::resolve_live(tree, store, mount, root, id, spec)
+            ValuePort::resolve_live_mount(tree, store, mount, root, id, spec)
         };
         let initial = !control.initialized;
         let port_changed = control.port != next;
@@ -1369,7 +1375,7 @@ impl BaseRuntime {
         };
         // An unset or invalid external value does not replace a switch's accepted state.
         let value = if control.spec.kind == ControlKind::Switch && !control.accepts_value(&value) {
-            if control.initialized {
+            if !initial {
                 return;
             }
             control.behavior.default_value()
@@ -2371,7 +2377,7 @@ impl BaseRuntime {
         local.sort_unstable();
         for id in local {
             self.controls[id].initialized = false;
-            self.sync_port(tree, store, mount, id, false, true);
+            self.sync_port(tree, store, ControlMount::Source(mount), id, false, true);
             self.project(tree, id);
         }
         Ok(())

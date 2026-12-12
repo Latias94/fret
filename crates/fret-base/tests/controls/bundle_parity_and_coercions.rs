@@ -354,6 +354,17 @@ export component Page() {
             "{menu} missing dismiss port"
         );
     }
+    assert!(
+        tag("context_menu")
+            .properties()
+            .any(|p| p.name == "placement-point")
+    );
+    for name in ["base_button", "hold_button", "menu", "menu_item"] {
+        assert!(
+            tag(name).properties().any(|p| p.name == "arg"),
+            "{name} missing arg property"
+        );
+    }
     let palette = tag("command_palette");
     assert!(palette.ports().iter().any(|p| p.name == "select"));
     assert!(palette.ports().iter().any(|p| p.name == "dismiss"));

@@ -575,8 +575,10 @@ impl Collection {
         if self.popup() {
             self.authored_open = prop("open").as_bool();
         }
-        self.placement_gap = crate::controls::drag_number::scalar_px(&prop("placement-gap"))
-            .map_or(4.0, |gap| gap.max(0.0) as f32);
+        self.placement_gap = crate::controls::drag_number::scalar(&prop("placement-gap"))
+            .map(|gap| gap as f32)
+            .filter(|gap| gap.is_finite())
+            .map_or(4.0, |gap| gap.max(0.0));
         if self.palette() {
             let query = prop("query").as_str().map(SmolStr::new);
             if query != self.bound_query {

@@ -25,10 +25,7 @@ use super::{BaseRuntime, RoutedInput, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlSpec, ControlState,
     DismissReason, EditOrigin, PartCardinality as Count, PartId, PortKind,
-    controls::{
-        Behavior,
-        drag_number::{scalar, scalar_px},
-    },
+    controls::{Behavior, drag_number::scalar},
     pending_intent::PendingIntentSlot,
     registry::{CONTENT, HANDLE, TRIGGER, action_port, project, schema_parts, value_ports},
 };
@@ -179,6 +176,11 @@ const OVERLAY_METADATA: crate::spec::TagMetadata = crate::spec::TagMetadata {
         "delay-ms",
         PropertyCoercion::DurationToMs,
     )],
+    scalar_coercions: &[PropertyCoercionSpec::new(
+        "scrim-blur",
+        "scrim-blur",
+        PropertyCoercion::LengthPxToF64,
+    )],
     ..crate::spec::TagMetadata::EMPTY
 };
 
@@ -255,12 +257,8 @@ pub(crate) const POPOVER: ControlSpec = ControlSpec {
     )
 };
 const HOVER_METADATA: crate::spec::TagMetadata = crate::spec::TagMetadata {
-    coercions: &[PropertyCoercionSpec::new(
-        "delay",
-        "delay-ms",
-        PropertyCoercion::DurationToMs,
-    )],
-    ..crate::spec::TagMetadata::RESETTABLE
+    reset: crate::spec::TagMetadata::RESETTABLE.reset,
+    ..OVERLAY_METADATA
 };
 pub(crate) const TOOLTIP: ControlSpec = ControlSpec {
     metadata: HOVER_METADATA,
@@ -405,7 +403,7 @@ impl Layers {
             _ => PlacementAlign::Start,
         };
         let positive = |name, default| {
-            scalar_px(&prop(name))
+            scalar(&prop(name))
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .unwrap_or(default)

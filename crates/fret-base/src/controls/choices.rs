@@ -115,6 +115,7 @@ pub(crate) const BUTTON: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(BUTTON_PARTS),
     properties: &[
         LOADING,
+        PropSpec::new("arg", PropType::Any),
         PropSpec::new("cue-asset", PropType::Asset),
         PropSpec::new("cue-haptic", PropType::Text),
     ],
@@ -137,6 +138,7 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
     schema_parts: &schema_parts(HOLD_PARTS),
     properties: &[
         LOADING,
+        PropSpec::new("arg", PropType::Any),
         PropSpec::new("cue-asset", PropType::Asset),
         PropSpec::new("cue-haptic", PropType::Text),
         PropSpec::new("hold-ms", PropType::Scalar),
